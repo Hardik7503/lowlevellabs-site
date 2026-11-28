@@ -18,7 +18,7 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = "https://lowlevellabs.in"
-CSS_VER = "20261122"
+CSS_VER = "20261129"
 
 # Topic register: ordered MSB -> LSB; widths sum to 32 bits.
 TOPICS = [
@@ -49,7 +49,7 @@ SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="
 MENU = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
 MARK = '<span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
 
-NAV = [("articles.html", "Articles", "articles"), ("topics/index.html", "Topics", "topics"),
+NAV = [("articles.html", "Articles", "articles"), ("videos.html", "Videos", "videos"), ("topics/index.html", "Topics", "topics"),
        ("projects.html", "Guides", "projects"), ("about.html", "About", "about"), ("contact.html", "Contact", "contact")]
 
 
@@ -99,7 +99,7 @@ def layout(*, title, desc, body, depth, path, current="", head_extra="", scripts
 <p>Explanations, diagrams and working code for engineers who work below the API.</p>
 <p class="muted">© {year} LowLevel Labs</p></div>
 <div><h2>Topics</h2><ul>{foot_topics}</ul></div>
-<div><h2>Site</h2><ul><li><a href="{p}articles.html">All articles</a></li><li><a href="{p}projects.html">Guides &amp; exercises</a></li><li><a href="{p}about.html">About</a></li><li><a href="{p}contact.html">Contact</a></li><li><a href="https://github.com/Hardik7503/lowlevellabs-site">Source on GitHub</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="{p}articles.html">All articles</a></li><li><a href="{p}videos.html">Videos</a></li><li><a href="{p}projects.html">Guides &amp; exercises</a></li><li><a href="{p}about.html">About</a></li><li><a href="{p}contact.html">Contact</a></li><li><a href="https://github.com/Hardik7503/lowlevellabs-site">Source on GitHub</a></li></ul></div>
 </div></footer>
 {scripts_extra}
 <script src="{p}script.js?v={CSS_VER}" defer></script>
@@ -194,6 +194,105 @@ def article_row(a, depth, new_cut):
             f'<span class="r">{esc(a["read"])}</span></a></li>')
 
 
+def mmss(sec):
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>'
+
+
+def video_card(v, n, depth, playlist):
+    p = "../" * depth
+    return (f'<a class="vcard" href="{p}videos/{v["slug"]}.html">'
+            f'<span class="vthumb"><img src="{p}{v["poster"]}" width="1280" height="720" alt="" loading="lazy">'
+            f'<span class="vplay">{PLAY}</span><span class="vdur">{mmss(v["seconds"])}</span></span>'
+            f'<span class="vmeta"><span class="vnum">{playlist["title"]} · #{n}</span>'
+            f'<span class="vtitle">{esc(v["title"])}</span><span class="vdesc">{esc(v["description"])}</span></span></a>')
+
+
+def build_videos(arts_by_slug, new_cut):
+    data = json.loads((ROOT / "content/videos.json").read_text())
+    pls = data["playlists"]
+    out = []
+    newest = max(v["date"] for pl in pls for v in pl["videos"])
+    total_videos = sum(len(pl["videos"]) for pl in pls)
+
+    # playlists page
+    sections = []
+    for pl in pls:
+        secs = sum(v["seconds"] for v in pl["videos"])
+        cards = "".join(video_card(v, i + 1, 0, pl) for i, v in enumerate(pl["videos"]))
+        n = len(pl["videos"])
+        sections.append(f"""<section class="section playlist" id="{pl["id"]}"><div class="wrap">
+<div class="section-head"><div><span class="pl-kicker mono">PLAYLIST · {n} video{"s" if n != 1 else ""} · {mmss(secs)}</span><h2>{esc(pl["title"])}</h2><p>{esc(pl["description"])}</p></div>
+<a href="videos/{pl["videos"][0]["slug"]}.html">Play all</a></div>
+<div class="vgrid">{cards}</div>
+</div></section>""")
+    body = f"""<section class="page-head"><div class="wrap">
+<h1>Videos</h1>
+<p class="lede">Animated explainers that follow real hardware step by step: where the data goes, which block touches it and why. Grouped into playlists.</p>
+<div class="chips pl-jump">{"".join(f'<a class="chip" href="#{pl["id"]}">{esc(pl["title"])}</a>' for pl in pls)}</div>
+</div></section>
+{"".join(sections)}"""
+    (ROOT / "videos.html").write_text(layout(
+        title="Videos", desc=f"LowLevel Labs video playlists: {total_videos} animated explainers on CPU internals, memory and embedded systems.",
+        body=body, depth=0, path="videos.html", current="videos"))
+    out.append(("videos.html", newest))
+
+    # one page per video
+    (ROOT / "videos").mkdir(exist_ok=True)
+    for pl in pls:
+        vids = pl["videos"]
+        for i, v in enumerate(vids):
+            chapters = "".join(
+                f'<li><button type="button" class="chap" data-t="{t}"><span class="mono">{mmss(t)}</span><span>{esc(label)}</span></button></li>'
+                for t, label in v["chapters"])
+            points = "".join(f"<li>{esc(x)}</li>" for x in v.get("points", []))
+            rel = [arts_by_slug[s_] for s_ in v.get("related", []) if s_ in arts_by_slug]
+            rel_html = "".join(article_row(a, 1, new_cut) for a in rel)
+            nxt = "".join(
+                f'<li><a class="upnext{" on" if j == i else ""}" href="{w["slug"]}.html"><span class="mono">#{j + 1}</span>'
+                f'<span>{esc(w["title"])}</span><span class="mono muted">{mmss(w["seconds"])}</span></a></li>'
+                for j, w in enumerate(vids))
+            ld = {"@context": "https://schema.org", "@type": "VideoObject", "name": v["title"],
+                  "description": v["description"], "thumbnailUrl": f'{SITE}/{v["poster"]}',
+                  "uploadDate": v["date"], "duration": f'PT{v["seconds"] // 60}M{v["seconds"] % 60}S',
+                  "contentUrl": f'{SITE}/{v["file"]}', "embedUrl": f'{SITE}/videos/{v["slug"]}.html'}
+            body = f"""<section class="page-head video-head"><div class="wrap">
+<div class="crumbs"><a href="../videos.html">Videos</a> / <a href="../videos.html#{pl["id"]}">{esc(pl["title"])}</a></div>
+<h1>{esc(v["title"])}</h1>
+<p class="muted mono vline">{mmss(v["seconds"])} · {fmt_date(v["date"])} · <a class="tag" href="../topics/{v["topic"]}.html">{TOPIC[v["topic"]]["name"]}</a></p>
+</div></section>
+<section><div class="wrap vlayout">
+<div class="vmain">
+<div class="player"><video id="vid" controls preload="metadata" playsinline poster="../{v["poster"]}" width="1920" height="1080">
+<source src="../{v["file"]}" type="video/mp4">Your browser can't play this video. <a href="../{v["file"]}">Download the MP4</a>.</video></div>
+<div class="prose vabout"><p class="lede">{esc(v["description"])}</p>
+{f'<h2>Key points</h2><ul>{points}</ul>' if points else ''}</div>
+{f'<div class="section-head vrel"><div><h2>Read next</h2><p>Articles that go deeper on the same hardware.</p></div></div><ul class="toc-list">{rel_html}</ul>' if rel_html else ''}
+</div>
+<aside class="vside">
+<h2 class="side-h">Chapters</h2>
+<ol class="chapters">{chapters}</ol>
+<h2 class="side-h">{esc(pl["title"])}</h2>
+<ol class="upnext-list">{nxt}</ol>
+</aside>
+</div></section>"""
+            script = """<script>
+(function(){var v=document.getElementById('vid');if(!v)return;var b=[].slice.call(document.querySelectorAll('.chap'));
+b.forEach(function(x){x.addEventListener('click',function(){v.currentTime=+x.dataset.t;v.play();});});
+v.addEventListener('timeupdate',function(){var t=v.currentTime,a=null;b.forEach(function(x){if(+x.dataset.t<=t+0.25)a=x;});
+b.forEach(function(x){x.classList.toggle('on',x===a);});});})();
+</script>"""
+            path = f'videos/{v["slug"]}.html'
+            (ROOT / path).write_text(layout(
+                title=v["title"], desc=v["description"], body=body, depth=1, path=path, current="videos",
+                head_extra=f'<script type="application/ld+json">{json.dumps(ld)}</script>',
+                scripts_extra=script))
+            out.append((path, v["date"]))
+    return out
+
+
 def build():
     arts = [parse(f) for f in sorted((ROOT / "content/articles").glob("*.html"))]
     for a in arts:
@@ -285,7 +384,7 @@ def build():
     home = f"""<section class="hero"><div class="wrap">
 <h1>Notes from the layer below the API.</h1>
 <p class="lede">Explanations, diagrams and working code for embedded firmware, Linux device drivers, C, assembly, CPU internals and real-time operating systems.</p>
-<div class="actions"><a class="btn" href="articles.html">Browse all {total} articles</a><a class="btn ghost" href="projects.html">Guides and exercises</a></div>
+<div class="actions"><a class="btn" href="articles.html">Browse all {total} articles</a><a class="btn ghost" href="videos.html">Watch videos</a><a class="btn ghost" href="projects.html">Guides and exercises</a></div>
 <div class="reg" role="navigation" aria-label="Topics">
 <div class="reg-head"><span><strong>LLL_TOPICS</strong> topic select register</span><span>offset 0x000 · 32-bit · read/click</span></div>
 <div class="reg-grid">{bits}{"".join(fields)}</div>
@@ -357,6 +456,9 @@ def build():
 <section class="simple"><div class="wrap"><div class="prose">{pg["body"]}</div></div></section>"""
         (ROOT / path).write_text(layout(title=pg["title"], desc=pg["description"], body=body, depth=0, path=path, current=f.stem))
         out_pages.append((path, pg["date"]))
+
+    # ---- videos: playlists page + one page per video ----
+    out_pages += build_videos({a["slug"]: a for a in arts}, new_cut)
 
     # ---- sitemap ----
     urls = "".join(f"<url><loc>{SITE}/{'' if p == 'index.html' else p}</loc><lastmod>{d}</lastmod></url>\n" for p, d in out_pages)
