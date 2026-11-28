@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM | LowLevel Labs</title>
+<meta name="description" content="Follow one load instruction on a TI AM57x from the Cortex-A15 through the DMM and its LISA map, the EMIF controller and the DDR PHY into the DRAM banks, and back.">
+<link rel="canonical" href="https://lowlevellabs.in/videos/ddr-cpu-to-dram.html">
+<meta property="og:title" content="How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM"><meta property="og:description" content="Follow one load instruction on a TI AM57x from the Cortex-A15 through the DMM and its LISA map, the EMIF controller and the DDR PHY into the DRAM banks, and back.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/videos/ddr-cpu-to-dram.html">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261129">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "VideoObject", "name": "How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM", "description": "Follow one load instruction on a TI AM57x from the Cortex-A15 through the DMM and its LISA map, the EMIF controller and the DDR PHY into the DRAM banks, and back.", "thumbnailUrl": "https://lowlevellabs.in/assets/videos/ddr-cpu-to-dram.jpg", "uploadDate": "2026-11-29", "duration": "PT4M41S", "contentUrl": "https://lowlevellabs.in/assets/videos/ddr-cpu-to-dram.mp4", "embedUrl": "https://lowlevellabs.in/videos/ddr-cpu-to-dram.html"}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html">Articles</a><a href="../videos.html" aria-current="page">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<section class="page-head video-head"><div class="wrap">
+<div class="crumbs"><a href="../videos.html">Videos</a> / <a href="../videos.html#memory-subsystem">Memory subsystem deep dives</a></div>
+<h1>How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM</h1>
+<p class="muted mono vline">4:41 · 29 Nov 2026 · <a class="tag" href="../topics/cpu.html">CPU internals</a></p>
+</div></section>
+<section><div class="wrap vlayout">
+<div class="vmain">
+<div class="player"><video id="vid" controls preload="metadata" playsinline poster="../assets/videos/ddr-cpu-to-dram.jpg" width="1920" height="1080">
+<source src="../assets/videos/ddr-cpu-to-dram.mp4" type="video/mp4">Your browser can't play this video. <a href="../assets/videos/ddr-cpu-to-dram.mp4">Download the MP4</a>.</video></div>
+<div class="prose vabout"><p class="lede">Follow one load instruction on a TI AM57x from the Cortex-A15 through the DMM and its LISA map, the EMIF controller and the DDR PHY into the DRAM banks, and back.</p>
+<h2>Key points</h2><ul><li>An L2 miss requests a whole 64-byte cache line, not the 4 bytes the instruction asked for.</li><li>DMM_LISA_MAP_x = 0x80740300 maps a 2 GiB section at 0x8000_0000, interleaved across EMIF1 and EMIF2 every 128 bytes.</li><li>The EMIF splits the address into row, bank and column, enforces timings such as tRCD and CL, reorders for row hits and inserts refresh.</li><li>The PHY drives CK, command/address, DQ and DQS, and trains at boot: write leveling, read gate training and data eye centering.</li><li>ACTIVATE opens a row into the row buffer; after tRCD a READ selects a column; after CL data arrives as an 8-beat burst on both DQS edges.</li><li>Two bursts on a 32-bit bus deliver the 64-byte line; the round trip is on the order of 100 ns.</li></ul></div>
+<div class="section-head vrel"><div><h2>Read next</h2><p>Articles that go deeper on the same hardware.</p></div></div><ul class="toc-list"><li data-topic="cpu" data-text="mesi cache coherence explained why multicore cpus need cache coherence, the four mesi states, a step-by-step two-core example, the state diagram, false sharing, and why coherence is not the same as memory ordering. cpu internals"><a class="toc-row" href="../articles/cache-coherence-mesi.html"><span class="k">CPU internals</span><span><span class="t">MESI Cache Coherence Explained</span><span class="d">Why multicore CPUs need cache coherence, the four MESI states, a step-by-step two-core example, the state diagram, false sharing, and why coherence is not the same as memory ordering.</span></span><span class="r">11 min read</span></a></li><li data-topic="cpu" data-text="virtual memory: mmu page walks and the tlb how an mmu translates virtual addresses through multi-level page tables on aarch64 and x86-64, what the tlb caches, and what firmware and drivers must do when mappings change. cpu internals"><a class="toc-row" href="../articles/virtual-memory-mmu-tlb.html"><span class="k">CPU internals</span><span><span class="t">Virtual Memory: MMU Page Walks and the TLB</span><span class="new">New</span><span class="d">How an MMU translates virtual addresses through multi-level page tables on AArch64 and x86-64, what the TLB caches, and what firmware and drivers must do when mappings change.</span></span><span class="r">11 min read</span></a></li><li data-topic="cpu" data-text="dma and cache coherency why a cpu and a dma device can see different data in the same ram, what clean and invalidate mean, the two transfer directions, and how the linux dma api handles it for you. cpu internals"><a class="toc-row" href="../articles/dma-cache-coherency.html"><span class="k">CPU internals</span><span><span class="t">DMA and Cache Coherency</span><span class="d">Why a CPU and a DMA device can see different data in the same RAM, what clean and invalidate mean, the two transfer directions, and how the Linux DMA API handles it for you.</span></span><span class="r">10 min read</span></a></li><li data-topic="firmware" data-text="interrupts vs. polling vs. dma three ways software deals with hardware, explained with a restaurant analogy, timelines and code: polling, interrupts and dma, their costs, and how real drivers combine them. embedded firmware"><a class="toc-row" href="../articles/interrupts-polling-dma.html"><span class="k">Embedded firmware</span><span><span class="t">Interrupts vs. Polling vs. DMA</span><span class="d">Three ways software deals with hardware, explained with a restaurant analogy, timelines and code: polling, interrupts and DMA, their costs, and how real drivers combine them.</span></span><span class="r">10 min read</span></a></li></ul>
+</div>
+<aside class="vside">
+<h2 class="side-h">Chapters</h2>
+<ol class="chapters"><li><button type="button" class="chap" data-t="0"><span class="mono">0:00</span><span>Overview: one read, many stops</span></button></li><li><button type="button" class="chap" data-t="24"><span class="mono">0:24</span><span>The complete path</span></button></li><li><button type="button" class="chap" data-t="52"><span class="mono">0:52</span><span>CPU and the cache miss</span></button></li><li><button type="button" class="chap" data-t="78"><span class="mono">1:18</span><span>DMM and LISA: address map and interleaving</span></button></li><li><button type="button" class="chap" data-t="126"><span class="mono">2:06</span><span>EMIF: queue, timing and scheduling</span></button></li><li><button type="button" class="chap" data-t="163"><span class="mono">2:43</span><span>DDR PHY: signals and training</span></button></li><li><button type="button" class="chap" data-t="198"><span class="mono">3:18</span><span>Inside the DRAM: banks, rows and bursts</span></button></li><li><button type="button" class="chap" data-t="232"><span class="mono">3:52</span><span>The way back</span></button></li><li><button type="button" class="chap" data-t="257"><span class="mono">4:17</span><span>Recap</span></button></li></ol>
+<h2 class="side-h">Memory subsystem deep dives</h2>
+<ol class="upnext-list"><li><a class="upnext on" href="ddr-cpu-to-dram.html"><span class="mono">#1</span><span>How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM</span><span class="mono muted">4:41</span></a></li></ol>
+</aside>
+</div></section>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li><li><a href="https://github.com/Hardik7503/lowlevellabs-site">Source on GitHub</a></li></ul></div>
+</div></footer>
+<script>
+(function(){var v=document.getElementById('vid');if(!v)return;var b=[].slice.call(document.querySelectorAll('.chap'));
+b.forEach(function(x){x.addEventListener('click',function(){v.currentTime=+x.dataset.t;v.play();});});
+v.addEventListener('timeupdate',function(){var t=v.currentTime,a=null;b.forEach(function(x){if(+x.dataset.t<=t+0.25)a=x;});
+b.forEach(function(x){x.classList.toggle('on',x===a);});});})();
+</script>
+<script src="../script.js?v=20261129" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

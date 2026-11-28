@@ -1,0 +1,41 @@
+{
+  "playlists": [
+    {
+      "id": "memory-subsystem",
+      "title": "Memory subsystem deep dives",
+      "description": "Animated walkthroughs of how a CPU actually reaches DRAM: interconnect, memory controllers, PHY and the DRAM chips themselves.",
+      "videos": [
+        {
+          "slug": "ddr-cpu-to-dram",
+          "title": "How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM",
+          "description": "Follow one load instruction on a TI AM57x from the Cortex-A15 through the DMM and its LISA map, the EMIF controller and the DDR PHY into the DRAM banks, and back.",
+          "file": "assets/videos/ddr-cpu-to-dram.mp4",
+          "poster": "assets/videos/ddr-cpu-to-dram.jpg",
+          "seconds": 281,
+          "date": "2026-11-29",
+          "topic": "cpu",
+          "chapters": [
+            [0, "Overview: one read, many stops"],
+            [24, "The complete path"],
+            [52, "CPU and the cache miss"],
+            [78, "DMM and LISA: address map and interleaving"],
+            [126, "EMIF: queue, timing and scheduling"],
+            [163, "DDR PHY: signals and training"],
+            [198, "Inside the DRAM: banks, rows and bursts"],
+            [232, "The way back"],
+            [257, "Recap"]
+          ],
+          "points": [
+            "An L2 miss requests a whole 64-byte cache line, not the 4 bytes the instruction asked for.",
+            "DMM_LISA_MAP_x = 0x80740300 maps a 2 GiB section at 0x8000_0000, interleaved across EMIF1 and EMIF2 every 128 bytes.",
+            "The EMIF splits the address into row, bank and column, enforces timings such as tRCD and CL, reorders for row hits and inserts refresh.",
+            "The PHY drives CK, command/address, DQ and DQS, and trains at boot: write leveling, read gate training and data eye centering.",
+            "ACTIVATE opens a row into the row buffer; after tRCD a READ selects a column; after CL data arrives as an 8-beat burst on both DQS edges.",
+            "Two bursts on a 32-bit bus deliver the 64-byte line; the round trip is on the order of 100 ns."
+          ],
+          "related": ["cache-coherence-mesi", "virtual-memory-mmu-tlb", "dma-cache-coherency", "interrupts-polling-dma"]
+        }
+      ]
+    }
+  ]
+}
