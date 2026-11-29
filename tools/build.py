@@ -18,7 +18,7 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = "https://lowlevellabs.in"
-CSS_VER = "20261129"
+CSS_VER = "20261130"
 
 # Topic register: ordered MSB -> LSB; widths sum to 32 bits.
 TOPICS = [
@@ -47,7 +47,9 @@ THEME_INIT = ("<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}
               "if(t)document.documentElement.dataset.theme=t})()</script>")
 SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>'
 MENU = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
-MARK = '<span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
+MARK = ('<span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor">'
+        '<g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/>'
+        '<rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span>')
 
 NAV = [("articles.html", "Articles", "articles"), ("videos.html", "Videos", "videos"), ("topics/index.html", "Topics", "topics"),
        ("projects.html", "Guides", "projects"), ("about.html", "About", "about"), ("contact.html", "Contact", "contact")]
@@ -77,7 +79,7 @@ def layout(*, title, desc, body, depth, path, current="", head_extra="", scripts
 <meta property="og:type" content="website"><meta property="og:url" content="{canonical}">
 {f'<meta property="og:image" content="{SITE}/{image}"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="{SITE}/{image}">' if image else '<meta name="twitter:card" content="summary">'}
 <meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
-<link rel="icon" href="{p}assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="{p}assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="{p}assets/apple-touch-icon.png">
 {THEME_INIT}
 {FONTS}
 <link rel="stylesheet" href="{p}styles.css?v={CSS_VER}">
