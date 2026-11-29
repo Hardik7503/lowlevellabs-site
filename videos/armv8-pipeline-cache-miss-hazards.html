@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The ARMv8 pipeline: stages, hazards and cache-miss stalls | LowLevel Labs</title>
+<meta name="description" content="Watch five ARMv8 instructions move through fetch, decode, execute, memory and write-back, then see data and control hazards, and what an I-cache or D-cache miss really does to the pipeline.">
+<link rel="canonical" href="https://lowlevellabs.in/videos/armv8-pipeline-cache-miss-hazards.html">
+<meta property="og:title" content="The ARMv8 pipeline: stages, hazards and cache-miss stalls"><meta property="og:description" content="Watch five ARMv8 instructions move through fetch, decode, execute, memory and write-back, then see data and control hazards, and what an I-cache or D-cache miss really does to the pipeline.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/videos/armv8-pipeline-cache-miss-hazards.html">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261129">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "VideoObject", "name": "The ARMv8 pipeline: stages, hazards and cache-miss stalls", "description": "Watch five ARMv8 instructions move through fetch, decode, execute, memory and write-back, then see data and control hazards, and what an I-cache or D-cache miss really does to the pipeline.", "thumbnailUrl": "https://lowlevellabs.in/assets/videos/armv8-pipeline-cache-miss-hazards.jpg", "uploadDate": "2026-11-30", "duration": "PT4M50S", "contentUrl": "https://lowlevellabs.in/assets/videos/armv8-pipeline-cache-miss-hazards.mp4", "embedUrl": "https://lowlevellabs.in/videos/armv8-pipeline-cache-miss-hazards.html"}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html">Articles</a><a href="../videos.html" aria-current="page">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<section class="page-head video-head"><div class="wrap">
+<div class="crumbs"><a href="../videos.html">Videos</a> / <a href="../videos.html#memory-subsystem">Memory subsystem deep dives</a></div>
+<h1>The ARMv8 pipeline: stages, hazards and cache-miss stalls</h1>
+<p class="muted mono vline">4:50 · 30 Nov 2026 · <a class="tag" href="../topics/cpu.html">CPU internals</a></p>
+</div></section>
+<section><div class="wrap vlayout">
+<div class="vmain">
+<div class="player"><video id="vid" controls preload="metadata" playsinline poster="../assets/videos/armv8-pipeline-cache-miss-hazards.jpg" width="1920" height="1080">
+<source src="../assets/videos/armv8-pipeline-cache-miss-hazards.mp4" type="video/mp4">Your browser can't play this video. <a href="../assets/videos/armv8-pipeline-cache-miss-hazards.mp4">Download the MP4</a>.</video></div>
+<div class="prose vabout"><p class="lede">Watch five ARMv8 instructions move through fetch, decode, execute, memory and write-back, then see data and control hazards, and what an I-cache or D-cache miss really does to the pipeline.</p>
+<h2>Key points</h2><ul><li>The classic 5-stage model (IF, ID, EX, MEM, WB) shows the same ideas as real cores; Cortex-A53 uses an 8-stage, dual-issue, in-order pipeline.</li><li>Once the pipeline is full, one instruction completes per cycle (CPI = 1) until a hazard breaks the flow.</li><li>Forwarding feeds results straight back to EX, but a load&#x27;s value only exists after MEM, so a dependent instruction still gets a load-use bubble (L1 load-to-use is 3 cycles on Cortex-A53).</li><li>A mispredicted branch is resolved in EX and the wrongly fetched instructions are flushed.</li><li>An I-cache miss starves fetch: bubbles flow down the pipeline until the line arrives.</li><li>A D-cache miss in an in-order core holds MEM and freezes every stage behind it: a few cycles for L1, tens for L2, 100+ for DDR.</li><li>Real cores hide misses with non-blocking caches (hit-under-miss), out-of-order execution, prefetching (PRFM) and store buffers.</li></ul></div>
+<div class="section-head vrel"><div><h2>Read next</h2><p>Articles that go deeper on the same hardware.</p></div></div><ul class="toc-list"><li data-topic="cpu" data-text="inside a cpu pipeline: hazards, forwarding and branch prediction how a classic five-stage pipeline overlaps instructions, what data, control and structural hazards are, and how forwarding, stalls and branch prediction keep it busy. cpu internals"><a class="toc-row" href="../articles/cpu-pipeline-hazards.html"><span class="k">CPU internals</span><span><span class="t">Inside a CPU Pipeline: Hazards, Forwarding and Branch Prediction</span><span class="new">New</span><span class="d">How a classic five-stage pipeline overlaps instructions, what data, control and structural hazards are, and how forwarding, stalls and branch prediction keep it busy.</span></span><span class="r">10 min read</span></a></li><li data-topic="cpu" data-text="mesi cache coherence explained why multicore cpus need cache coherence, the four mesi states, a step-by-step two-core example, the state diagram, false sharing, and why coherence is not the same as memory ordering. cpu internals"><a class="toc-row" href="../articles/cache-coherence-mesi.html"><span class="k">CPU internals</span><span><span class="t">MESI Cache Coherence Explained</span><span class="d">Why multicore CPUs need cache coherence, the four MESI states, a step-by-step two-core example, the state diagram, false sharing, and why coherence is not the same as memory ordering.</span></span><span class="r">11 min read</span></a></li><li data-topic="cpu" data-text="armv7-a vs. armv8-a: understanding aarch32 and aarch64 a practical embedded-systems comparison of armv7-a and armv8-a, including aarch32, aarch64, exceptions, mmu, registers, and migration considerations. cpu internals"><a class="toc-row" href="../articles/armv7-vs-armv8-aarch64.html"><span class="k">CPU internals</span><span><span class="t">Armv7-A vs. Armv8-A: Understanding AArch32 and AArch64</span><span class="d">A practical embedded-systems comparison of Armv7-A and Armv8-A, including AArch32, AArch64, exceptions, MMU, registers, and migration considerations.</span></span><span class="r">12 min read</span></a></li><li data-topic="cpu" data-text="virtual memory: mmu page walks and the tlb how an mmu translates virtual addresses through multi-level page tables on aarch64 and x86-64, what the tlb caches, and what firmware and drivers must do when mappings change. cpu internals"><a class="toc-row" href="../articles/virtual-memory-mmu-tlb.html"><span class="k">CPU internals</span><span><span class="t">Virtual Memory: MMU Page Walks and the TLB</span><span class="new">New</span><span class="d">How an MMU translates virtual addresses through multi-level page tables on AArch64 and x86-64, what the TLB caches, and what firmware and drivers must do when mappings change.</span></span><span class="r">11 min read</span></a></li></ul>
+</div>
+<aside class="vside">
+<h2 class="side-h">Chapters</h2>
+<ol class="chapters"><li><button type="button" class="chap" data-t="0"><span class="mono">0:00</span><span>Overview</span></button></li><li><button type="button" class="chap" data-t="15"><span class="mono">0:15</span><span>Why pipeline?</span></button></li><li><button type="button" class="chap" data-t="43"><span class="mono">0:43</span><span>The five stages: IF, ID, EX, MEM, WB</span></button></li><li><button type="button" class="chap" data-t="83"><span class="mono">1:23</span><span>The pipeline diagram: CPI = 1</span></button></li><li><button type="button" class="chap" data-t="98"><span class="mono">1:38</span><span>Hazard types</span></button></li><li><button type="button" class="chap" data-t="122"><span class="mono">2:02</span><span>Data hazard: forwarding and load-use</span></button></li><li><button type="button" class="chap" data-t="156"><span class="mono">2:36</span><span>Control hazard: branch mispredict and flush</span></button></li><li><button type="button" class="chap" data-t="175"><span class="mono">2:55</span><span>I-cache miss: fetch starves, bubbles</span></button></li><li><button type="button" class="chap" data-t="204"><span class="mono">3:24</span><span>D-cache miss: the pipeline freezes</span></button></li><li><button type="button" class="chap" data-t="235"><span class="mono">3:55</span><span>How real cores hide misses</span></button></li><li><button type="button" class="chap" data-t="267"><span class="mono">4:27</span><span>Recap</span></button></li></ol>
+<h2 class="side-h">Memory subsystem deep dives</h2>
+<ol class="upnext-list"><li><a class="upnext on" href="armv8-pipeline-cache-miss-hazards.html"><span class="mono">#1</span><span>The ARMv8 pipeline: stages, hazards and cache-miss stalls</span><span class="mono muted">4:50</span></a></li><li><a class="upnext" href="ddr-cpu-to-dram.html"><span class="mono">#2</span><span>How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM</span><span class="mono muted">4:41</span></a></li></ol>
+</aside>
+</div></section>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li><li><a href="https://github.com/Hardik7503/lowlevellabs-site">Source on GitHub</a></li></ul></div>
+</div></footer>
+<script>
+(function(){var v=document.getElementById('vid');if(!v)return;var b=[].slice.call(document.querySelectorAll('.chap'));
+b.forEach(function(x){x.addEventListener('click',function(){v.currentTime=+x.dataset.t;v.play();});});
+v.addEventListener('timeupdate',function(){var t=v.currentTime,a=null;b.forEach(function(x){if(+x.dataset.t<=t+0.25)a=x;});
+b.forEach(function(x){x.classList.toggle('on',x===a);});});})();
+</script>
+<script src="../script.js?v=20261129" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
