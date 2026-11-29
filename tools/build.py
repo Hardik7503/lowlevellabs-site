@@ -99,7 +99,7 @@ def layout(*, title, desc, body, depth, path, current="", head_extra="", scripts
 <p>Explanations, diagrams and working code for engineers who work below the API.</p>
 <p class="muted">© {year} LowLevel Labs</p></div>
 <div><h2>Topics</h2><ul>{foot_topics}</ul></div>
-<div><h2>Site</h2><ul><li><a href="{p}articles.html">All articles</a></li><li><a href="{p}videos.html">Videos</a></li><li><a href="{p}projects.html">Guides &amp; exercises</a></li><li><a href="{p}about.html">About</a></li><li><a href="{p}contact.html">Contact</a></li><li><a href="https://github.com/Hardik7503/lowlevellabs-site">Source on GitHub</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="{p}articles.html">All articles</a></li><li><a href="{p}videos.html">Videos</a></li><li><a href="{p}projects.html">Guides &amp; exercises</a></li><li><a href="{p}about.html">About</a></li><li><a href="{p}contact.html">Contact</a></li></ul></div>
 </div></footer>
 {scripts_extra}
 <script src="{p}script.js?v={CSS_VER}" defer></script>
