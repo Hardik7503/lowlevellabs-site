@@ -3,8 +3,79 @@
     {
       "id": "memory-subsystem",
       "title": "Memory subsystem deep dives",
-      "description": "Animated walkthroughs of how a CPU actually reaches DRAM: interconnect, memory controllers, PHY and the DRAM chips themselves.",
+      "description": "Animated walkthroughs of how a CPU reaches memory: the pipeline and cache-miss stalls, then the interconnect, memory controllers, PHY and the DRAM chips themselves.",
       "videos": [
+        {
+          "slug": "armv8-pipeline-cache-miss-hazards",
+          "title": "The ARMv8 pipeline: stages, hazards and cache-miss stalls",
+          "description": "Watch five ARMv8 instructions move through fetch, decode, execute, memory and write-back, then see data and control hazards, and what an I-cache or D-cache miss really does to the pipeline.",
+          "file": "assets/videos/armv8-pipeline-cache-miss-hazards.mp4",
+          "poster": "assets/videos/armv8-pipeline-cache-miss-hazards.jpg",
+          "seconds": 290,
+          "date": "2026-11-30",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              15,
+              "Why pipeline?"
+            ],
+            [
+              43,
+              "The five stages: IF, ID, EX, MEM, WB"
+            ],
+            [
+              83,
+              "The pipeline diagram: CPI = 1"
+            ],
+            [
+              98,
+              "Hazard types"
+            ],
+            [
+              122,
+              "Data hazard: forwarding and load-use"
+            ],
+            [
+              156,
+              "Control hazard: branch mispredict and flush"
+            ],
+            [
+              175,
+              "I-cache miss: fetch starves, bubbles"
+            ],
+            [
+              204,
+              "D-cache miss: the pipeline freezes"
+            ],
+            [
+              235,
+              "How real cores hide misses"
+            ],
+            [
+              267,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The classic 5-stage model (IF, ID, EX, MEM, WB) shows the same ideas as real cores; Cortex-A53 uses an 8-stage, dual-issue, in-order pipeline.",
+            "Once the pipeline is full, one instruction completes per cycle (CPI = 1) until a hazard breaks the flow.",
+            "Forwarding feeds results straight back to EX, but a load's value only exists after MEM, so a dependent instruction still gets a load-use bubble (L1 load-to-use is 3 cycles on Cortex-A53).",
+            "A mispredicted branch is resolved in EX and the wrongly fetched instructions are flushed.",
+            "An I-cache miss starves fetch: bubbles flow down the pipeline until the line arrives.",
+            "A D-cache miss in an in-order core holds MEM and freezes every stage behind it: a few cycles for L1, tens for L2, 100+ for DDR.",
+            "Real cores hide misses with non-blocking caches (hit-under-miss), out-of-order execution, prefetching (PRFM) and store buffers."
+          ],
+          "related": [
+            "cpu-pipeline-hazards",
+            "cache-coherence-mesi",
+            "armv7-vs-armv8-aarch64",
+            "virtual-memory-mmu-tlb"
+          ]
+        },
         {
           "slug": "ddr-cpu-to-dram",
           "title": "How the CPU talks to DDR: DMM, LISA, EMIF, PHY and DRAM",
@@ -15,15 +86,42 @@
           "date": "2026-11-29",
           "topic": "cpu",
           "chapters": [
-            [0, "Overview: one read, many stops"],
-            [24, "The complete path"],
-            [52, "CPU and the cache miss"],
-            [78, "DMM and LISA: address map and interleaving"],
-            [126, "EMIF: queue, timing and scheduling"],
-            [163, "DDR PHY: signals and training"],
-            [198, "Inside the DRAM: banks, rows and bursts"],
-            [232, "The way back"],
-            [257, "Recap"]
+            [
+              0,
+              "Overview: one read, many stops"
+            ],
+            [
+              24,
+              "The complete path"
+            ],
+            [
+              52,
+              "CPU and the cache miss"
+            ],
+            [
+              78,
+              "DMM and LISA: address map and interleaving"
+            ],
+            [
+              126,
+              "EMIF: queue, timing and scheduling"
+            ],
+            [
+              163,
+              "DDR PHY: signals and training"
+            ],
+            [
+              198,
+              "Inside the DRAM: banks, rows and bursts"
+            ],
+            [
+              232,
+              "The way back"
+            ],
+            [
+              257,
+              "Recap"
+            ]
           ],
           "points": [
             "An L2 miss requests a whole 64-byte cache line, not the 4 bytes the instruction asked for.",
@@ -33,7 +131,12 @@
             "ACTIVATE opens a row into the row buffer; after tRCD a READ selects a column; after CL data arrives as an 8-beat burst on both DQS edges.",
             "Two bursts on a 32-bit bus deliver the 64-byte line; the round trip is on the order of 100 ns."
           ],
-          "related": ["cache-coherence-mesi", "virtual-memory-mmu-tlb", "dma-cache-coherency", "interrupts-polling-dma"]
+          "related": [
+            "cache-coherence-mesi",
+            "virtual-memory-mmu-tlb",
+            "dma-cache-coherency",
+            "interrupts-polling-dma"
+          ]
         }
       ]
     }
