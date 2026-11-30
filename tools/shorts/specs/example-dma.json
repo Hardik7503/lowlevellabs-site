@@ -1,0 +1,188 @@
+{
+ "slug": "dma-explained",
+ "title": "DMA Explained: Moving Data Without the CPU #embedded #stm32 #shorts",
+ "description": "What DMA really does in a microcontroller: the CPU sets up source, destination and length, then the DMA controller moves data over the bus while the CPU keeps working, and raises an interrupt when it's done. Plus the cache-coherency trap.\n\nFull deep-dive: https://lowlevellabs.in\n\n#embedded #dma #stm32 #firmware #microcontroller #embeddedsystems #interviewprep",
+ "beats": [
+  {
+   "say": "Your CPU is wasting most of its time copying bytes. DMA fixes that.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "Microcontrollers"
+    },
+    {
+     "t": "h",
+     "text": "Stop making your CPU *copy bytes*.",
+     "size": 96
+    }
+   ]
+  },
+  {
+   "say": "Without DMA, every byte from the UART goes through the CPU. Read the register, store it in RAM, repeat. Thousands of times a second.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "Without DMA"
+    },
+    {
+     "t": "blocks",
+     "rows": [
+      [
+       "UART"
+      ],
+      [
+       "CPU|load + store"
+      ],
+      [
+       "RAM"
+      ]
+     ],
+     "edges": [
+      [
+       "UART",
+       "CPU|load + store",
+       "every byte"
+      ],
+      [
+       "CPU|load + store",
+       "RAM"
+      ]
+     ],
+     "hot": [
+      "CPU|load + store"
+     ],
+     "packets": true
+    },
+    {
+     "t": "p",
+     "text": "The CPU becomes a *very expensive* memcpy."
+    }
+   ]
+  },
+  {
+   "say": "With DMA, a separate controller moves the data directly from the peripheral to memory. The CPU is free to do real work.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "With DMA"
+    },
+    {
+     "t": "blocks",
+     "rows": [
+      [
+       "UART",
+       "DMA",
+       "RAM"
+      ],
+      [
+       "CPU|free to work"
+      ]
+     ],
+     "edges": [
+      [
+       "UART",
+       "DMA",
+       "req"
+      ],
+      [
+       "DMA",
+       "RAM",
+       "write"
+      ]
+     ],
+     "hot": [
+      "DMA"
+     ],
+     "packets": true
+    },
+    {
+     "t": "p",
+     "text": "Peripheral to memory, *no CPU* in the loop."
+    }
+   ]
+  },
+  {
+   "say": "Setting it up takes three things: a source address, a destination address, and how many bytes to move.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "Setup"
+    },
+    {
+     "t": "code",
+     "title": "dma.c",
+     "size": 30,
+     "per": 0.4,
+     "lines": [
+      "DMA1_Stream5->PAR  = (uint32_t)&USART1->DR;",
+      "DMA1_Stream5->M0AR = (uint32_t)rx_buf;",
+      "DMA1_Stream5->NDTR = 64;",
+      "DMA1_Stream5->CR  |= DMA_SxCR_EN;"
+     ]
+    }
+   ]
+  },
+  {
+   "say": "When the transfer finishes, the DMA raises one interrupt. One interrupt for sixty four bytes, instead of sixty four.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "Done"
+    },
+    {
+     "t": "h",
+     "text": "*1* interrupt, not *64*.",
+     "size": 100
+    },
+    {
+     "t": "p",
+     "text": "Transfer complete, half complete and error flags tell you what happened."
+    }
+   ]
+  },
+  {
+   "say": "The trap: on chips with a data cache, the CPU may read stale data that the DMA already replaced in RAM. Clean or invalidate the cache, or use a non cacheable buffer.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "The trap"
+    },
+    {
+     "t": "pair",
+     "left": [
+      "Cache",
+      "old"
+     ],
+     "right": [
+      "RAM",
+      "new"
+     ],
+     "arrow": "stale!",
+     "broken": 1
+    },
+    {
+     "t": "p",
+     "text": "Invalidate before reading, clean before sending — or use a *non-cacheable* buffer."
+    }
+   ]
+  },
+  {
+   "say": "Use DMA for UART, SPI, ADC samples, and big memory copies. Anywhere bytes move, and the CPU doesn't need to touch them.",
+   "els": [
+    {
+     "t": "kicker",
+     "text": "Use DMA for"
+    },
+    {
+     "t": "bullets",
+     "mark": "✓",
+     "items": [
+      "UART and *SPI* streams",
+      "*ADC* sample buffers",
+      "Large *memory copies*"
+     ]
+    }
+   ]
+  }
+ ]
+}
