@@ -1,0 +1,178 @@
+<!--meta
+title: Inside an ELF File: Sections, Segments and Symbols
+description: What the compiler and linker actually produce: the ELF header, sections like .text, .data and .bss, the program headers the loader uses, symbols and the dynamic linker, explored with readelf on a real program.
+topic: c
+date: 2026-12-02
+read: 13 min read
+order: 30
+lede: Every Linux program, shared library, kernel module and most firmware images start life as an ELF file. Knowing its layout explains where your variables live, why .bss costs no disk space, what the loader does before main(), and how to read the output of readelf and objdump.
+-->
+<h2>What ELF is</h2>
+<p><strong>ELF</strong> (Executable and Linkable Format) is the standard file format for compiled code on Linux and most Unix-like systems, and in embedded toolchains such as <code>arm-none-eabi-gcc</code>. The same format describes four kinds of file:</p>
+<table>
+<thead><tr><th>Kind</th><th>Example</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td>Relocatable object</td><td><code>main.o</code></td><td>The linker, which combines objects</td></tr>
+<tr><td>Executable</td><td><code>/bin/ls</code>, <code>firmware.elf</code></td><td>The kernel loader, or a flash programmer</td></tr>
+<tr><td>Shared object</td><td><code>libc.so.6</code></td><td>The dynamic linker at run time</td></tr>
+<tr><td>Core dump</td><td><code>core.1234</code></td><td>Debuggers</td></tr>
+</tbody>
+</table>
+<p>Linux kernel modules (<code>.ko</code>) are relocatable ELF objects too.</p>
+
+<h2>Two views of the same file</h2>
+<p>An ELF file is described twice, for two different readers:</p>
+<ul>
+<li><strong>Sections</strong> are the <em>linker's</em> view: fine-grained, named pieces such as <code>.text</code> (code), <code>.rodata</code> (constants), <code>.data</code> (initialized variables), <code>.bss</code> (zero-initialized variables) and <code>.symtab</code> (symbols). They're listed in the <em>section header table</em>.</li>
+<li><strong>Segments</strong> are the <em>loader's</em> view: a few large chunks, each saying "map these bytes of the file at this address with these permissions". They're listed in the <em>program header table</em>.</li>
+</ul>
+<p>The linker groups sections with the same permissions into one segment. At run time, only segments matter; a stripped executable can lose its section table entirely and still run.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 360" role="img" aria-label="ELF file layout: ELF header, program header table, sections .interp, .text, .rodata, .data, .bss, section header table; segments group sections into R, R+X, R, R+W load segments">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="0">File on disk</text>
+<rect class="ink" x="0" y="12" width="230" height="30"/><text class="m s" x="10" y="32">ELF header</text>
+<rect class="b" x="0" y="42" width="230" height="30"/><text class="m s" x="10" y="62">program headers (segments)</text>
+<rect class="b" x="0" y="72" width="230" height="30"/><text class="m s" x="10" y="92">.interp  .dynsym  .rela …</text>
+<rect class="sg" x="0" y="102" width="230" height="40"/><text class="m s" x="10" y="127">.plt  .text</text>
+<rect class="b" x="0" y="142" width="230" height="30"/><text class="m s" x="10" y="162">.rodata  .eh_frame</text>
+<rect class="cu" x="0" y="172" width="230" height="40"/><text class="m s" x="10" y="197">.dynamic .got .data</text>
+<rect class="b" x="0" y="212" width="230" height="30"/><text class="m s" x="10" y="232">.symtab .strtab (not loaded)</text>
+<rect class="ink" x="0" y="242" width="230" height="30"/><text class="m s" x="10" y="262">section headers</text>
+</g>
+<g transform="translate(330,20)">
+<text class="h" x="0" y="0">Segments the loader maps</text>
+<rect class="b" x="0" y="42" width="200" height="60" rx="4"/><text class="m s" x="10" y="66">LOAD  R</text><text class="s" x="10" y="86">headers, symbol tables</text>
+<rect class="sg" x="0" y="102" width="200" height="40" rx="4"/><text class="m s" x="10" y="127">LOAD  R E   (code)</text>
+<rect class="b" x="0" y="142" width="200" height="30" rx="4"/><text class="m s" x="10" y="162">LOAD  R     (constants)</text>
+<rect class="cu" x="0" y="172" width="200" height="40" rx="4"/><text class="m s" x="10" y="197">LOAD  RW    (data)</text>
+<rect class="cu" x="0" y="212" width="200" height="40" rx="4" style="stroke-dasharray:4 4"/><text class="m s" x="10" y="232">+ .bss, zero-filled</text><text class="s" x="10" y="248">memory only, no file bytes</text>
+</g>
+<path class="ln dash" d="M250 72h80M250 122h80M250 157h80M250 192h80"/>
+<text class="s" x="20" y="320">Sections with the same permissions share one segment. .symtab and the section headers are never loaded.</text>
+</svg><figcaption>The section view (left) and the segment view (right) of a typical x86-64 executable. Segment boundaries are page-aligned so each can be mapped with its own permissions.</figcaption></figure>
+
+<h2>A real example</h2>
+<p>A tiny program that puts one variable in each common place:</p>
+```c
+#include <stdio.h>
+int counter = 42;            /* .data   : initialized, writable          */
+int buffer[1024];            /* .bss    : zero-initialized, writable     */
+const char banner[] = "hi";  /* .rodata : read-only constant              */
+int main(void) { printf("%s %d\n", banner, counter + buffer[0]); return 0; }
+```
+```bash
+$ gcc -O2 -o hello hello.c
+$ size hello
+   text    data     bss     dec     hex filename
+   1434     604    4128    6166    1816 hello
+```
+<p><code>size</code> already tells a story: <code>buffer</code> is 4 KB, so <code>bss</code> is over 4 KB, yet the file is tiny. <code>.bss</code> records only its <em>size</em>; there's nothing to store, because every byte starts as zero.</p>
+
+<h3>The ELF header</h3>
+```bash
+$ readelf -h hello
+  Class:                             ELF64
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Entry point address:               0x10a0
+```
+<p>The header identifies the file (32 or 64-bit, endianness, target CPU), its type, the <strong>entry point</strong> (where execution starts, which is <code>_start</code> in the C runtime, not <code>main</code>), and where the two header tables are. <code>DYN</code> here means a position-independent executable: it can be loaded at any address, which enables address-space layout randomization.</p>
+
+<h3>Sections</h3>
+```bash
+$ readelf -S -W hello        # (selected lines)
+  [Nr] Name         Type      Address          Off    Size   ES Flg
+  [ 1] .interp      PROGBITS  0000000000000318 000318 00001c 00   A
+  [13] .plt         PROGBITS  0000000000001020 001020 000020 10  AX
+  [16] .text        PROGBITS  0000000000001060 001060 000129 00  AX
+  [18] .rodata      PROGBITS  0000000000002000 002000 00000e 00   A
+  [24] .got         PROGBITS  0000000000003fb8 002fb8 000048 08  WA
+  [25] .data        PROGBITS  0000000000004000 003000 000014 00  WA
+  [26] .bss         NOBITS    0000000000004020 003014 001020 00  WA
+```
+<p>Flags: <code>A</code> = allocated (occupies memory at run time), <code>W</code> = writable, <code>X</code> = executable. Notice <code>.bss</code> has type <code>NOBITS</code> and the same file offset as the end of <code>.data</code>: it takes no space in the file.</p>
+<table>
+<thead><tr><th>Section</th><th>Holds</th></tr></thead>
+<tbody>
+<tr><td><code>.text</code></td><td>Machine code</td></tr>
+<tr><td><code>.rodata</code></td><td>String literals, <code>const</code> data, jump tables</td></tr>
+<tr><td><code>.data</code></td><td>Initialized global and static variables</td></tr>
+<tr><td><code>.bss</code></td><td>Zero-initialized globals and statics (size only)</td></tr>
+<tr><td><code>.init_array</code></td><td>Constructors to run before <code>main</code></td></tr>
+<tr><td><code>.interp</code></td><td>Path of the dynamic linker, e.g. <code>/lib64/ld-linux-x86-64.so.2</code></td></tr>
+<tr><td><code>.dynamic</code>, <code>.got</code>, <code>.plt</code></td><td>Tables used to find shared-library functions at run time</td></tr>
+<tr><td><code>.symtab</code>, <code>.strtab</code></td><td>Symbol names for debuggers and the linker (removed by <code>strip</code>)</td></tr>
+<tr><td><code>.debug_*</code></td><td>DWARF debug information (with <code>-g</code>)</td></tr>
+</tbody>
+</table>
+
+<h3>Segments</h3>
+```bash
+$ readelf -l -W hello        # (selected lines)
+  Type     Offset   VirtAddr           FileSiz  MemSiz   Flg Align
+  INTERP   0x000318 0x0000000000000318 0x00001c 0x00001c R   0x1
+  LOAD     0x000000 0x0000000000000000 0x000648 0x000648 R   0x1000
+  LOAD     0x001000 0x0000000000001000 0x000199 0x000199 R E 0x1000
+  LOAD     0x002000 0x0000000000002000 0x0000ec 0x0000ec R   0x1000
+  LOAD     0x002db8 0x0000000000003db8 0x00025c 0x001288 RW  0x1000
+  GNU_STACK 0x000000 0x0000000000000000 0x000000 0x000000 RW  0x10
+```
+<p>Four <code>LOAD</code> segments, one per permission set. Look at the last one: <code>FileSiz</code> is 0x25c bytes but <code>MemSiz</code> is 0x1288. The loader maps 0x25c bytes from the file and fills the remaining 0x102c bytes with zeros: that's <code>.bss</code>. <code>GNU_STACK</code> without <code>E</code> asks for a non-executable stack.</p>
+
+<h3>Symbols</h3>
+```bash
+$ nm hello | grep -E ' (counter|buffer|banner|main)$'
+000000000000200b R banner        # R = read-only data
+0000000000004040 B buffer        # B = bss
+0000000000004010 D counter       # D = initialized data
+0000000000001060 T main          # T = text (code)
+```
+<p>A <strong>symbol</strong> is a name with an address, size and type. In object files, undefined symbols (<code>U</code> in <code>nm</code>) are references the linker must resolve, such as <code>printf</code> in <code>main.o</code>. "Undefined reference to …" link errors mean no input file defined that symbol.</p>
+
+<h2>From source to running process</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Build and load flow: compiler produces relocatable .o files, linker combines them into an executable ELF, execve maps LOAD segments, dynamic linker loads shared libraries and resolves symbols, then _start calls main">
+<g transform="translate(14,20)">
+<rect class="sg" x="0" y="0" width="120" height="56" rx="6"/><text class="m s" x="12" y="24">main.c</text><text class="m s" x="12" y="44">util.c</text>
+<rect class="b" x="150" y="0" width="120" height="56" rx="6"/><text class="h" x="162" y="24">compiler</text><text class="m s" x="162" y="44">gcc -c</text>
+<rect class="sg" x="300" y="0" width="120" height="56" rx="6"/><text class="m s" x="312" y="24">main.o util.o</text><text class="s" x="312" y="44">relocatable</text>
+<rect class="b" x="450" y="0" width="200" height="56" rx="6"/><text class="h" x="462" y="24">linker (ld)</text><text class="s" x="462" y="44">resolve symbols, place sections</text>
+<path class="ln" d="M120 28h30M270 28h30M420 28h30"/>
+<rect class="cu" x="450" y="90" width="200" height="56" rx="6"/><text class="h" x="462" y="114">hello (ELF exec)</text><text class="s" x="462" y="134">segments + entry point</text>
+<path class="ln" d="M550 56v34"/>
+<rect class="wn" x="200" y="90" width="210" height="56" rx="6"/><text class="h" x="212" y="114">kernel: execve()</text><text class="s" x="212" y="134">map LOAD segments, stack</text>
+<path class="ln" d="M450 118h-40"/>
+<rect class="wn" x="200" y="180" width="210" height="56" rx="6"/><text class="h" x="212" y="204">ld-linux.so</text><text class="s" x="212" y="224">load libc, fix up GOT</text>
+<path class="ln" d="M305 146v34"/>
+<rect class="ink" x="0" y="180" width="170" height="56" rx="6"/><text class="h" x="12" y="204">_start → main()</text><text class="s" x="12" y="224">constructors first</text>
+<path class="ln" d="M200 208h-30"/>
+</g>
+</svg><figcaption>The compiler emits relocatable objects; the linker builds an executable; at run time the kernel maps its segments, and the dynamic linker loads shared libraries before <code>_start</code> calls <code>main</code>.</figcaption></figure>
+<p>When you run a dynamically linked program, the kernel's <code>execve()</code> reads the program headers, maps each <code>LOAD</code> segment, sees the <code>INTERP</code> segment and starts the <strong>dynamic linker</strong> named there instead of your program. The dynamic linker maps the libraries listed as <code>NEEDED</code> (here only <code>libc.so.6</code>), resolves symbols, applies relocations, runs constructors from <code>.init_array</code>, then jumps to your entry point. Functions in shared libraries are called through the <strong>PLT</strong> and <strong>GOT</strong>, tables of addresses filled in at load time (or lazily on first call).</p>
+
+<h2>ELF in embedded work</h2>
+<p>On a microcontroller there's no loader. The linker script places sections at fixed flash and RAM addresses (see <a href="cortex-m-reset-to-main.html">From Reset to main() on a Cortex-M</a>), and the flash programmer reads the ELF's segments to know what to write where. <code>.data</code> has two addresses: its load address in flash (LMA) and its run address in RAM (VMA), which <code>readelf -l</code> shows as different <code>PhysAddr</code> and <code>VirtAddr</code> values. Useful commands:</p>
+```bash
+arm-none-eabi-size firmware.elf                 # flash = text + data, RAM = data + bss
+arm-none-eabi-objcopy -O binary firmware.elf firmware.bin   # raw image for flashing
+arm-none-eabi-nm --size-sort -S firmware.elf | tail          # biggest symbols
+arm-none-eabi-objdump -d -j .isr_vector firmware.elf         # inspect one section
+```
+<div class="pitfall"><strong>Pitfall: .bin files and gaps</strong>
+<p><code>objcopy -O binary</code> writes one flat image from the lowest to the highest loaded address. If a section is placed far away (say a config block at the end of flash), the <code>.bin</code> fills the gap with zeros and can become megabytes. Flash the <code>.elf</code> or <code>.hex</code> instead, or exclude that section.</p></div>
+
+<h2>A command cheat sheet</h2>
+<table>
+<thead><tr><th>Question</th><th>Command</th></tr></thead>
+<tbody>
+<tr><td>What is this file?</td><td><code>file prog</code>, <code>readelf -h prog</code></td></tr>
+<tr><td>Which sections, how big?</td><td><code>readelf -S -W prog</code>, <code>size -A prog</code></td></tr>
+<tr><td>What gets loaded where?</td><td><code>readelf -l -W prog</code></td></tr>
+<tr><td>Which symbols?</td><td><code>nm -C prog</code>, <code>readelf -s prog</code></td></tr>
+<tr><td>Which libraries?</td><td><code>readelf -d prog | grep NEEDED</code>, <code>ldd prog</code> (trusted files only)</td></tr>
+<tr><td>Disassemble</td><td><code>objdump -d prog</code>, <code>objdump -dS prog</code> with source if built with <code>-g</code></td></tr>
+<tr><td>Address → source line</td><td><code>addr2line -e prog 0x1149</code></td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>An ELF file has a header, sections for the linker (<code>.text</code>, <code>.rodata</code>, <code>.data</code>, <code>.bss</code>, symbols) and segments for the loader (<code>LOAD</code> chunks with permissions). <code>.bss</code> takes no file space; the loader zero-fills it. The kernel maps segments, the dynamic linker loads libraries and resolves symbols, and only then does <code>_start</code> call <code>main</code>.</p></div>

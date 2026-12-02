@@ -1,0 +1,171 @@
+<!--meta
+title: Linux Signals: How the Kernel Delivers Them
+description: What signals are, where they come from, default actions, how the kernel marks them pending and runs your handler on the way back to user space, safe handler rules, masks, and a traced example with real output.
+topic: linux
+date: 2026-12-02
+read: 12 min read
+order: 70
+lede: Ctrl+C, a segmentation fault, a child exiting and systemctl stop all reach a process the same way: as a signal. Signals are the kernel's way of interrupting a program asynchronously. Understanding how they're delivered explains why handlers are so restricted and why EINTR exists.
+-->
+<h2>What a signal is</h2>
+<p>A <strong>signal</strong> is a small numbered notification sent to a process or thread. It carries little more than its number. When it arrives, the process does one of three things: runs the <strong>default action</strong>, <strong>ignores</strong> it, or runs a <strong>handler</strong> function it registered.</p>
+<table>
+<thead><tr><th>Signal</th><th>No.</th><th>Typical source</th><th>Default action</th></tr></thead>
+<tbody>
+<tr><td><code>SIGINT</code></td><td>2</td><td>Ctrl+C in the terminal</td><td>Terminate</td></tr>
+<tr><td><code>SIGQUIT</code></td><td>3</td><td>Ctrl+\</td><td>Terminate + core dump</td></tr>
+<tr><td><code>SIGKILL</code></td><td>9</td><td><code>kill -9</code>, OOM killer</td><td>Terminate (can't be caught)</td></tr>
+<tr><td><code>SIGSEGV</code></td><td>11</td><td>Invalid memory access (MMU fault)</td><td>Terminate + core dump</td></tr>
+<tr><td><code>SIGPIPE</code></td><td>13</td><td>Writing to a pipe/socket with no reader</td><td>Terminate</td></tr>
+<tr><td><code>SIGTERM</code></td><td>15</td><td><code>kill</code>, <code>systemctl stop</code>, shutdown</td><td>Terminate</td></tr>
+<tr><td><code>SIGCHLD</code></td><td>17*</td><td>A child process exited or stopped</td><td>Ignore</td></tr>
+<tr><td><code>SIGSTOP</code> / <code>SIGTSTP</code></td><td>19 / 20*</td><td>Debugger / Ctrl+Z</td><td>Stop (SIGSTOP can't be caught)</td></tr>
+<tr><td><code>SIGUSR1</code>, <code>SIGUSR2</code></td><td>10, 12*</td><td>Applications, e.g. "reopen log files"</td><td>Terminate</td></tr>
+</tbody>
+</table>
+<p>* Numbers marked are for x86 and Arm Linux; a few differ on other architectures. Use names, not numbers. <code>kill -l</code> lists them all, including the real-time signals <code>SIGRTMIN</code>…<code>SIGRTMAX</code>, which queue instead of merging and can carry a value.</p>
+
+<h2>Where signals come from</h2>
+<ul>
+<li><strong>Another process</strong>: <code>kill(pid, sig)</code>, <code>kill</code> command, <code>pkill</code>.</li>
+<li><strong>The terminal driver</strong>: Ctrl+C sends <code>SIGINT</code> to the foreground process group.</li>
+<li><strong>The CPU, via the kernel</strong>: a fault caused by the current instruction becomes a <em>synchronous</em> signal to the thread that caused it: <code>SIGSEGV</code> for a bad address, <code>SIGFPE</code> for integer divide by zero, <code>SIGILL</code> for an illegal instruction, <code>SIGBUS</code> for some alignment and mmap errors.</li>
+<li><strong>The kernel itself</strong>: <code>SIGCHLD</code> when a child exits, <code>SIGPIPE</code> on a broken pipe, <code>SIGALRM</code> from a timer, <code>SIGKILL</code> from the OOM killer.</li>
+</ul>
+
+<h2>How delivery works</h2>
+<p>Sending a signal doesn't run anything immediately. Delivery happens in two separate steps:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 400" role="img" aria-label="Signal delivery: sender calls kill, kernel sets bit in target's pending set and wakes it; later, on its next return to user space, the kernel checks pending signals, builds a signal frame on the user stack, and returns into the handler; the handler returns through sigreturn, which restores the original context">
+<g transform="translate(20,14)">
+<text class="h" x="0" y="14">1. Generation</text>
+<rect class="b" x="0" y="28" width="170" height="50" rx="6"/><text class="m s" x="12" y="50">kill(pid, SIGUSR1)</text><text class="s" x="12" y="68">or a fault, or the tty</text>
+<rect class="cu" x="220" y="28" width="230" height="50" rx="6"/><text class="h" x="234" y="50">set bit in pending set</text><text class="s" x="234" y="68">target's task_struct</text>
+<rect class="b" x="490" y="28" width="150" height="50" rx="6"/><text class="s" x="502" y="50">wake target if it</text><text class="s" x="502" y="68">sleeps interruptibly</text>
+<path class="ln" d="M170 53h50M450 53h40"/>
+
+<text class="h" x="0" y="124">2. Delivery (later, in the target)</text>
+<rect class="wn" x="0" y="138" width="200" height="56" rx="6"/><text class="s" x="12" y="160">returning to user space</text><text class="s" x="12" y="178">after syscall / interrupt</text>
+<rect class="cu" x="230" y="138" width="200" height="56" rx="6"/><text class="s" x="242" y="160">unblocked signal</text><text class="s" x="242" y="178">pending? pick one</text>
+<rect class="cu" x="460" y="138" width="180" height="56" rx="6"/><text class="s" x="472" y="160">push signal frame on</text><text class="s" x="472" y="178">user stack (saved regs)</text>
+<path class="ln" d="M200 166h30M430 166h30"/>
+<rect class="sg" x="460" y="226" width="180" height="56" rx="6"/><text class="s" x="472" y="248">return to user mode</text><text class="s" x="472" y="266">at the handler</text>
+<path class="ln" d="M550 194v32"/>
+<rect class="sg" x="230" y="226" width="200" height="56" rx="6"/><text class="m s" x="242" y="248">on_signal(sig)</text><text class="s" x="242" y="266">runs, returns</text>
+<path class="ln" d="M460 254h-30"/>
+<rect class="wn" x="0" y="226" width="200" height="56" rx="6"/><text class="m s" x="12" y="248">rt_sigreturn()</text><text class="s" x="12" y="266">via a trampoline</text>
+<path class="ln" d="M230 254h-30"/>
+<rect class="ink" x="0" y="312" width="640" height="44" rx="6"/><text class="s" x="12" y="338">kernel restores the saved registers from the frame; the program continues where it was interrupted</text>
+<path class="ln" d="M100 282v30"/>
+</g>
+</svg><figcaption>Generation only marks the signal pending. Delivery happens when the target thread next returns from the kernel to user space.</figcaption></figure>
+<ol>
+<li><strong>Generation.</strong> The kernel sets the signal's bit in the target's <em>pending</em> set and, if the target is in an interruptible sleep (such as <code>read()</code> on a socket), wakes it.</li>
+<li><strong>Delivery.</strong> Every time a thread is about to return from kernel mode to user mode (after a <a href="system-calls-arm64-x86-64.html">system call</a>, an interrupt or a fault), the kernel checks for pending, unblocked signals. For one with a handler, it saves the thread's registers in a <strong>signal frame</strong> on the user stack and changes the return address so the thread "returns" into the handler.</li>
+<li><strong>Return.</strong> The handler's return address points to a tiny trampoline that calls <code>rt_sigreturn()</code>. The kernel reads the saved registers back from the frame, and the program continues exactly where it was interrupted.</li>
+</ol>
+<p>Standard signals don't queue: if <code>SIGUSR1</code> is sent five times while pending, it's delivered once. A pending signal is a bit, not a counter.</p>
+
+<h2>A worked example</h2>
+```c
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t got_signal;
+
+static void on_signal(int sig)
+{
+    got_signal = sig;                 /* only async-signal-safe work in here */
+}
+
+int main(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);         /* write() to a closed pipe returns EPIPE instead of killing us */
+
+    printf("pid %d waiting for signals\n", getpid());
+    fflush(stdout);
+    while (got_signal != SIGTERM) {
+        pause();                      /* sleep until any handled signal arrives */
+        printf("received signal %d (%s)\n", got_signal, strsignal(got_signal));
+        fflush(stdout);
+    }
+    printf("cleaning up and exiting\n");
+    return 0;
+}
+```
+<p>Sending <code>SIGUSR1</code> and then <code>SIGTERM</code> from another shell (real output):</p>
+```text
+pid 270 waiting for signals
+received signal 10 (User defined signal 1)
+received signal 15 (Terminated)
+cleaning up and exiting
+exit status: 0
+```
+<p>Because <code>SIGTERM</code> was caught, the program shut down cleanly with exit status 0. The same <code>strace</code>d run shows the delivery mechanism directly:</p>
+```bash
+$ strace -e trace=rt_sigaction,pause,rt_sigreturn ./sig
+rt_sigaction(SIGTERM, {sa_handler=0x…, sa_mask=[], sa_flags=SA_RESTORER|SA_RESTART, …}, NULL, 8) = 0
+rt_sigaction(SIGUSR1, {sa_handler=0x…, sa_mask=[], sa_flags=SA_RESTORER|SA_RESTART, …}, NULL, 8) = 0
+pause()                                 = ? ERESTARTNOHAND (To be restarted if no handler)
+--- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=273, si_uid=0} ---
+rt_sigreturn({mask=[]})                 = -1 EINTR (Interrupted system call)
+pause()                                 = ? ERESTARTNOHAND (To be restarted if no handler)
+--- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=273, si_uid=0} ---
+rt_sigreturn({mask=[]})                 = -1 EINTR (Interrupted system call)
++++ exited with 0 +++
+```
+<p>You can see each step: <code>pause()</code> is sleeping in the kernel, the signal arrives (<code>---</code> line, with the sender's PID), the handler runs, and <code>rt_sigreturn</code> brings the thread back. <code>pause()</code> then returns <code>EINTR</code>, which is its documented behaviour. <code>SA_RESTORER</code> is set by glibc: it supplies the trampoline that calls <code>rt_sigreturn</code>.</p>
+<p>Compare <code>SIGKILL</code>, which no process can catch:</p>
+```bash
+$ sleep 30 & kill -9 $!; wait $!; echo "status $?"
+Killed
+status 137          # 128 + 9: terminated by signal 9
+```
+
+<h2>Rules for handlers</h2>
+<p>A handler can run between <em>any</em> two instructions of your program, including in the middle of <code>malloc()</code> or <code>printf()</code> while they hold internal locks. Calling those again from the handler can deadlock or corrupt their state. So:</p>
+<ul>
+<li>Call only <strong>async-signal-safe</strong> functions (listed in <code>man 7 signal-safety</code>): <code>write()</code>, <code>_exit()</code>, <code>kill()</code>, <code>sem_post()</code> and a few dozen others. Not <code>printf</code>, <code>malloc</code>, <code>free</code> or most of the C library.</li>
+<li>Share state with the main program only through <code>volatile sig_atomic_t</code> variables or lock-free atomics.</li>
+<li>Save and restore <code>errno</code> if the handler calls anything that may change it.</li>
+<li>Best pattern: set a flag (as above), or write a byte to a pipe ("self-pipe trick"), and do the real work in the main loop.</li>
+</ul>
+<h3>Even better: signalfd</h3>
+<p>Linux can turn signals into ordinary file reads. Block the signals, then read them from a <code>signalfd</code> in your event loop alongside sockets, with no handler and none of its restrictions:</p>
+```c
+sigset_t set;
+sigemptyset(&set);
+sigaddset(&set, SIGTERM);
+sigaddset(&set, SIGINT);
+sigprocmask(SIG_BLOCK, &set, NULL);         /* stop normal delivery */
+int sfd = signalfd(-1, &set, SFD_CLOEXEC);  /* poll()/epoll() on it like any fd */
+
+struct signalfd_siginfo si;
+read(sfd, &si, sizeof si);                  /* si.ssi_signo, si.ssi_pid … */
+```
+
+<h2>Masks, EINTR and threads</h2>
+<ul>
+<li><strong>Blocking</strong>: each thread has a signal mask (<code>sigprocmask()</code>, <code>pthread_sigmask()</code>). Blocked signals stay pending until unblocked. Use this around critical sections.</li>
+<li><strong>EINTR</strong>: if a signal handler runs while a thread is blocked in a slow system call, that call may return <code>-1</code> with <code>errno == EINTR</code>. <code>SA_RESTART</code> makes the kernel restart most such calls automatically, but not all (<code>pause</code>, <code>select</code>, <code>poll</code>, <code>nanosleep</code> and others always return <code>EINTR</code>).</li>
+<li><strong>Threads</strong>: signal <em>handlers</em> are per process; <em>masks</em> are per thread. A process-directed signal goes to any one thread that doesn't block it. Faults go to the faulting thread. A common design blocks all signals in every thread and handles them in one dedicated thread with <code>sigwait()</code> or a <code>signalfd</code>.</li>
+</ul>
+
+<h2>Signals you will meet in practice</h2>
+<ul>
+<li><strong>Graceful shutdown</strong>: systemd sends <code>SIGTERM</code>, waits (90 s by default, <code>TimeoutStopSec=</code>), then <code>SIGKILL</code>. Handle <code>SIGTERM</code> to flush data and exit cleanly.</li>
+<li><strong>Exit status 128+N</strong> in shells means "killed by signal N": 137 is <code>SIGKILL</code> (often the OOM killer, see <a href="cgroups-v1-v2-resource-control.html">cgroups</a>), 139 is <code>SIGSEGV</code>, 143 is <code>SIGTERM</code>.</li>
+<li><strong>SIGPIPE</strong> kills servers that write to a closed socket. Ignore it and handle <code>EPIPE</code>, or use <code>MSG_NOSIGNAL</code> with <code>send()</code>.</li>
+<li><strong>Core dumps</strong> on <code>SIGSEGV</code>: <code>ulimit -c unlimited</code>, or <code>coredumpctl</code> on systemd systems, then open the dump in <code>gdb</code>.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A signal is generated by marking it pending on the target, and delivered when the target next returns from the kernel to user space: the kernel saves its registers in a frame on the user stack, runs the handler, and restores them through <code>rt_sigreturn</code>. Because handlers interrupt arbitrary code, keep them to setting a flag, or use <code>signalfd</code>. <code>SIGKILL</code> and <code>SIGSTOP</code> can't be caught.</p></div>

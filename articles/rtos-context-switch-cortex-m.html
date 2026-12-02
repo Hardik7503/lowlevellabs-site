@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How an RTOS Context Switch Works on ARM Cortex-M | LowLevel Labs</title>
+<meta name="description" content="What a task&#x27;s context is, how Cortex-M hardware stacks registers on exception entry, why RTOSes switch tasks in the PendSV exception, the SysTick tick, MSP vs PSP, the FPU lazy-stacking case, and a complete PendSV handler explained line by line.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rtos-context-switch-cortex-m.html">
+<meta property="og:title" content="How an RTOS Context Switch Works on ARM Cortex-M"><meta property="og:description" content="What a task&#x27;s context is, how Cortex-M hardware stacks registers on exception entry, why RTOSes switch tasks in the PendSV exception, the SysTick tick, MSP vs PSP, the FPU lazy-stacking case, and a complete PendSV handler explained line by line.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rtos-context-switch-cortex-m.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rtos-context-switch-cortex-m.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rtos-context-switch-cortex-m.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "How an RTOS Context Switch Works on ARM Cortex-M", "description": "What a task's context is, how Cortex-M hardware stacks registers on exception entry, why RTOSes switch tasks in the PendSV exception, the SysTick tick, MSP vs PSP, the FPU lazy-stacking case, and a complete PendSV handler explained line by line.", "datePublished": "2026-12-02", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>How an RTOS Context Switch Works on ARM Cortex-M</h1>
+<p class="lede">An RTOS makes one CPU core look like many: each task runs as if it owned the processor. The trick is the context switch, which saves one task's registers and restores another's in about a microsecond. On Cortex-M, the hardware does half of the work for you, and the PendSV exception is designed specifically for the other half.</p>
+<div class="byline"><span>14 min read</span><span>2 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rtos-context-switch-cortex-m.png" width="1600" height="840" alt="Cover diagram: How an RTOS Context Switch Works on ARM Cortex-M" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-context-means">What &quot;context&quot; means</a></li><li><a href="#hardware-help-automatic-stacking">Hardware help: automatic stacking</a></li><li><a href="#two-stack-pointers-msp-and-psp">Two stack pointers: MSP and PSP</a></li><li><a href="#systick-and-pendsv-deciding-and-switching">SysTick and PendSV: deciding and switching</a></li><li><a href="#the-pendsv-handler-line-by-line">The PendSV handler, line by line</a></li><li><a href="#starting-a-brand-new-task">Starting a brand-new task</a></li><li><a href="#the-fpu-case-lazy-stacking">The FPU case: lazy stacking</a></li><li><a href="#how-long-does-it-take">How long does it take?</a></li><li><a href="#bugs-this-explains">Bugs this explains</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-context-means">What "context" means</h2>
+<p>A task's <strong>context</strong> is everything the CPU needs to resume it later exactly where it stopped: its registers and its stack. On a Cortex-M3/M4/M7 that's:</p>
+<ul>
+<li>General registers <code>R0</code>–<code>R12</code></li>
+<li><code>SP</code> (stack pointer), <code>LR</code> (link register), <code>PC</code> (program counter)</li>
+<li><code>xPSR</code> (flags, Thumb bit, exception number)</li>
+<li>With an FPU: <code>S0</code>–<code>S31</code> and <code>FPSCR</code></li>
+</ul>
+<p>Each task has its own stack in RAM and a <strong>Task Control Block (TCB)</strong>. The trick every RTOS uses: <em>save the registers on the task's own stack, and store only the stack pointer in the TCB</em>. Switching tasks then means saving one stack pointer and loading another.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Two tasks each with a TCB holding a saved stack pointer and a stack in RAM containing its saved registers; the CPU's PSP points to the running task's stack">
+<g transform="translate(20,20)">
+<rect class="sg" x="0" y="0" width="190" height="56" rx="6"/><text class="h" x="12" y="22">TCB: task A (running)</text><text class="m s" x="12" y="42">topOfStack: (live)</text>
+<rect class="cu" x="0" y="80" width="190" height="56" rx="6"/><text class="h" x="12" y="102">TCB: task B (ready)</text><text class="m s" x="12" y="122">topOfStack: 0x20001F40</text>
+<rect class="ink" x="0" y="170" width="190" height="56" rx="6"/><text class="h" x="12" y="192">CPU</text><text class="m s" x="12" y="212">PSP → task A's stack</text>
+</g>
+<g transform="translate(300,20)">
+<text class="s" x="0" y="0">task B's stack (RAM), saved context</text>
+<rect class="b" x="0" y="10" width="170" height="26"/><text class="m s" x="10" y="28">xPSR</text>
+<rect class="b" x="0" y="36" width="170" height="26"/><text class="m s" x="10" y="54">PC (resume here)</text>
+<rect class="b" x="0" y="62" width="170" height="26"/><text class="m s" x="10" y="80">LR, R12, R3–R0</text>
+<rect class="wn" x="0" y="88" width="170" height="26"/><text class="m s" x="10" y="106">R11 … R4</text>
+<rect class="b" x="0" y="114" width="170" height="26" style="stroke-dasharray:4 4"/><text class="s" x="10" y="132">free stack below</text>
+<text class="s" x="180" y="56">stacked by hardware</text><text class="s" x="180" y="74">on exception entry</text>
+<text class="s" x="180" y="106">stacked by RTOS code</text>
+<path class="ln dash" d="M-90 123h80"/><text class="m s" x="-86" y="118">0x20001F40</text>
+</g>
+</svg><figcaption>A suspended task is just a stack holding its registers, plus a TCB remembering where that stack's top is.</figcaption></figure>
+
+<h2 id="hardware-help-automatic-stacking">Hardware help: automatic stacking</h2>
+<p>When any exception or interrupt is taken, a Cortex-M core automatically pushes eight registers onto the current stack: <code>R0</code>–<code>R3</code>, <code>R12</code>, <code>LR</code>, <code>PC</code> and <code>xPSR</code>. These are exactly the registers the C calling convention says a function may clobber, so an interrupt handler can be an ordinary C function. On return, the hardware pops them again.</p>
+<p>The core then puts a special <strong><code>EXC_RETURN</code></strong> value in <code>LR</code> (for example <code>0xFFFFFFFD</code>). When the handler executes <code>bx lr</code> with that value, the hardware knows to perform an exception return, which stack to pop from and whether there is FPU state.</p>
+<p>So an RTOS only has to save the remaining registers, <code>R4</code>–<code>R11</code> (and <code>S16</code>–<code>S31</code> when the FPU is used), and swap stack pointers.</p>
+
+<h2 id="two-stack-pointers-msp-and-psp">Two stack pointers: MSP and PSP</h2>
+<ul>
+<li><strong>MSP</strong> (main stack pointer) is used by exception handlers and by code before the scheduler starts.</li>
+<li><strong>PSP</strong> (process stack pointer) is used by tasks.</li>
+</ul>
+<p>Tasks run on the PSP; interrupts always run on the MSP. Interrupt nesting therefore never consumes task stack space, and the context switch code can change the PSP freely while it is itself running on the MSP. <code>EXC_RETURN = 0xFFFFFFFD</code> means "return to Thread mode, using the PSP".</p>
+
+<h2 id="systick-and-pendsv-deciding-and-switching">SysTick and PendSV: deciding and switching</h2>
+<p>Two exceptions divide the work:</p>
+<ul>
+<li><strong>SysTick</strong> is a timer interrupt, typically every 1 ms: the RTOS <em>tick</em>. Its handler advances time, wakes tasks whose delays expired and decides whether a different task should run. It doesn't switch.</li>
+<li><strong>PendSV</strong> ("pendable service call") does the actual switch. Any code that decides a switch is needed (SysTick, an ISR that gives a semaphore, a task that blocks) just sets the PendSV pending bit.</li>
+</ul>
+<p>PendSV is given the <strong>lowest exception priority</strong>. That's the key design idea: it runs only after every other interrupt handler has finished, so a context switch never happens in the middle of an ISR, and several requests to switch during one burst of interrupts produce a single switch.</p>
+<pre><code class="language-c">#define ICSR (*(volatile uint32_t *)0xE000ED04)    /* SCB-&gt;ICSR */
+#define PENDSVSET (1u &lt;&lt; 28)
+
+void request_context_switch(void)
+{
+    ICSR = PENDSVSET;          /* PendSV runs as soon as no higher-priority handler is active */
+}</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="Timeline: task A runs, UART IRQ preempts and gives a semaphore that readies task B, sets PendSV pending; IRQ returns, PendSV tail-chains, saves A's R4-R11 and PSP, loads B's, returns; task B runs">
+<text class="m s" x="20" y="48">task A</text><text class="m s" x="20" y="98">UART IRQ</text><text class="m s" x="20" y="148">PendSV</text><text class="m s" x="20" y="198">task B</text>
+<path class="ln" d="M110 44h560M110 94h560M110 144h560M110 194h560"/>
+<rect class="sg" x="110" y="30" width="120" height="28" rx="3"/><text class="s" x="120" y="49">running</text>
+<rect class="wn" x="230" y="80" width="140" height="28" rx="3"/><text class="s" x="236" y="99">give sem, B ready</text>
+<path class="lc" d="M350 108v22"/><text class="s tc" x="244" y="126">set PENDSVSET</text>
+<rect class="cu" x="370" y="130" width="140" height="28" rx="3"/><text class="s" x="376" y="149">save A, load B</text>
+<rect class="sg" x="510" y="180" width="160" height="28" rx="3"/><text class="s" x="520" y="199">running</text>
+<text class="s" x="110" y="244">Hardware stacked A's R0–R3, R12, LR, PC, xPSR when the IRQ was taken. The IRQ</text>
+<text class="s" x="110" y="262">tail-chains straight into PendSV, which saves R4–R11, swaps PSP, and returns into B.</text>
+</svg><figcaption>An interrupt makes a higher-priority task ready. The switch is deferred to PendSV, which runs once all other interrupts are done.</figcaption></figure>
+
+<h2 id="the-pendsv-handler-line-by-line">The PendSV handler, line by line</h2>
+<p>This is the classic structure used by FreeRTOS and most Cortex-M RTOSes, simplified to its core (no FPU yet). <code>current_tcb</code> points to the running task's TCB, whose first field is the saved stack pointer.</p>
+<pre><code class="language-c">struct tcb {
+    uint32_t *sp;               /* MUST be the first member: the asm uses offset 0 */
+    /* priority, state, name, ... */
+};
+
+extern struct tcb *volatile current_tcb;
+void scheduler_pick_next(void); /* C: sets current_tcb to the next task to run */
+
+__attribute__((naked)) void PendSV_Handler(void)
+{
+    __asm volatile(
+        "   mrs     r0, psp            \n" /* r0 = task A's stack pointer (after hw stacking) */
+        "   ldr     r3, =current_tcb   \n"
+        "   ldr     r2, [r3]           \n" /* r2 = current_tcb (task A)                       */
+        "   stmdb   r0!, {r4-r11}      \n" /* push R4-R11 onto task A's stack                 */
+        "   str     r0, [r2]           \n" /* save A's stack pointer in A's TCB               */
+
+        "   push    {r3, lr}           \n" /* keep &amp;current_tcb and EXC_RETURN                */
+        "   mov     r0, #0x50          \n" /* mask interrupts that may call RTOS APIs         */
+        "   msr     basepri, r0        \n"
+        "   dsb                        \n"
+        "   isb                        \n"
+        "   bl      scheduler_pick_next\n" /* C code chooses task B, updates current_tcb      */
+        "   mov     r0, #0             \n"
+        "   msr     basepri, r0        \n" /* unmask                                          */
+        "   pop     {r3, lr}           \n"
+
+        "   ldr     r1, [r3]           \n" /* r1 = current_tcb (now task B)                   */
+        "   ldr     r0, [r1]           \n" /* r0 = B's saved stack pointer                    */
+        "   ldmia   r0!, {r4-r11}      \n" /* pop B's R4-R11                                  */
+        "   msr     psp, r0            \n" /* PSP now points at B's hardware-stacked frame    */
+        "   isb                        \n"
+        "   bx      lr                 \n" /* EXC_RETURN: hardware pops R0-R3,R12,LR,PC,xPSR  */
+        "   .ltorg                     \n"
+    );
+}</code></pre>
+<ol>
+<li><strong>Read the PSP.</strong> By now the hardware has already pushed task A's caller-saved registers onto A's stack.</li>
+<li><strong>Push R4–R11</strong> below them with <code>stmdb</code> (store multiple, decrement before). A's context is now complete on A's stack.</li>
+<li><strong>Save the stack pointer</strong> into A's TCB.</li>
+<li><strong>Pick the next task</strong> in C. <code>BASEPRI</code> temporarily masks interrupts at or below the RTOS's syscall priority (0x50 here, matching FreeRTOS's <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code> idea) so the ready lists can't change underneath, while higher-priority interrupts that never call the RTOS still run.</li>
+<li><strong>Load B's stack pointer</strong> from its TCB, pop R4–R11, and set the PSP to what's left: B's hardware-stacked frame.</li>
+<li><strong><code>bx lr</code></strong> with <code>EXC_RETURN</code>. The hardware pops R0–R3, R12, LR, PC and xPSR from the new PSP, and execution continues inside task B exactly where B was suspended.</li>
+</ol>
+<p>The handler is <code>naked</code> so the compiler adds no prologue that would push registers onto the wrong stack.</p>
+
+<h2 id="starting-a-brand-new-task">Starting a brand-new task</h2>
+<p>A new task has never been suspended, so there's nothing to restore. The RTOS <strong>fakes</strong> a saved context when it creates the task, so that the first switch "returns" into the task's entry function:</p>
+<pre><code class="language-c">uint32_t *task_stack_init(uint32_t *top, void (*entry)(void *), void *arg)
+{
+    *--top = 0x01000000;             /* xPSR: Thumb bit set (mandatory on Cortex-M)  */
+    *--top = (uint32_t)entry;        /* PC: start here                                */
+    *--top = (uint32_t)task_exit_error; /* LR: if the task function ever returns      */
+    top -= 4;                        /* R12, R3, R2, R1: don't care                    */
+    *--top = (uint32_t)arg;          /* R0: the task's argument                        */
+    top -= 8;                        /* R11..R4: don't care                            */
+    return top;                      /* store this in the new task's TCB               */
+}</code></pre>
+<p>The first task is launched differently: startup code sets the PSP to that task's prepared stack and triggers an exception (FreeRTOS uses <code>svc 0</code>) whose return unwinds the fake frame.</p>
+
+<h2 id="the-fpu-case-lazy-stacking">The FPU case: lazy stacking</h2>
+<p>Cortex-M4F and M7 have an FPU with 32 more registers. Saving them on every interrupt would be slow, so the hardware uses <strong>lazy stacking</strong>: it reserves space for <code>S0</code>–<code>S15</code> and <code>FPSCR</code> but only actually writes them if the handler uses the FPU. <code>EXC_RETURN</code> bit 4 tells you whether the interrupted context had active FPU state (0 = yes, as in <code>0xFFFFFFED</code>). A context switch then also needs:</p>
+<pre><code class="language-armasm">    tst     lr, #0x10            @ bit 4 clear → task used the FPU
+    it      eq
+    vstmdbeq r0!, {s16-s31}      @ save the callee-saved FPU registers too
+    stmdb   r0!, {r4-r11, lr}    @ and save EXC_RETURN with the context
+    @ ... on restore: ldmia r0!, {r4-r11, lr}; tst lr,#0x10; it eq; vldmiaeq r0!, {s16-s31}</code></pre>
+<p>Saving <code>LR</code> per task matters because each task may or may not use the FPU, so each has its own <code>EXC_RETURN</code> value.</p>
+
+<h2 id="how-long-does-it-take">How long does it take?</h2>
+<p>Hardware stacking takes about 12 cycles on entry and a similar amount on return; the handler itself is a few dozen instructions plus the C scheduler call. On a Cortex-M4 at 100 MHz, a full task switch typically lands in the 1–2 µs range, depending on the RTOS and whether FPU registers are saved. Measure it on your own board by toggling a GPIO at the start and end of PendSV, or with the DWT cycle counter.</p>
+
+<h2 id="bugs-this-explains">Bugs this explains</h2>
+<ul>
+<li><strong>HardFault right after the first switch</strong>: a fake initial frame without the Thumb bit (<code>0x01000000</code>) in xPSR, or a TCB whose first field isn't the stack pointer.</li>
+<li><strong>Random corruption in one task</strong>: stack overflow into a neighbouring task's stack or TCB. Enable the RTOS's stack overflow check, or use an MPU guard region at the bottom of each stack.</li>
+<li><strong>Crashes when ISRs call RTOS APIs</strong>: the ISR's priority is above the RTOS's syscall threshold, so it runs while the scheduler's lists are being changed. On Cortex-M, lower numbers mean <em>higher</em> priority.</li>
+<li><strong>Float values corrupted across tasks</strong>: FPU context not saved, or lazy stacking disabled in one place and assumed in another.</li>
+</ul>
+<p>See also <a href="cortex-m-reset-to-main.html">From Reset to main() on a Cortex-M</a> for the vector table that holds <code>PendSV_Handler</code> and <code>SysTick_Handler</code>, and <a href="rtos-semaphore-mutex-queue.html">Semaphore, Mutex or Queue?</a> for what makes tasks ready in the first place.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Each task's context lives on its own stack, with only the stack pointer kept in its TCB. On exception entry, Cortex-M hardware stacks R0–R3, R12, LR, PC and xPSR; the RTOS's PendSV handler (lowest priority, so it runs after all other interrupts) pushes R4–R11, saves the PSP, picks the next task, restores its R4–R11 and PSP, and returns with <code>EXC_RETURN</code> so the hardware unstacks the new task's registers.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="vxworks-architecture-tasks.html"><small>Previous in RTOS & VxWorks</small><span>VxWorks Architecture: Tasks, RTPs, BSPs and VxBus</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

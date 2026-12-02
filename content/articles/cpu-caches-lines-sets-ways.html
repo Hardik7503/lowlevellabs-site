@@ -1,0 +1,193 @@
+<!--meta
+title: How CPU Caches Work: Lines, Sets, Ways and Locality
+description: Why CPUs have caches, the memory hierarchy with measured latencies, cache lines, how an address selects a set and way, write-back vs write-through, the three kinds of miss, and code patterns measured 20x apart.
+topic: cpu
+date: 2026-12-02
+read: 14 min read
+featured: 1
+order: 25
+lede: A modern core can execute several instructions per nanosecond, but a trip to DRAM takes around a hundred nanoseconds. Caches hide that gap, and how your code walks through memory decides whether they succeed. This article explains how caches are organized, with measurements from a real machine.
+-->
+<h2>The problem: memory is far away</h2>
+<p>Processor speed grew much faster than DRAM speed for decades. Today a core runs at 2–5 GHz, while a DRAM access takes roughly 60–120 ns after the request leaves the chip. Without help, the CPU would spend almost all its time waiting.</p>
+<p>A <strong>cache</strong> is a small, fast memory close to the core that keeps copies of recently used data. Most programs reuse data heavily, so most accesses can be served from a cache instead of DRAM.</p>
+
+<h2>The hierarchy, measured</h2>
+<p>To measure real latencies, this program builds a randomly ordered chain of pointers spread over a working set of a given size and follows it. Every load depends on the previous one, and the random order stops the hardware prefetcher from guessing ahead, so the time per step is the true latency of wherever the data lives.</p>
+```c
+/* chase.c: average load latency vs working-set size.  gcc -O2 chase.c -o chase */
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <time.h>
+
+static double now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+int main(void)
+{
+    for (size_t kb = 4; kb <= 256 * 1024; kb *= 2) {
+        size_t n = kb * 1024 / 64;                 /* one pointer per 64-byte cache line */
+        char *mem = aligned_alloc(64, n * 64);
+        size_t *order = malloc(n * sizeof *order);
+        for (size_t i = 0; i < n; i++) order[i] = i;
+        for (size_t i = n - 1; i > 0; i--) {       /* random order defeats the prefetcher */
+            size_t j = (size_t)rand() % (i + 1), t = order[i];
+            order[i] = order[j]; order[j] = t;
+        }
+        for (size_t i = 0; i < n; i++)             /* each line points to the next one */
+            *(void **)(mem + order[i] * 64) = mem + order[(i + 1) % n] * 64;
+
+        void **p = (void **)(mem + order[0] * 64);
+        const long steps = 20 * 1000 * 1000;
+        double t0 = now_ns();
+        for (long s = 0; s < steps; s++)
+            p = (void **)*p;                       /* each load depends on the previous */
+        double ns = (now_ns() - t0) / steps;
+        printf("%8zu KB  %6.1f ns per load%s\n", kb, ns, p ? "" : "!");
+        free(order); free(mem);
+    }
+    return 0;
+}
+```
+<p>Real results (selected sizes, best of three runs) on an Intel Xeon virtual machine at 2.3 GHz with a 48 KB L1 data cache and 2 MB L2 per core:</p>
+```text
+       4 KB     1.3 ns per load
+      32 KB     1.3 ns per load      ← fits in L1
+      64 KB     4.6 ns per load      ← spills to L2
+     512 KB     5.2 ns per load
+    1024 KB     7.0 ns per load
+    2048 KB    20.1 ns per load      ← spills to L3
+    8192 KB    41.5 ns per load
+   16384 KB   134.9 ns per load      ← mostly DRAM
+  262144 KB   219.9 ns per load
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 280" role="img" aria-label="Memory hierarchy with measured latencies: registers under 1 ns, L1 1.3 ns at 48 KB, L2 about 5 ns at 2 MB, L3 20 to 40 ns at tens of MB, DRAM 135 to 220 ns at gigabytes">
+<g transform="translate(20,16)">
+<rect class="ink" x="250" y="0" width="140" height="36" rx="4"/><text class="m s" x="262" y="23">registers</text>
+<rect class="sg" x="210" y="44" width="220" height="36" rx="4"/><text class="m s" x="222" y="67">L1   48 KB / core</text>
+<rect class="sg" x="160" y="88" width="320" height="36" rx="4"/><text class="m s" x="172" y="111">L2   2 MB / core</text>
+<rect class="wn" x="100" y="132" width="440" height="36" rx="4"/><text class="m s" x="112" y="155">L3   shared, tens of MB</text>
+<rect class="cu" x="40" y="176" width="560" height="36" rx="4"/><text class="m s" x="52" y="199">DRAM   gigabytes</text>
+<text class="m s" x="560" y="23">&lt; 0.5 ns</text>
+<text class="m s" x="560" y="67">1.3 ns</text>
+<text class="m s" x="560" y="111">≈ 5 ns</text>
+<text class="m s" x="560" y="155">20–40 ns</text>
+<text class="m s" x="470" y="199">135–220 ns</text>
+<text class="s" x="0" y="246">Each level is bigger and slower. Measured values above include TLB misses at the largest sizes.</text>
+</g>
+</svg><figcaption>The measured hierarchy. DRAM is about 150 times slower than L1, so a single cache miss costs as much as hundreds of instructions.</figcaption></figure>
+<p>The steps in the table line up with the cache sizes: flat while the data fits in L1, a jump just past 48 KB, another past L2, and a big one once the working set leaves the caches entirely. (Virtual machines add noise; on bare metal the steps are sharper. The largest sizes also include TLB misses, covered in <a href="virtual-memory-mmu-tlb.html">Virtual Memory: MMU and TLB</a>.)</p>
+
+<h2>Cache lines</h2>
+<p>Caches don't store single bytes. They move memory in fixed blocks called <strong>cache lines</strong>, 64 bytes on almost all current x86 and Arm cores (128 bytes on Apple M-series L2). Reading one byte brings in the whole 64-byte line containing it.</p>
+<p>That's a bet on <strong>spatial locality</strong>: if you used this byte, you'll probably use its neighbours soon. Hardware <strong>prefetchers</strong> go further: when they see you walking forward through memory, they fetch the next lines before you ask.</p>
+
+<h2>Where does a line go? Sets and ways</h2>
+<p>A cache must quickly find whether an address is present. It splits the address into three fields:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 330" role="img" aria-label="Address split for a 32 KB 8-way cache with 64-byte lines: offset bits 5 to 0, index bits 11 to 6 select one of 64 sets, tag is the rest; the set holds 8 ways, each with a tag and 64-byte line; tags are compared in parallel">
+<text class="s" x="20" y="22">Example: 32 KB, 8-way set-associative, 64-byte lines  →  32768 / 64 / 8 = 64 sets</text>
+<g transform="translate(20,36)">
+<rect class="wn" x="0" y="0" width="360" height="40"/><text class="m s" x="14" y="25">tag (bits 47:12)</text>
+<rect class="cu" x="360" y="0" width="140" height="40"/><text class="m s" x="374" y="25">index (11:6)</text>
+<rect class="sg" x="500" y="0" width="140" height="40"/><text class="m s" x="514" y="25">offset (5:0)</text>
+<text class="s" x="364" y="58">selects 1 of 64 sets</text><text class="s" x="504" y="58">byte within line</text>
+</g>
+<g transform="translate(20,120)">
+<text class="h" x="0" y="0">set 23</text>
+<rect class="b" x="0" y="12" width="78" height="34"/><text class="m s" x="8" y="33">way 0</text>
+<rect class="b" x="80" y="12" width="78" height="34"/><text class="m s" x="88" y="33">way 1</text>
+<rect class="sg" x="160" y="12" width="78" height="34"/><text class="m s" x="168" y="33">way 2 ✓</text>
+<rect class="b" x="240" y="12" width="78" height="34"/><text class="m s" x="248" y="33">way 3</text>
+<rect class="b" x="320" y="12" width="78" height="34"/><text class="m s" x="328" y="33">way 4</text>
+<rect class="b" x="400" y="12" width="78" height="34"/><text class="m s" x="408" y="33">way 5</text>
+<rect class="b" x="480" y="12" width="78" height="34"/><text class="m s" x="488" y="33">way 6</text>
+<rect class="b" x="560" y="12" width="78" height="34"/><text class="m s" x="568" y="33">way 7</text>
+<text class="s" x="0" y="74">Each way holds: valid bit, dirty bit, tag, and 64 bytes of data.</text>
+<text class="s" x="0" y="94">All 8 tags in the set are compared with the address tag at once. A match is a hit.</text>
+<text class="s" x="0" y="114">No match is a miss: fetch the line, and evict one of the 8 (usually the least recently used).</text>
+<text class="s" x="0" y="146">An address can live in only one set but in any of its ways. 1 way = direct-mapped;</text>
+<text class="s" x="0" y="166">1 set with all ways = fully associative. Real L1/L2 caches are 4- to 16-way.</text>
+</g>
+</svg><figcaption>A set-associative cache: the middle address bits choose a set, the low bits choose a byte in the line, and the high bits are compared against the tags of every way in that set.</figcaption></figure>
+<ul>
+<li><strong>Offset</strong> (6 bits for 64-byte lines): which byte within the line.</li>
+<li><strong>Index</strong>: which <em>set</em> to look in. Every address maps to exactly one set.</li>
+<li><strong>Tag</strong>: the remaining high bits, stored with the line to identify which memory it holds.</li>
+</ul>
+<p>Each set holds several lines, the <strong>ways</strong>. More ways means fewer collisions but more tags to compare on every access. When a set is full, the <strong>replacement policy</strong> (an approximation of least-recently-used) picks a victim.</p>
+
+<h2>Writes: write-back and write-through</h2>
+<ul>
+<li><strong>Write-back</strong> (almost all CPU caches): a write updates only the cache line and marks it <em>dirty</em>. The line is written to the next level only when evicted. Repeated writes to the same line cost one memory write.</li>
+<li><strong>Write-through</strong>: every write also goes to the next level immediately. Simpler, used in some small or embedded caches and for some memory regions.</li>
+<li><strong>Write-allocate</strong>: on a write miss, the line is first fetched into the cache. Writing a whole buffer you'll never read can therefore waste bandwidth; streaming (non-temporal) stores avoid that.</li>
+</ul>
+<p>Write-back caches are why device drivers must clean caches before DMA on non-coherent systems (see <a href="dma-cache-coherency.html">DMA and Cache Coherency</a>), and multiple cores keep their write-back caches consistent with a protocol such as <a href="cache-coherence-mesi.html">MESI</a>.</p>
+
+<h2>The three kinds of miss</h2>
+<table>
+<thead><tr><th>Miss type</th><th>Cause</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td><strong>Compulsory</strong></td><td>First access to a line ever</td><td>Prefetching; sequential access so the prefetcher helps</td></tr>
+<tr><td><strong>Capacity</strong></td><td>Working set bigger than the cache</td><td>Process data in cache-sized blocks (tiling); smaller data types</td></tr>
+<tr><td><strong>Conflict</strong></td><td>Too many hot addresses map to the same set</td><td>Avoid power-of-two strides; pad arrays</td></tr>
+</tbody>
+</table>
+<p>Multi-core systems add a fourth: <strong>coherence misses</strong>, when another core writes a line you hold, including false sharing.</p>
+
+<h2>Locality in code: a 20× difference</h2>
+<p>C stores 2D arrays row by row. These two loops do exactly the same additions over a 64 MB array; only the order differs:</p>
+```c
+#define N 4096
+static int grid[N][N];            /* 64 MB, rows are contiguous in memory */
+
+for (int i = 0; i < N; i++)       /* row by row: consecutive addresses */
+    for (int j = 0; j < N; j++)
+        sum += grid[i][j];
+
+for (int j = 0; j < N; j++)       /* column by column: jumps 16 KB each step */
+    for (int i = 0; i < N; i++)
+        sum += grid[i][j];
+```
+<p>Real output (<code>gcc -O2</code>, same machine):</p>
+```text
+row-major   :   10.1 ms
+column-major:  218.8 ms   (21.7x slower)
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Row-major traversal uses all 16 ints in each 64-byte line before moving on; column-major traversal uses one int per line and jumps 16 KB, so every access touches a new line">
+<text class="h" x="20" y="22">Row by row</text><text class="h" x="360" y="22">Column by column</text>
+<g transform="translate(20,36)">
+<rect class="sg" x="0" y="0" width="300" height="28"/><text class="s" x="8" y="19">line 0: 16 ints used →</text>
+<rect class="sg" x="0" y="28" width="300" height="28"/><text class="s" x="8" y="47">line 1: 16 ints used →</text>
+<rect class="b" x="0" y="56" width="300" height="28"/><rect class="b" x="0" y="84" width="300" height="28"/>
+<text class="s" x="0" y="134">1 miss per 16 elements; prefetcher streams ahead</text>
+</g>
+<g transform="translate(360,36)">
+<rect class="b" x="0" y="0" width="300" height="28"/><rect class="cu" x="0" y="0" width="19" height="28"/>
+<rect class="b" x="0" y="28" width="300" height="28"/><rect class="cu" x="0" y="28" width="19" height="28"/>
+<rect class="b" x="0" y="56" width="300" height="28"/><rect class="cu" x="0" y="56" width="19" height="28"/>
+<rect class="b" x="0" y="84" width="300" height="28"/><rect class="cu" x="0" y="84" width="19" height="28"/>
+<path class="lc" d="M30 14v84"/>
+<text class="s" x="0" y="134">1 int used per line, next access 16 KB away;</text><text class="s" x="0" y="152">lines are evicted before the next column needs them</text>
+</g>
+</svg><figcaption>Same data, same arithmetic. Walking along rows uses every byte of each fetched line; walking down columns uses 4 bytes of each 64-byte line.</figcaption></figure>
+<p>Row by row, one 64-byte line feeds 16 consecutive <code>int</code>s and the prefetcher streams the next lines ahead. Column by column, each access lands on a different line 16 KB away, so only 4 bytes of each fetched line are used. And because the stride is a power of two, the addresses keep mapping to the same few sets, adding conflict misses on top.</p>
+
+<h2>Practical rules</h2>
+<ul>
+<li><strong>Walk memory in the order it's laid out.</strong> Make the innermost loop index the last array dimension.</li>
+<li><strong>Keep hot data together.</strong> An array of small structs beats a linked list of scattered nodes; put the fields used in the hot loop next to each other, or split rarely used fields into a separate array.</li>
+<li><strong>Make data smaller.</strong> <code>uint16_t</code> instead of <code>int</code> where the range allows puts twice as many elements in each line. Watch struct padding (see <a href="c-struct-padding-alignment-endianness.html">Struct Padding and Alignment</a>).</li>
+<li><strong>Block large computations</strong> (matrix multiply, image filters) into tiles that fit in L1 or L2.</li>
+<li><strong>Measure, don't guess.</strong> <code>perf stat -e cache-misses,cache-references,L1-dcache-load-misses ./prog</code> counts misses; <code>perf c2c</code> finds false sharing; <code>lscpu</code> and <code>getconf -a | grep CACHE</code> show cache sizes.</li>
+</ul>
+<h3>On microcontrollers</h3>
+<p>Many Cortex-M0/M3/M4 parts have no data cache at all, just flash prefetch buffers; Cortex-M7 and the newer M55/M85 have L1 instruction and data caches you must enable, and must manage for DMA. Time-critical code is often placed in <strong>tightly coupled memory (TCM)</strong>, single-cycle RAM next to the core with no cache in the way, so its timing is deterministic.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Caches keep recently used 64-byte lines close to the core: L1 at about 1 ns, DRAM at 100–200 ns on the measured machine. An address's middle bits pick a set, its high bits are matched against the tags of the set's ways, and its low bits pick the byte. Caches reward code that reuses data and walks memory sequentially: the same loop ran over 20× faster row by row than column by column.</p></div>

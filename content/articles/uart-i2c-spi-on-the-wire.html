@@ -1,0 +1,153 @@
+<!--meta
+title: UART, I²C and SPI on the Wire: How the Bits Actually Move
+description: Signal-level explanations of the three most common embedded serial buses: UART frames and baud rate, I²C start/stop, addressing and ACKs, SPI clock modes and chip select, with timing diagrams, a comparison and debugging tips.
+topic: firmware
+date: 2026-12-02
+read: 14 min read
+order: 60
+lede: Nearly every sensor, flash chip, debug console and peripheral IC talks to its processor over UART, I²C or SPI. Each is just a few wires, but they move bits in very different ways. Seeing the waveforms makes datasheets, driver code and logic-analyzer captures far easier to read.
+-->
+<h2>Three buses, three ideas</h2>
+<ul>
+<li><strong>UART</strong>: two devices, no shared clock. Both agree on a speed in advance and time each bit themselves.</li>
+<li><strong>I²C</strong>: two shared wires for many devices. One wire carries the clock, the other carries data, addresses and acknowledgements.</li>
+<li><strong>SPI</strong>: a fast shared clock, separate data wires in each direction, and one chip-select wire per device.</li>
+</ul>
+
+<h2>UART: asynchronous serial</h2>
+<p>A UART (Universal Asynchronous Receiver-Transmitter) uses one wire per direction, <strong>TX</strong> to the other side's <strong>RX</strong>, plus ground. There is no clock wire. The line idles high. Each character is sent as a <strong>frame</strong>:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="UART frame for the character K (0x4B) at 8N1: idle high, start bit low, data bits LSB first 1 1 0 1 0 0 1 0, stop bit high, back to idle">
+<text class="m s" x="20" y="24">'K' = 0x4B = 0100 1011  sent 8N1, least significant bit first</text>
+<g transform="translate(20,40)">
+<path class="lc" d="M0 30h50V90h50V30h100V90h50V30h50V90h100V30h50V90h50V30h100"/>
+<text class="s" x="4" y="22">idle</text>
+<text class="s" x="58" y="112">start</text>
+<text class="m s" x="120" y="22">1</text><text class="m s" x="170" y="22">1</text><text class="m s" x="220" y="112">0</text><text class="m s" x="270" y="22">1</text><text class="m s" x="320" y="112">0</text><text class="m s" x="370" y="112">0</text><text class="m s" x="420" y="22">1</text><text class="m s" x="470" y="112">0</text>
+<text class="s" x="514" y="22">stop</text><text class="s" x="580" y="22">idle</text>
+<text class="s" x="110" y="140">D0 ……………………………………………………………… D7</text>
+<path class="ln dash" d="M100 0v130M500 0v130"/>
+<text class="s" x="0" y="168">At 115200 baud each bit lasts 1/115200 s ≈ 8.68 µs; one 10-bit frame ≈ 86.8 µs → 11 520 bytes/s.</text>
+</g>
+</svg><figcaption>A UART frame: a falling start bit wakes the receiver, then 8 data bits least significant bit first, then a high stop bit.</figcaption></figure>
+<ul>
+<li><strong>Start bit</strong> (low): the falling edge tells the receiver a frame begins. It then samples each following bit in the middle of its time slot, timing itself from its own clock.</li>
+<li><strong>Data bits</strong>: usually 8, least significant bit first.</li>
+<li><strong>Parity</strong> (optional): a simple error check. Rare today.</li>
+<li><strong>Stop bit(s)</strong> (high): guarantees the line returns high so the next start edge is visible.</li>
+</ul>
+<p>"115200 8N1" means 115200 bits per second, 8 data bits, no parity, 1 stop bit: 10 bits on the wire per byte. Because each side keeps time on its own, their clocks must match closely. The receiver resynchronizes on every start bit, so errors accumulate only across one frame; the combined mismatch must stay under roughly 4–5%, and keeping each side within about 2% is the usual rule. That's why UARTs need an accurate clock, and why a baud-rate divider that can't hit 115200 exactly causes garbled characters.</p>
+<div class="note"><strong>UART vs RS-232 vs USB serial</strong>
+<p>"UART" is the logic-level protocol (3.3 V or 1.8 V on an SoC pin). RS-232 is the same framing at ±3–15 V with inverted levels; connecting it straight to a microcontroller pin damages it. RS-485 is differential and multi-drop for long industrial cables. A USB-to-serial adapter presents a UART to your PC.</p></div>
+
+<h2>I²C: two wires, many devices</h2>
+<p>I²C (Inter-Integrated Circuit) uses <strong>SCL</strong> (clock) and <strong>SDA</strong> (data), shared by every device on the bus. Both lines are <strong>open-drain</strong>: devices can only pull them low, and a <strong>pull-up resistor</strong> pulls them high. No device ever drives high, so two devices pulling at once can't short out. That's what makes multiple masters, clock stretching and acknowledgements possible.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="I2C write of one byte as a sequence: START, 7-bit address 0x48, W bit, ACK from device, 8 data bits, ACK from device, STOP; below, START is SDA falling while SCL is high and STOP is SDA rising while SCL is high">
+<g transform="translate(20,20)">
+<text class="s" x="0" y="0">One I²C write of one byte to the device at address 0x48 (each box = bits on SDA, one per SCL clock)</text>
+<rect class="ink" x="0" y="16" width="50" height="44" rx="4"/><text class="m s" x="18" y="43">S</text>
+<rect class="cu" x="50" y="16" width="190" height="44"/><text class="m s" x="62" y="36">address 1001000</text><text class="s" x="62" y="52">7 bits, MSB first</text>
+<rect class="cu" x="240" y="16" width="40" height="44"/><text class="m s" x="254" y="43">0</text>
+<rect class="sg" x="280" y="16" width="40" height="44"/><text class="m s" x="294" y="43">A</text>
+<rect class="cu" x="320" y="16" width="200" height="44"/><text class="m s" x="332" y="36">data 8 bits</text><text class="s" x="332" y="52">e.g. register 0x01</text>
+<rect class="sg" x="520" y="16" width="40" height="44"/><text class="m s" x="534" y="43">A</text>
+<rect class="ink" x="560" y="16" width="50" height="44" rx="4"/><text class="m s" x="578" y="43">P</text>
+<text class="s" x="244" y="78">W</text><text class="s" x="282" y="78">ACK</text><text class="s" x="522" y="78">ACK</text>
+<rect class="cu" x="0" y="96" width="16" height="12"/><text class="s" x="22" y="106">driven by the master</text>
+<rect class="sg" x="170" y="96" width="16" height="12"/><text class="s" x="192" y="106">driven by the device (pulls SDA low = ACK)</text>
+<text class="h" x="0" y="150">START condition</text><text class="h" x="330" y="150">STOP condition</text>
+<text class="m s" x="0" y="178">SCL</text><text class="m s" x="0" y="228">SDA</text>
+<path class="ls" d="M40 172h170"/>
+<path class="lc" d="M40 212h60l10 30h100"/>
+<path class="ln dash" d="M105 160v95"/><text class="s" x="112" y="268">SDA falls while SCL is high</text>
+<text class="m s" x="330" y="178">SCL</text><text class="m s" x="330" y="228">SDA</text>
+<path class="ls" d="M370 172h170"/>
+<path class="lc" d="M370 242h60l10-30h100"/>
+<path class="ln dash" d="M435 160v95"/><text class="s" x="442" y="268">SDA rises while SCL is high</text>
+</g>
+</svg><figcaption>An I²C write as bit groups on SDA. Within a byte, SDA only changes while SCL is low; a change while SCL is high is a START or STOP, which is how every device spots the beginning and end of a transaction.</figcaption></figure>
+<p>A transaction step by step:</p>
+<ol>
+<li><strong>START</strong>: the master pulls SDA low while SCL is high, a pattern that never happens inside a byte, so every device notices.</li>
+<li><strong>Address</strong>: 7 bits (most significant first) followed by a direction bit: 0 = write, 1 = read. Address 0x48 written is the byte 0x90; read is 0x91.</li>
+<li><strong>ACK</strong>: on the ninth clock the master releases SDA and the addressed device pulls it low. If nobody answers, SDA stays high: a <strong>NACK</strong>, which drivers report as <code>-ENXIO</code> or "no ACK".</li>
+<li><strong>Data</strong>: bytes of 8 bits, each acknowledged by the receiver.</li>
+<li><strong>STOP</strong> (SDA rises while SCL is high), or a <strong>repeated START</strong> to change direction without releasing the bus.</li>
+</ol>
+<h3>Reading a register: write then read</h3>
+<p>Most I²C sensors expose registers. Reading register 0x00 of a device at address 0x48 takes a write (to set the register pointer) followed by a read:</p>
+```text
+S  0x90 A  0x00 A  Sr  0x91 A  [MSB] A  [LSB] N  P
+│  addr+W  reg       │  addr+R  data from device  │
+START              repeated START      master NACKs last byte, then STOP
+```
+<p>In Linux this whole sequence is one call, <code>i2c_smbus_read_word_data()</code> or <code>regmap_read()</code>; from the shell, <code>i2cget -y 1 0x48 0x00 w</code>. See <a href="linux-platform-i2c-spi-drivers.html">Platform, I²C and SPI drivers</a>.</p>
+<ul>
+<li><strong>Speeds</strong>: 100 kHz standard, 400 kHz fast, 1 MHz fast-plus. Bus capacitance and pull-up values limit the speed: stronger pull-ups (smaller resistors, 2.2–4.7 kΩ typical) give faster rising edges.</li>
+<li><strong>Clock stretching</strong>: a slow device may hold SCL low to make the master wait.</li>
+<li><strong>Stuck bus</strong>: if a device was interrupted mid-byte (reset during a transfer), it may hold SDA low forever. Recovery: toggle SCL up to nine times until SDA is released, then send STOP. Linux I²C drivers implement this as "bus recovery".</li>
+</ul>
+
+<h2>SPI: fast, simple, full duplex</h2>
+<p>SPI (Serial Peripheral Interface) uses four signals: <strong>SCLK</strong> (clock from the controller), <strong>MOSI</strong> (controller out, peripheral in; also called COPI/SDO), <strong>MISO</strong> (controller in, peripheral out; CIPO/SDI), and one <strong>CS</strong> (chip select, active low) per device. Lines are driven push-pull, so SPI runs at tens of MHz.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="SPI mode 0 transfer of command 0x9F: chip select goes low, 8 clock pulses idle low, MOSI and MISO each change after a falling edge and are sampled on the rising edge, chip select goes high">
+<g transform="translate(20,10)">
+<text class="m s" x="0" y="34">CS</text><text class="m s" x="0" y="94">SCLK</text><text class="m s" x="0" y="146">MOSI</text><text class="m s" x="0" y="206">MISO</text>
+<path class="ln" d="M60 20H96V44H542V20H640"/>
+<path class="ls" d="M60 100H110H136V70H162V100H188V70H214V100H240V70H266V100H292V70H318V100H344V70H370V100H396V70H422V100H448V70H474V100H500V70H526V100H640"/>
+<path class="lc" d="M60 150H106L114 130H158L166 150H210H218H262L270 130H314H322H366H374H418H426H470H478H522L530 150H640"/>
+<path class="ls" d="M60 210H106L114 190H158L166 210H210L218 190H262L270 210H314H322H366L374 190H418L426 210H470L478 190H522L530 210H640"/>
+<path class="ln dash" d="M136 56v170"/><path class="ln dash" d="M188 56v170"/><path class="ln dash" d="M240 56v170"/><text class="m s" x="128" y="124">b7</text><text class="m s" x="180" y="124">b6</text><text class="m s" x="232" y="124">b5</text><text class="m s" x="284" y="999">b4</text><text class="m s" x="336" y="999">b3</text><text class="m s" x="388" y="999">b2</text><text class="m s" x="440" y="999">b1</text><text class="m s" x="492" y="124">b0</text><text class="m s" x="338" y="124">…</text>
+<text class="m s" x="560" y="146">0x9F</text>
+<text class="s" x="60" y="252">Mode 0: data changes after a falling edge, sampled on the next rising edge.</text>
+</g>
+</svg><figcaption>An SPI mode 0 transfer of one byte. Every clock moves one bit out on MOSI and one bit in on MISO at the same time: SPI is always full duplex.</figcaption></figure>
+<ul>
+<li>The controller pulls <strong>CS</strong> low to select one device; the others ignore the clock and leave MISO undriven.</li>
+<li>Each clock pulse shifts one bit in each direction simultaneously. To read 2 bytes, you must clock out 2 bytes (often dummy 0x00 or 0xFF).</li>
+<li>There's no addressing, no acknowledgement and no error detection on the bus. If the device isn't there, you simply read 0xFF or 0x00.</li>
+<li>Bit order is usually most significant bit first; word sizes other than 8 bits exist.</li>
+</ul>
+<h3>The four SPI modes</h3>
+<table>
+<thead><tr><th>Mode</th><th>CPOL (clock idle)</th><th>CPHA (sample on)</th><th>Data sampled on</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Low</td><td>First edge</td><td>Rising edge</td></tr>
+<tr><td>1</td><td>Low</td><td>Second edge</td><td>Falling edge</td></tr>
+<tr><td>2</td><td>High</td><td>First edge</td><td>Falling edge</td></tr>
+<tr><td>3</td><td>High</td><td>Second edge</td><td>Rising edge</td></tr>
+</tbody>
+</table>
+<p>The device's datasheet gives its mode (most flash chips and sensors support mode 0 or 3). A wrong mode typically gives data shifted by one bit: values exactly double or half what you expect.</p>
+```text
+Reading JEDEC ID from SPI NOR flash (command 0x9F):
+CS ↓   MOSI: 9F 00 00 00
+       MISO: xx EF 40 18     → manufacturer 0xEF, device 0x4018
+CS ↑
+```
+
+<h2>Side by side</h2>
+<table>
+<thead><tr><th></th><th>UART</th><th>I²C</th><th>SPI</th></tr></thead>
+<tbody>
+<tr><td>Wires (besides ground)</td><td>2 (TX, RX)</td><td>2 (SCL, SDA)</td><td>3 + 1 CS per device</td></tr>
+<tr><td>Clock</td><td>None, agreed baud rate</td><td>Shared, from master</td><td>Shared, from controller</td></tr>
+<tr><td>Devices</td><td>2 (point to point)</td><td>Many, by 7-bit address</td><td>Many, by chip select</td></tr>
+<tr><td>Duplex</td><td>Full</td><td>Half</td><td>Full</td></tr>
+<tr><td>Typical speed</td><td>9600 bps – a few Mbps</td><td>100 kHz – 1 MHz</td><td>1 – 100+ MHz</td></tr>
+<tr><td>Acknowledgement</td><td>No</td><td>Yes, every byte</td><td>No</td></tr>
+<tr><td>Line drivers</td><td>Push-pull</td><td>Open drain + pull-ups</td><td>Push-pull</td></tr>
+<tr><td>Typical use</td><td>Consoles, GPS, modems, Bluetooth modules</td><td>Sensors, EEPROMs, PMICs, touch controllers</td><td>Flash, displays, ADCs, SD cards, radios</td></tr>
+</tbody>
+</table>
+
+<h2>Debugging on the wire</h2>
+<ul>
+<li><strong>Get a logic analyzer</strong>. Even an inexpensive 8-channel one with sigrok/PulseView decodes UART, I²C and SPI into bytes, which ends most arguments about whether a problem is hardware or software.</li>
+<li><strong>UART garbage</strong>: wrong baud rate, TX/RX swapped, missing common ground, or an RS-232 level mismatch.</li>
+<li><strong>I²C NACK on the address</strong>: wrong 7-bit vs 8-bit address (0x48 vs 0x90 in datasheets), missing pull-ups, device unpowered or held in reset. <code>i2cdetect -y 1</code> scans the bus.</li>
+<li><strong>SPI reads all 0xFF or 0x00</strong>: chip select not reaching the device, wrong mode, MISO not connected, or the clock too fast for the wiring.</li>
+<li><strong>Measure edges with a scope</strong> when speed matters: slow I²C rise times and SPI ringing are analog problems that a logic analyzer can hide.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>UART sends framed bytes with no clock, relying on both sides agreeing on the baud rate. I²C shares two open-drain wires among many addressed devices, with START/STOP conditions and an ACK after every byte. SPI uses a fast clock, separate in and out data lines and a chip select per device, shifting bits both ways at once with no acknowledgement. Match the bus settings to the datasheet, and look at the wire when in doubt.</p></div>
