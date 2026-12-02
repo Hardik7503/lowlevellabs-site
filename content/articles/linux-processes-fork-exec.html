@@ -1,0 +1,163 @@
+<!--meta
+title: How Linux Creates Processes: fork(), exec() and wait()
+description: What a process is to the kernel, how fork() duplicates one with copy-on-write, how exec() replaces its program, how wait() reaps it, threads vs processes, and a traced example with real output.
+topic: linux
+date: 2026-12-02
+read: 13 min read
+featured: 1
+order: 50
+lede: Every program on a Linux system was started the same way: an existing process copied itself with fork(), and the copy replaced its program with exec(). This two-step design looks odd at first, but it explains shells, pipes, redirection, zombies and why fork is fast.
+-->
+<h2>What a process is to the kernel</h2>
+<p>A <strong>process</strong> is a running program plus everything the kernel tracks about it. Inside the kernel, each process (and each thread) is a <code>struct task_struct</code> containing, among other things:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 260" role="img" aria-label="task_struct points to mm_struct (address space and page tables), files_struct (open file descriptors), signal handlers, credentials, scheduler state, and parent and children links">
+<rect class="cu" x="240" y="90" width="200" height="80" rx="8"/><text class="h" x="256" y="118">task_struct</text><text class="m s" x="256" y="140">pid, state, prio</text><text class="m s" x="256" y="158">kernel stack</text>
+<rect class="sg" x="20" y="20" width="190" height="56" rx="6"/><text class="h" x="36" y="44">mm_struct</text><text class="s" x="36" y="64">address space, page tables</text>
+<rect class="sg" x="20" y="100" width="190" height="56" rx="6"/><text class="h" x="36" y="124">files_struct</text><text class="s" x="36" y="144">open file descriptors</text>
+<rect class="sg" x="20" y="180" width="190" height="56" rx="6"/><text class="h" x="36" y="204">signal handlers</text><text class="s" x="36" y="224">actions, pending, mask</text>
+<rect class="b" x="470" y="20" width="190" height="56" rx="6"/><text class="h" x="486" y="44">cred</text><text class="s" x="486" y="64">uid, gid, capabilities</text>
+<rect class="b" x="470" y="100" width="190" height="56" rx="6"/><text class="h" x="486" y="124">sched_entity</text><text class="s" x="486" y="144">runtime, weight, CPU</text>
+<rect class="b" x="470" y="180" width="190" height="56" rx="6"/><text class="h" x="486" y="204">parent, children</text><text class="s" x="486" y="224">process tree</text>
+<path class="ln" d="M210 48l30 52M210 128h30M210 208l30-38M440 100l30-52M440 128h30M440 160l30 48"/>
+</svg><figcaption>A process is a <code>task_struct</code> pointing at shareable pieces: memory, open files, signal handlers. What a new task shares or copies is exactly what distinguishes threads from processes.</figcaption></figure>
+<p>Every process has a <strong>PID</strong> and a <strong>parent</strong>. The first user process, PID 1 (<code>systemd</code> or <code>init</code>, see <a href="sysvinit-vs-systemd.html">SysV init vs systemd</a>), is started by the kernel; every other process is created by an existing one. <code>pstree -p</code> shows the whole family tree.</p>
+
+<h2>The three calls</h2>
+<ul>
+<li><strong><code>fork()</code></strong> creates a new process that is a copy of the caller: same program, same memory contents, same open files. It returns <em>twice</em>: the child's PID in the parent, and 0 in the child.</li>
+<li><strong><code>exec()</code></strong> (the <code>execve()</code> system call and its library wrappers <code>execl</code>, <code>execvp</code> …) replaces the current program with a new one. Same PID, same open files, brand-new memory. If it succeeds, it never returns.</li>
+<li><strong><code>wait()</code></strong> / <code>waitpid()</code> lets a parent sleep until a child exits and collect its exit status.</li>
+</ul>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 280" role="img" aria-label="Timeline: parent shell calls fork; child gets pid 0 return, calls exec to become ls, runs, exits and becomes a zombie; parent calls waitpid, collects status, zombie is removed">
+<text class="m s" x="20" y="54">parent (bash)</text><text class="m s" x="20" y="164">child</text>
+<path class="ln" d="M130 50h530"/>
+<rect class="sg" x="140" y="36" width="80" height="28" rx="4"/><text class="m s" x="152" y="55">fork()</text>
+<rect class="b" x="300" y="36" width="230" height="28" rx="4"/><text class="m s" x="312" y="55">waitpid(child) … sleeping</text>
+<rect class="sg" x="540" y="36" width="120" height="28" rx="4"/><text class="m s" x="550" y="55">status = 0</text>
+<path class="lc" d="M180 64v86"/><text class="s tc" x="188" y="110">copy-on-write duplicate</text>
+<rect class="cu" x="140" y="150" width="90" height="28" rx="4"/><text class="m s" x="150" y="169">returns 0</text>
+<rect class="cu" x="240" y="150" width="110" height="28" rx="4"/><text class="m s" x="250" y="169">execve("ls")</text>
+<rect class="sg" x="360" y="150" width="110" height="28" rx="4"/><text class="m s" x="372" y="169">ls runs</text>
+<rect class="wn" x="480" y="150" width="90" height="28" rx="4"/><text class="m s" x="490" y="169">zombie</text>
+<path class="ls" d="M525 150V64"/><text class="s ts" x="532" y="120">SIGCHLD + reap</text>
+<text class="s" x="140" y="220">Same PID before and after execve; only the program changes.</text>
+<text class="s" x="140" y="240">Between exit and waitpid, the child is a zombie: only its exit status remains.</text>
+</svg><figcaption>What happens when a shell runs <code>ls</code>: fork, exec in the child, wait in the parent.</figcaption></figure>
+
+<h2>A worked example</h2>
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int x = 100;
+    pid_t pid = fork();                      /* one process becomes two */
+    if (pid < 0) { perror("fork"); return 1; }
+
+    if (pid == 0) {                          /* child */
+        x += 1;
+        printf("child : pid=%d ppid=%d x=%d &x=%p\n", getpid(), getppid(), x, (void *)&x);
+        fflush(stdout);                      /* exec discards unflushed stdio buffers */
+        execl("/bin/echo", "echo", "child: now running /bin/echo", (char *)NULL);
+        perror("exec");                      /* only reached if exec fails */
+        _exit(127);
+    }
+
+    int status;
+    waitpid(pid, &status, 0);                /* parent: wait and reap */
+    printf("parent: pid=%d x=%d &x=%p child exit=%d\n",
+           getpid(), x, (void *)&x, WEXITSTATUS(status));
+    return 0;
+}
+```
+<p>Real output:</p>
+```text
+child : pid=239 ppid=238 x=101 &x=0x7fff2a436a90
+child: now running /bin/echo
+parent: pid=238 x=100 &x=0x7fff2a436a90 child exit=0
+```
+<p>Look closely at the last column: <strong>the same address, different values</strong>. After <code>fork()</code>, the child has its own copy of memory at the same virtual addresses, backed by different physical pages once it writes (see <a href="kernel-user-split-shared-memory.html">Kernel Space vs User Space</a>). Changing <code>x</code> in the child doesn't affect the parent.</p>
+<div class="pitfall"><strong>Pitfall: the vanishing printf</strong>
+<p>Without that <code>fflush(stdout)</code>, the child's first line disappears when output goes to a pipe or file. stdio buffers it in user memory, and <code>exec</code> throws that memory away. A related bug: buffered output that was pending <em>before</em> <code>fork()</code> gets printed twice, once by each process. Flush before forking, and use <code>_exit()</code> rather than <code>exit()</code> in a child that fails after fork.</p></div>
+
+<h3>What the kernel actually saw</h3>
+```bash
+$ strace -f -e trace=clone,execve,wait4,exit_group ./spawn
+execve("./spawn", ["./spawn"], …) = 0
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, …) = 245
+[pid   244] wait4(245,  <unfinished ...>
+[pid   245] execve("/bin/echo", ["echo", "child: now running /bin/echo"], …) = 0
+[pid   245] exit_group(0)               = ?
+[pid   245] +++ exited with 0 +++
+<... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 245
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=245, …} ---
+```
+<p>Note that glibc's <code>fork()</code> is really the <code>clone()</code> system call with flags saying "share nothing, send <code>SIGCHLD</code> to the parent when done".</p>
+
+<h2>Why fork is cheap: copy-on-write</h2>
+<p>Copying a process with gigabytes of memory would be slow, especially since most children call <code>exec</code> immediately and throw the copy away. So <code>fork()</code> copies almost nothing:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Copy-on-write: after fork both page tables point to the same physical pages marked read-only; when the child writes, a page fault gives the child its own copy of that one page">
+<text class="h" x="20" y="22">Right after fork()</text>
+<rect class="sg" x="20" y="36" width="120" height="40" rx="4"/><text class="s" x="32" y="61">parent PTE (RO)</text>
+<rect class="wn" x="20" y="96" width="120" height="40" rx="4"/><text class="s" x="32" y="121">child PTE (RO)</text>
+<rect class="ink" x="200" y="66" width="110" height="40" rx="4"/><text class="m s" x="212" y="91">page: x=100</text>
+<path class="ls" d="M140 56l60 20"/><path class="lc" d="M140 116l60-20"/>
+<text class="h" x="370" y="22">After the child writes x</text>
+<rect class="sg" x="370" y="36" width="120" height="40" rx="4"/><text class="s" x="382" y="61">parent PTE (RW)</text>
+<rect class="wn" x="370" y="96" width="120" height="40" rx="4"/><text class="s" x="382" y="121">child PTE (RW)</text>
+<rect class="ink" x="550" y="36" width="110" height="40" rx="4"/><text class="m s" x="562" y="61">page: x=100</text>
+<rect class="cu" x="550" y="96" width="110" height="40" rx="4"/><text class="m s" x="562" y="121">copy: x=101</text>
+<path class="ls" d="M490 56h60"/><path class="lc" d="M490 116h60"/>
+<text class="s" x="20" y="180">fork() copies the page tables and marks shared pages read-only. The first write to a page</text>
+<text class="s" x="20" y="198">faults; the kernel copies just that 4 KB page for the writer and makes both writable again.</text>
+<text class="s" x="20" y="222">Pages nobody writes (code, libraries, untouched data) stay shared forever.</text>
+</svg><figcaption>Copy-on-write makes <code>fork()</code> cost roughly the size of the page tables, not the size of memory.</figcaption></figure>
+<p>For the common "fork then exec" pattern, <code>posix_spawn()</code> and <code>vfork()</code> go further and skip even the page-table copy; that's what most shells and language runtimes use for large parents.</p>
+
+<h2>What survives exec</h2>
+<table>
+<thead><tr><th>Kept across exec</th><th>Replaced or reset</th></tr></thead>
+<tbody>
+<tr><td>PID, parent PID</td><td>All memory: code, data, heap, stack, mappings</td></tr>
+<tr><td>Open file descriptors (unless marked close-on-exec)</td><td>Signal handlers (reset to default; ignored signals stay ignored)</td></tr>
+<tr><td>Current directory, umask, resource limits</td><td>Threads other than the caller</td></tr>
+<tr><td>User and group IDs (unless setuid binary)</td><td>Memory locks, timers created with <code>timer_create</code></td></tr>
+</tbody>
+</table>
+<p>The "open files survive exec" rule is how the shell implements redirection and pipes. For <code>ls &gt; out.txt</code>, the shell forks, and in the child, before exec, it opens <code>out.txt</code> and uses <code>dup2()</code> to put it on file descriptor 1. <code>ls</code> just writes to fd 1 as always.</p>
+```c
+if (fork() == 0) {                              /* how a shell runs:  ls > out.txt */
+    int fd = open("out.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(fd, STDOUT_FILENO);                    /* fd 1 now refers to out.txt */
+    close(fd);
+    execlp("ls", "ls", (char *)NULL);
+    _exit(127);
+}
+```
+<p>Mark descriptors that a child shouldn't inherit with <code>O_CLOEXEC</code>, or a forked helper may keep a socket or lock file open long after the parent closed it.</p>
+
+<h2>Exit, zombies and orphans</h2>
+<ul>
+<li>When a process exits, the kernel frees its memory and files but keeps a tiny record with its exit status until the parent asks for it. Until then it's a <strong>zombie</strong>, shown as <code>Z</code> or <code>&lt;defunct&gt;</code> in <code>ps</code>.</li>
+<li>Zombies use no CPU or memory, only a PID. But a parent that never calls <code>wait()</code> can leak thousands and exhaust the PID space. Reap children, or set <code>SIGCHLD</code> to <code>SIG_IGN</code> to have the kernel reap them automatically.</li>
+<li>If a parent dies first, its children become <strong>orphans</strong> and are re-parented to PID 1 (or a "subreaper"), which reaps them.</li>
+</ul>
+
+<h2>Threads are tasks that share</h2>
+<p>To Linux, a thread is just another <code>task_struct</code> created with <code>clone()</code> using flags that <em>share</em> instead of copy. That's the only difference.</p>
+<table>
+<thead><tr><th>clone() flag</th><th>Shares</th><th>fork()</th><th>pthread_create()</th></tr></thead>
+<tbody>
+<tr><td><code>CLONE_VM</code></td><td>Address space</td><td>No (copy-on-write)</td><td>Yes</td></tr>
+<tr><td><code>CLONE_FILES</code></td><td>File descriptor table</td><td>No (copied)</td><td>Yes</td></tr>
+<tr><td><code>CLONE_SIGHAND</code></td><td>Signal handlers</td><td>No (copied)</td><td>Yes</td></tr>
+<tr><td><code>CLONE_THREAD</code></td><td>Same thread group (one PID to users)</td><td>No</td><td>Yes</td></tr>
+</tbody>
+</table>
+<p>That's why <code>ps -eLf</code> and <code>/proc/&lt;pid&gt;/task/</code> show each thread with its own ID (TID), while <code>getpid()</code> returns the same value in every thread of a process.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>fork()</code> duplicates a process cheaply using copy-on-write and returns twice; <code>exec()</code> replaces the program while keeping the PID and open files; <code>wait()</code> collects the exit status and removes the zombie. Threads are the same kernel object as processes, created with <code>clone()</code> flags that share memory, files and signal handlers instead of copying them.</p></div>

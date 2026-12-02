@@ -1,0 +1,156 @@
+<!--meta
+title: Struct Padding, Alignment and Endianness in C
+description: Why the compiler inserts padding into structs, how alignment rules work, when packed structs are safe, what big- and little-endian mean, and how to read binary data from files, networks and devices portably.
+topic: c
+date: 2026-12-02
+read: 12 min read
+order: 40
+lede: sizeof a struct is often bigger than the sum of its fields, and the same four bytes mean different numbers on different CPUs. Both facts break code that sends structs over a network, writes them to flash or overlays them on device registers. Here is what's happening and how to write code that doesn't care.
+-->
+<h2>Alignment: why the CPU cares</h2>
+<p>Memory is fetched in aligned chunks. A 4-byte <code>int</code> is <strong>naturally aligned</strong> when its address is a multiple of 4. Aligned accesses are always fast and, on some CPUs, they're the only kind that works:</p>
+<ul>
+<li>x86 and modern Arm application cores handle most misaligned accesses in hardware, sometimes more slowly, especially across cache-line boundaries.</li>
+<li>Cortex-M0/M0+ and many DSPs raise a fault on a misaligned load. Older Arm cores silently rotated the data.</li>
+<li>Atomic operations and many SIMD instructions require alignment on every architecture.</li>
+</ul>
+<p>So the C compiler places every field at an address that is a multiple of that field's alignment. For basic types the alignment usually equals the size: 1 for <code>char</code>, 2 for <code>short</code>, 4 for <code>int</code> and <code>float</code>, 8 for <code>double</code>, <code>long long</code> and pointers on 64-bit systems.</p>
+
+<h2>Padding inside a struct</h2>
+```c
+struct bad  { char a; int b; char c; };
+struct good { int b; char a; char c; };
+```
+<p>Real output from GCC on x86-64:</p>
+```text
+struct bad   : sizeof = 12, alignof = 4
+  a        offset  0  size 1
+  b        offset  4  size 4
+  c        offset  8  size 1
+struct good  : sizeof = 8
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Byte layout of struct bad: a at 0, three padding bytes, b at 4 to 7, c at 8, three trailing padding bytes, total 12; struct good: b at 0 to 3, a at 4, c at 5, two trailing padding bytes, total 8">
+<text class="h" x="20" y="24">struct bad  (12 bytes)</text>
+<g transform="translate(20,36)">
+<rect class="cu" x="0" y="0" width="48" height="40"/><text class="m s" x="18" y="25">a</text>
+<rect class="b" x="48" y="0" width="144" height="40" style="stroke-dasharray:4 4"/><text class="s" x="82" y="25">padding ×3</text>
+<rect class="sg" x="192" y="0" width="192" height="40"/><text class="m s" x="280" y="25">b</text>
+<rect class="wn" x="384" y="0" width="48" height="40"/><text class="m s" x="402" y="25">c</text>
+<rect class="b" x="432" y="0" width="144" height="40" style="stroke-dasharray:4 4"/><text class="s" x="452" y="25">tail padding ×3</text>
+<text class="m s" x="0" y="56">0</text><text class="m s" x="192" y="56">4</text><text class="m s" x="384" y="56">8</text><text class="m s" x="566" y="56">12</text>
+</g>
+<text class="h" x="20" y="130">struct good  (8 bytes)</text>
+<g transform="translate(20,142)">
+<rect class="sg" x="0" y="0" width="192" height="40"/><text class="m s" x="88" y="25">b</text>
+<rect class="cu" x="192" y="0" width="48" height="40"/><text class="m s" x="210" y="25">a</text>
+<rect class="wn" x="240" y="0" width="48" height="40"/><text class="m s" x="258" y="25">c</text>
+<rect class="b" x="288" y="0" width="96" height="40" style="stroke-dasharray:4 4"/><text class="s" x="300" y="25">tail ×2</text>
+<text class="m s" x="0" y="56">0</text><text class="m s" x="192" y="56">4</text><text class="m s" x="374" y="56">8</text>
+</g>
+</svg><figcaption>Same three fields, different order. <code>b</code> must start at a multiple of 4, and the whole struct is rounded up to a multiple of its largest alignment so arrays of it stay aligned.</figcaption></figure>
+<p>Two rules produce all padding:</p>
+<ol>
+<li><strong>Each field starts at a multiple of its own alignment.</strong> After <code>char a</code> at offset 0, <code>int b</code> can't start at 1, so 3 padding bytes are inserted.</li>
+<li><strong>The struct's size is a multiple of its largest member's alignment</strong> (tail padding), so that in an array <code>struct bad x[2]</code>, <code>x[1].b</code> is aligned too.</li>
+</ol>
+<p>The fix costs nothing: <strong>order fields from largest to smallest alignment</strong>. <code>struct good</code> holds the same data in 8 bytes instead of 12, a 33% saving that matters for arrays of millions of records or tight RAM on a microcontroller. Check layouts with <code>offsetof()</code>, <code>pahole</code> (shows holes in structs, from the dwarves package) or <code>-Wpadded</code>.</p>
+
+<h2>Packed structs</h2>
+<p>Compilers let you remove padding:</p>
+```c
+struct __attribute__((packed)) packed { char a; int b; char c; };   /* sizeof = 6 */
+```
+<p>That's tempting for file formats and protocols, but there's a cost. <code>b</code> is now at offset 1, misaligned, so the compiler must generate code that works at any address. On AArch64 it can use an unaligned load:</p>
+```armasm
+get:                      // int get(struct packed *s) { return s->b; }
+    ldur    w0, [x0, #1]  // load 4 bytes from offset 1
+    ret
+```
+<p>On cores without unaligned support (Cortex-M0, some RISC-V parts) it becomes four byte loads plus shifts and ORs.</p>
+<div class="pitfall"><strong>Pitfall: pointers to packed members</strong>
+<p>Taking <code>int *p = &amp;pk.b;</code> creates an ordinary <code>int *</code> that claims 4-byte alignment but isn't aligned. Code using it later may fault or misbehave. GCC warns with <code>-Waddress-of-packed-member</code>; don't ignore it.</p></div>
+<p>Use packed structs only to describe external byte layouts, keep them local to parsing code, and copy fields into normal structs for the rest of the program.</p>
+
+<h2>Endianness: byte order</h2>
+<p>A 32-bit value occupies four bytes. <strong>Which byte goes at the lowest address</strong> is the CPU's endianness:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="0x11223344 stored little-endian as 44 33 22 11 and big-endian as 11 22 33 44 at increasing addresses">
+<text class="m" x="20" y="26">uint32_t x = 0x11223344;</text>
+<text class="h" x="20" y="70">Little-endian</text><text class="s" x="20" y="88">x86, Arm (default), RISC-V</text>
+<g transform="translate(220,48)">
+<rect class="cu" x="0" y="0" width="80" height="40"/><text class="m" x="28" y="26">44</text>
+<rect class="b" x="80" y="0" width="80" height="40"/><text class="m" x="108" y="26">33</text>
+<rect class="b" x="160" y="0" width="80" height="40"/><text class="m" x="188" y="26">22</text>
+<rect class="b" x="240" y="0" width="80" height="40"/><text class="m" x="268" y="26">11</text>
+</g>
+<text class="h" x="20" y="140">Big-endian</text><text class="s" x="20" y="158">network order, PowerPC</text>
+<g transform="translate(220,118)">
+<rect class="sg" x="0" y="0" width="80" height="40"/><text class="m" x="28" y="26">11</text>
+<rect class="b" x="80" y="0" width="80" height="40"/><text class="m" x="108" y="26">22</text>
+<rect class="b" x="160" y="0" width="80" height="40"/><text class="m" x="188" y="26">33</text>
+<rect class="b" x="240" y="0" width="80" height="40"/><text class="m" x="268" y="26">44</text>
+</g>
+<text class="m s" x="220" y="186">addr+0</text><text class="m s" x="300" y="186">addr+1</text><text class="m s" x="380" y="186">addr+2</text><text class="m s" x="460" y="186">addr+3</text>
+</svg><figcaption>Little-endian stores the least significant byte first; big-endian stores the most significant byte first. Inside a register there's no difference: endianness only matters in memory and on the wire.</figcaption></figure>
+```c
+uint32_t x = 0x11223344;
+unsigned char *p = (unsigned char *)&x;
+printf("%02x %02x %02x %02x\n", p[0], p[1], p[2], p[3]);
+/* x86-64 output:  44 33 22 11  -> little-endian */
+```
+<p>Endianness doesn't matter while data stays inside one program on one machine. It matters the moment bytes cross a boundary: a network packet, a file read on another machine, a sensor's register map, a DMA descriptor, a shared memory region with a DSP of the other endianness.</p>
+
+<h2>The portable way: serialize explicitly</h2>
+<p>Never <code>fwrite()</code> or <code>send()</code> a struct as-is: its padding, field sizes and byte order all depend on compiler and CPU. Instead, define the wire format byte by byte and convert each field:</p>
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+/* Wire format (big-endian):  type:1  len:4  crc:2  = 7 bytes, no padding */
+struct msg { uint8_t type; uint32_t len; uint16_t crc; };   /* in-memory: sizeof = 12 */
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+static uint32_t get_be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+size_t msg_encode(const struct msg *m, uint8_t out[7])
+{
+    out[0] = m->type;
+    put_be32(&out[1], m->len);
+    out[5] = m->crc >> 8;
+    out[6] = m->crc;
+    return 7;
+}
+
+void msg_decode(const uint8_t in[7], struct msg *m)
+{
+    m->type = in[0];
+    m->len  = get_be32(&in[1]);
+    m->crc  = (uint16_t)(in[5] << 8 | in[6]);
+}
+```
+<p>This code works on every CPU, every compiler and any alignment, because it only ever touches single bytes. Compilers recognise these patterns: on Arm, <code>get_be32</code> on an aligned pointer compiles to a load plus one <code>rev</code> instruction (byte swap).</p>
+<table>
+<thead><tr><th>Where</th><th>Helpers</th></tr></thead>
+<tbody>
+<tr><td>POSIX networking</td><td><code>htonl()</code>, <code>ntohl()</code>, <code>htons()</code>, <code>ntohs()</code></td></tr>
+<tr><td>glibc / BSD</td><td><code>htobe32()</code>, <code>le32toh()</code> … in <code>&lt;endian.h&gt;</code></td></tr>
+<tr><td>GCC/Clang</td><td><code>__builtin_bswap16/32/64()</code>, <code>__BYTE_ORDER__</code></td></tr>
+<tr><td>Linux kernel</td><td><code>cpu_to_le32()</code>, <code>be16_to_cpu()</code>, <code>get_unaligned_le32()</code>; types <code>__le32</code>, <code>__be16</code> checked by sparse</td></tr>
+</tbody>
+</table>
+
+<h2>Registers and hardware structs</h2>
+<p>Device register maps and DMA descriptors are layouts defined by hardware. Overlaying a struct is normal there (see <a href="c-volatile-memory-mapped-io.html">volatile and Memory-Mapped I/O</a>), with three precautions:</p>
+<ul>
+<li>Use fixed-width types (<code>uint32_t</code>) and pad reserved gaps explicitly with arrays.</li>
+<li>Lock the layout with <code>_Static_assert(offsetof(struct regs, CTRL) == 0x10, "…");</code> and <code>_Static_assert(sizeof(struct desc) == 16, "…");</code>.</li>
+<li>Document the device's byte order and convert (<code>cpu_to_le32()</code>) when it differs from the CPU's, which matters for PCIe and network descriptors on big-endian hosts.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The compiler aligns each field to its natural boundary and rounds the struct up to its largest alignment, so field order changes <code>sizeof</code>. Packed structs remove padding at the cost of misaligned access. Endianness is the byte order of multi-byte values in memory. For anything that leaves the program, define the byte layout explicitly and convert field by field instead of copying structs.</p></div>

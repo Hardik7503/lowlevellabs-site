@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+<defs>
+  <pattern id="g" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#18283d" stroke-width="1"/></pattern>
+  <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08a4b"/></marker>
+  <marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43c2b8"/></marker>
+  <marker id="am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9aa8ba"/></marker>
+  <style>
+    .t1{font:600 60px 'IBM Plex Sans Condensed';fill:#e9eef5;letter-spacing:-0.5px}
+    .t2{font:500 30px 'IBM Plex Sans Condensed';fill:#9aa8ba}
+    .chip{font:500 18px 'IBM Plex Mono';fill:#f08a4b}
+    .brand{font:600 22px 'IBM Plex Sans Condensed';fill:#e9eef5}
+    .l{font:500 17px 'IBM Plex Sans';fill:#e9eef5}
+    .s{font:400 14px 'IBM Plex Sans';fill:#9aa8ba}
+    .m{font:500 15px 'IBM Plex Mono';fill:#e9eef5}
+    .ms{font:400 13px 'IBM Plex Mono';fill:#9aa8ba}
+    .box{fill:#15253a;stroke:#34465d;stroke-width:1.5}
+    .cu{fill:#3a2416;stroke:#f08a4b;stroke-width:2}
+    .te{fill:#123331;stroke:#43c2b8;stroke-width:2}
+    .amb{fill:#352711;stroke:#f2b65a;stroke-width:2}
+    .lc{fill:none;stroke:#f08a4b;stroke-width:2.5}
+    .lt{fill:none;stroke:#43c2b8;stroke-width:2.5}
+    .lm{fill:none;stroke:#9aa8ba;stroke-width:1.8}
+    .dash{stroke-dasharray:7 6}
+    .tc{fill:#f08a4b} .tt{fill:#43c2b8} .ta{fill:#f2b65a}
+  </style>
+</defs>
+<rect width="1200" height="630" fill="#0f1b2d"/>
+<rect width="1200" height="630" fill="url(#g)"/>
+<rect x="0" y="0" width="1200" height="6" fill="#f08a4b"/>
+<text class="chip" x="64" y="88">DRV  /  Linux device drivers</text>
+<text class="t1" x="64" y="168">How Kernel</text>
+<text class="t1" x="64" y="236">Modules Load</text>
+<text class="t2" x="64" y="292">From insmod to module_init()</text>
+<g transform="translate(64,548)">
+  <svg x="-6" y="-4" width="30" height="40" viewBox="20 10 60 80"><g transform="rotate(12 50 50)" fill="#f08a4b"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg>
+  <text class="brand" x="32" y="26">LowLevel <tspan fill="#f08a4b">Labs</tspan></text>
+  <text class="s" x="190" y="25">lowlevellabs.in</text>
+</g>
+<g transform="translate(600,50)">
+<rect class="te" x="0" y="0" width="180" height="56" rx="7"/><text class="l" x="14" y="23">modprobe</text><text class="ms" x="14" y="45">deps, options</text>
+<path class="lt" d="M180 28h30" marker-end="url(#at)"/>
+<rect class="box" x="214" y="0" width="326" height="56" rx="7"/><text class="m" x="228" y="34.0">finit_module(fd, "count=3")</text>
+<rect class="amb" x="0" y="76" width="330" height="42" rx="7"/><text class="l" x="14" y="103.0">1. check signature, vermagic</text><rect class="cu" x="0" y="126" width="330" height="42" rx="7"/><text class="l" x="14" y="153.0">2. allocate, copy sections</text><rect class="cu" x="0" y="176" width="330" height="42" rx="7"/><text class="l" x="14" y="203.0">3. resolve symbols</text><rect class="cu" x="0" y="226" width="330" height="42" rx="7"/><text class="l" x="14" y="253.0">4. apply relocations</text><rect class="cu" x="0" y="276" width="330" height="42" rx="7"/><text class="l" x="14" y="303.0">5. protect memory</text><rect class="te" x="0" y="326" width="330" height="42" rx="7"/><text class="l" x="14" y="353.0">6. call module_init()</text>
+<rect class="box" x="360" y="176" width="180" height="92" rx="7"/>
+<text class="l" x="374" y="202">exported symbols</text><text class="ms" x="374" y="226">printk</text><text class="ms" x="374" y="246">kmalloc</text>
+<path class="lc" d="M330 197h26" marker-end="url(#ac)"/>
+<text class="ms" x="0" y="394">hello.ko  →  /sys/module/hello</text>
+</g>
+</svg>

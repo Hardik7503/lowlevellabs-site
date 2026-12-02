@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Linux Kernel Modules Load: From insmod to init | LowLevel Labs</title>
+<meta name="description" content="What a .ko file is, how insmod and modprobe hand it to the kernel, the steps the kernel takes (verification, memory allocation, symbol resolution, relocation, init), exported symbols, parameters, unloading and debugging.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-kernel-modules-loading.html">
+<meta property="og:title" content="How Linux Kernel Modules Load: From insmod to init"><meta property="og:description" content="What a .ko file is, how insmod and modprobe hand it to the kernel, the steps the kernel takes (verification, memory allocation, symbol resolution, relocation, init), exported symbols, parameters, unloading and debugging.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-kernel-modules-loading.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-kernel-modules-loading.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-kernel-modules-loading.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "How Linux Kernel Modules Load: From insmod to init", "description": "What a .ko file is, how insmod and modprobe hand it to the kernel, the steps the kernel takes (verification, memory allocation, symbol resolution, relocation, init), exported symbols, parameters, unloading and debugging.", "datePublished": "2026-12-02", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/drivers.html">Linux device drivers</a></div>
+<h1>How Linux Kernel Modules Load: From insmod to init</h1>
+<p class="lede">A kernel module is compiled code the kernel links into itself while running. When you type modprobe, the kernel acts as a linker and loader: it checks the file, finds room for it, connects it to kernel functions, and calls its init function. Here is each step.</p>
+<div class="byline"><span>12 min read</span><span>2 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-kernel-modules-loading.png" width="1600" height="840" alt="Cover diagram: How Linux Kernel Modules Load: From insmod to init" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-a-module-is">What a module is</a></li><li><a href="#a-minimal-module">A minimal module</a></li><li><a href="#insmod-vs-modprobe">insmod vs modprobe</a></li><li><a href="#what-the-kernel-does-on-load">What the kernel does on load</a></li><li><a href="#dependencies-and-exported-symbols">Dependencies and exported symbols</a></li><li><a href="#unloading">Unloading</a></li><li><a href="#useful-commands">Useful commands</a></li><li><a href="#built-in-or-module">Built-in or module?</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-a-module-is">What a module is</h2>
+<p>Most drivers and filesystems can be built either <strong>into</strong> the kernel image or as a <strong>loadable module</strong> (<code>.ko</code>, "kernel object"). Modules keep the base kernel small, let a distribution support thousands of devices while loading only what a machine needs, and let developers reload a driver without rebooting.</p>
+<p>A <code>.ko</code> is a <strong>relocatable ELF object</strong> (see <a href="elf-sections-segments-symbols.html">Inside an ELF File</a>): code and data not yet placed at final addresses, with a list of symbols it needs from the kernel and relocation records saying where to patch their addresses in. Running in kernel mode, a module has the same privileges as the rest of the kernel: there's no protection boundary.</p>
+
+<h2 id="a-minimal-module">A minimal module</h2>
+<pre><code class="language-c">// hello.c
+#include &lt;linux/module.h&gt;
+#include &lt;linux/init.h&gt;
+
+static int count = 1;
+module_param(count, int, 0644);               /* settable at load, visible in sysfs */
+MODULE_PARM_DESC(count, "How many times to greet");
+
+int hello_value = 42;
+EXPORT_SYMBOL_GPL(hello_value);               /* other modules may use this */
+
+static int __init hello_init(void)
+{
+    for (int i = 0; i &lt; count; i++)
+        pr_info("hello: loaded (%d)\n", i);
+    return 0;                                 /* non-zero = load fails, module is freed */
+}
+
+static void __exit hello_exit(void)
+{
+    pr_info("hello: unloaded\n");
+}
+
+module_init(hello_init);
+module_exit(hello_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Minimal example module");</code></pre>
+<pre><code class="language-makefile">obj-m := hello.o
+KDIR ?= /lib/modules/$(shell uname -r)/build
+all:
+	$(MAKE) -C $(KDIR) M=$(PWD) modules</code></pre>
+<pre><code class="language-bash">make
+sudo insmod hello.ko count=3
+dmesg | tail -3                              # hello: loaded (0) (1) (2)
+cat /sys/module/hello/parameters/count       # 3
+sudo rmmod hello</code></pre>
+<p>The kernel build system compiles <code>hello.c</code> against the headers and configuration of a specific kernel, then adds a generated <code>hello.mod.c</code> containing module metadata: its name, version magic, dependencies and the CRCs of kernel symbols it uses.</p>
+
+<h2 id="insmod-vs-modprobe">insmod vs modprobe</h2>
+<ul>
+<li><strong><code>insmod file.ko</code></strong> loads exactly that file. If it needs a symbol from another module that isn't loaded, it fails with "Unknown symbol".</li>
+<li><strong><code>modprobe name</code></strong> looks the module up in <code>/lib/modules/$(uname -r)/</code>, reads <code>modules.dep</code> (built by <code>depmod</code>) to load its dependencies first, applies options from <code>/etc/modprobe.d/</code>, and honours blacklists.</li>
+<li><strong>Automatic loading</strong>: when the kernel finds a device, it emits a uevent with a "modalias" string (for example <code>of:NserialT…Cvendor,my-uart</code> or <code>pci:v00008086d…</code>). udev runs <code>modprobe</code> with it, and the alias table generated from each driver's <code>MODULE_DEVICE_TABLE</code> picks the right module.</li>
+</ul>
+
+<h2 id="what-the-kernel-does-on-load">What the kernel does on load</h2>
+<p>Both tools end in one system call, <code>finit_module(fd, params, flags)</code> (or the older <code>init_module()</code> with a memory buffer). Inside, <code>load_module()</code> works through these steps:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 440" role="img" aria-label="Module load steps: read file, check ELF and signature, check vermagic and symbol CRCs, allocate memory and copy sections, resolve undefined symbols against the kernel symbol table, apply relocations, set memory permissions, add to module list and sysfs, call init, free init sections">
+<g transform="translate(20,10)">
+<rect class="sg" x="0" y="0" width="300" height="42" rx="6"/><text class="h" x="12" y="18">1. Read the .ko</text><text class="s" x="12" y="34">finit_module(fd, "count=3", 0)</text>
+<rect class="wn" x="0" y="52" width="300" height="42" rx="6"/><text class="h" x="12" y="70">2. Check signature</text><text class="s" x="12" y="86">if module signing is enforced</text>
+<rect class="wn" x="0" y="104" width="300" height="42" rx="6"/><text class="h" x="12" y="122">3. Check ELF and vermagic</text><text class="s" x="12" y="138">built for this kernel? symbol CRCs match?</text>
+<rect class="cu" x="0" y="156" width="300" height="42" rx="6"/><text class="h" x="12" y="174">4. Allocate and copy</text><text class="s" x="12" y="190">module memory; place each section</text>
+<rect class="cu" x="0" y="208" width="300" height="42" rx="6"/><text class="h" x="12" y="226">5. Resolve symbols</text><text class="s" x="12" y="242">printk, kmalloc … → kernel addresses</text>
+<rect class="cu" x="0" y="260" width="300" height="42" rx="6"/><text class="h" x="12" y="278">6. Apply relocations</text><text class="s" x="12" y="294">patch every call and data reference</text>
+<rect class="cu" x="0" y="312" width="300" height="42" rx="6"/><text class="h" x="12" y="330">7. Protect memory</text><text class="s" x="12" y="346">text read-only+exec, data no-exec</text>
+<rect class="ink" x="0" y="364" width="300" height="42" rx="6"/><text class="h" x="12" y="382">8. Parse params, add to sysfs, call init</text><text class="s" x="12" y="398">then free __init code</text>
+<path class="ln" d="M150 42v10M150 94v10M150 146v10M150 198v10M150 250v10M150 302v10M150 354v10"/>
+<rect class="b" x="360" y="208" width="280" height="96" rx="6"/><text class="h" x="374" y="232">kernel symbol table</text><text class="m s" x="374" y="254">printk   ffff8000800b1a20</text><text class="m s" x="374" y="274">kmalloc  ffff80008031c4e0</text><text class="s" x="374" y="294">only EXPORT_SYMBOL'd names</text>
+<path class="lc" d="M300 229h60"/>
+<rect class="b" x="360" y="52" width="280" height="94" rx="6"/><text class="h" x="374" y="76">failures you'll see</text><text class="m s" x="374" y="98">Invalid module format</text><text class="m s" x="374" y="116">Unknown symbol in module</text><text class="m s" x="374" y="134">Key was rejected by service</text>
+</g>
+</svg><figcaption>The kernel acts as a linker and loader for its own modules. Each failure message comes from one of these steps.</figcaption></figure>
+<ol>
+<li><strong>Signature</strong>: with <code>CONFIG_MODULE_SIG_FORCE</code> or Secure Boot lockdown, the module must carry a valid signature from a trusted key. Failure: "Key was rejected by service".</li>
+<li><strong>Compatibility</strong>: the <em>vermagic</em> string (kernel version, SMP, preemption model) must match, and with <code>CONFIG_MODVERSIONS</code> each imported symbol's CRC must match the running kernel's, which catches changed function signatures and struct layouts. Failure: "Invalid module format", with details in <code>dmesg</code>.</li>
+<li><strong>Allocation</strong>: memory is allocated in the kernel's module area, close enough to kernel code for short-range branch instructions, and sections are copied in.</li>
+<li><strong>Symbol resolution</strong>: each undefined symbol is looked up in the kernel's exported symbol table and in already-loaded modules. Only symbols explicitly exported with <code>EXPORT_SYMBOL()</code> or <code>EXPORT_SYMBOL_GPL()</code> are visible; the GPL-only ones require a GPL-compatible <code>MODULE_LICENSE</code>. Failure: "Unknown symbol".</li>
+<li><strong>Relocation</strong>: the architecture code patches each call and data reference in the module with the real addresses.</li>
+<li><strong>Protection</strong>: code becomes read-only and executable, data non-executable, read-only data read-only.</li>
+<li><strong>Init</strong>: parameters are parsed, the module appears under <code>/sys/module/</code>, and its <code>module_init</code> function runs. If it returns an error, everything is undone. On success, code marked <code>__init</code> is freed, since it will never run again.</li>
+</ol>
+
+<h2 id="dependencies-and-exported-symbols">Dependencies and exported symbols</h2>
+<p>Modules depend on each other through symbols. If <code>ext4.ko</code> calls <code>jbd2_journal_start()</code>, exported by <code>jbd2.ko</code>, then <code>jbd2</code> must load first, and it can't be unloaded while <code>ext4</code> uses it. <code>lsmod</code> shows this in its "Used by" column. Symbols can also live in a namespace (<code>EXPORT_SYMBOL_NS_GPL(sym, NS)</code>) that importers must declare with <code>MODULE_IMPORT_NS(NS)</code>, keeping internal interfaces from being used casually.</p>
+<p>Modules are built against one kernel's <strong>internal API, which is not stable</strong>: functions and structures change between releases. That's why out-of-tree modules must be rebuilt for each kernel (DKMS automates this), while user-space programs keep working because the system-call interface is stable.</p>
+
+<h2 id="unloading">Unloading</h2>
+<p><code>rmmod</code> calls <code>delete_module()</code>. The kernel refuses if the reference count is non-zero, meaning another module depends on it or a device file it owns is open (the <code>.owner = THIS_MODULE</code> in <code>file_operations</code> takes that reference). Otherwise it calls the <code>module_exit</code> function, then frees the memory. A module without an exit function can't be unloaded at all.</p>
+<div class="pitfall"><strong>Pitfall: incomplete cleanup</strong>
+<p>Anything init registered (devices, timers, work items, procfs entries, IRQ handlers) must be unregistered in exit. If a timer fires after the module's code has been freed, the kernel jumps into freed memory and crashes, often much later and somewhere unrelated. Use <code>devm_</code> resources and <code>module_platform_driver()</code> style helpers so cleanup is automatic.</p></div>
+
+<h2 id="useful-commands">Useful commands</h2>
+<table>
+<thead><tr><th>Task</th><th>Command</th></tr></thead>
+<tbody>
+<tr><td>List loaded modules</td><td><code>lsmod</code> (reads <code>/proc/modules</code>)</td></tr>
+<tr><td>Module details: license, params, aliases, depends, vermagic</td><td><code>modinfo hello.ko</code></td></tr>
+<tr><td>Load with dependencies</td><td><code>modprobe name opt=value</code></td></tr>
+<tr><td>Dry run: what would be loaded?</td><td><code>modprobe -n -v name</code></td></tr>
+<tr><td>Which module handles this device?</td><td><code>cat /sys/bus/*/devices/*/modalias</code>, <code>modprobe -R &lt;alias&gt;</code></td></tr>
+<tr><td>Prevent autoloading</td><td><code>echo "blacklist name" &gt; /etc/modprobe.d/no-name.conf</code></td></tr>
+<tr><td>Module's memory location (for oops decoding)</td><td><code>sudo cat /sys/module/name/sections/.text</code></td></tr>
+<tr><td>Kernel taint flags</td><td><code>cat /proc/sys/kernel/tainted</code> (out-of-tree, unsigned, proprietary)</td></tr>
+</tbody>
+</table>
+
+<h2 id="built-in-or-module">Built-in or module?</h2>
+<ul>
+<li><strong>Built in</strong> (<code>=y</code>): needed before the root filesystem is mounted (storage controller, root filesystem type) unless an initramfs supplies it; slightly faster; can't be unloaded.</li>
+<li><strong>Module</strong> (<code>=m</code>): optional hardware, large or rarely used features, anything you're actively developing.</li>
+<li>On embedded products, many teams build the drivers they need directly into the kernel and disable module loading altogether (<code>CONFIG_MODULES=n</code>), which shrinks the attack surface and removes a class of boot-order problems.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A <code>.ko</code> is a relocatable ELF object. <code>modprobe</code> resolves dependencies and calls <code>finit_module()</code>; the kernel verifies the signature and version, allocates memory, resolves undefined symbols against exported kernel symbols, applies relocations, protects the memory and calls the init function. Modules depend on a specific kernel's internal API, so they must be rebuilt for each kernel and must undo everything in their exit function.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-character-device-read-write.html"><small>Previous in Linux device drivers</small><span>From open() to read(): A Linux Character Device Walkthrough</span></a><a class="pn next" href="linux-misc-char-driver-from-scratch.html"><small>Next in Linux device drivers</small><span>Writing a Linux Character Driver from Scratch</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

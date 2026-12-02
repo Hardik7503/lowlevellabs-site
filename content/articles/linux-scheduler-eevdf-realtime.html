@@ -1,0 +1,133 @@
+<!--meta
+title: The Linux Scheduler: CFS, EEVDF and Real-Time Policies
+description: How Linux decides which task runs next: run queues, virtual runtime, nice weights (with a measured example), the move from CFS to EEVDF, SCHED_FIFO and SCHED_RR, SCHED_DEADLINE, and the tools to inspect and tune it.
+topic: linux
+date: 2026-12-02
+read: 13 min read
+order: 60
+lede: A machine with four cores may have hundreds of runnable threads. Many times a second, on every core, the scheduler picks one to run. Its rules decide whether your audio glitches, your build is fair to your editor, and your control loop meets its deadline.
+-->
+<h2>The scheduler's job</h2>
+<p>A task is either <strong>running</strong>, <strong>runnable</strong> (ready, waiting for a CPU) or <strong>sleeping</strong> (waiting for I/O, a timer or a lock). The scheduler only chooses among runnable tasks. It runs:</p>
+<ul>
+<li>when the current task blocks or exits,</li>
+<li>when a task wakes up and may deserve the CPU more than the current one,</li>
+<li>on the periodic scheduler tick, to check whether the current task has had its turn.</li>
+</ul>
+<p>Each CPU has its own <strong>run queue</strong>, so cores schedule independently, and a load balancer periodically moves tasks from busy cores to idle ones.</p>
+
+<h2>Scheduling classes</h2>
+<p>Linux doesn't have one scheduler but several <strong>classes</strong>, checked in strict priority order. A lower class runs only when every higher class has nothing runnable on that CPU:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 260" role="img" aria-label="Scheduling classes in priority order: stop, deadline (SCHED_DEADLINE), real-time (SCHED_FIFO, SCHED_RR), fair (SCHED_OTHER, SCHED_BATCH), idle (SCHED_IDLE)">
+<g transform="translate(20,16)">
+<rect class="ink" x="0" y="0" width="420" height="38" rx="5"/><text class="m s" x="14" y="24">stop</text><text class="s" x="150" y="24">kernel-internal (CPU hotplug, migration)</text>
+<rect class="wn" x="0" y="46" width="420" height="38" rx="5"/><text class="m s" x="14" y="70">deadline</text><text class="s" x="150" y="70">SCHED_DEADLINE</text>
+<rect class="cu" x="0" y="92" width="420" height="38" rx="5"/><text class="m s" x="14" y="116">real-time</text><text class="s" x="150" y="116">SCHED_FIFO, SCHED_RR  (priority 1–99)</text>
+<rect class="sg" x="0" y="138" width="420" height="38" rx="5"/><text class="m s" x="14" y="162">fair</text><text class="s" x="150" y="162">SCHED_OTHER, SCHED_BATCH  (nice −20…19)</text>
+<rect class="b" x="0" y="184" width="420" height="38" rx="5"/><text class="m s" x="14" y="208">idle</text><text class="s" x="150" y="208">SCHED_IDLE, then the idle task</text>
+<path class="ln" d="M450 10v206"/><text class="s" x="462" y="20">always wins</text><text class="s" x="462" y="216">runs only when</text><text class="s" x="462" y="234">nothing else can</text>
+</g>
+</svg><figcaption>A runnable real-time task always runs before any normal task on the same CPU, whatever the normal task's nice value.</figcaption></figure>
+<p>Almost everything runs in the <strong>fair</strong> class (<code>SCHED_OTHER</code>). Real-time and deadline classes are for tasks with timing requirements.</p>
+
+<h2>Fair scheduling: virtual runtime</h2>
+<p>The fair class aims to give every runnable task its share of the CPU. It tracks, for each task, a <strong>virtual runtime</strong> (<code>vruntime</code>): how much CPU time the task has received, scaled by its weight. The task that has received the least is the one most "owed" the CPU.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="Run queue as a sorted tree by virtual runtime; leftmost task with smallest vruntime runs next; after running its vruntime grows and it moves right">
+<text class="h" x="20" y="24">Per-CPU run queue, ordered by virtual runtime</text>
+<g transform="translate(20,46)">
+<rect class="cu" x="0" y="0" width="110" height="54" rx="6"/><text class="m s" x="12" y="22">editor</text><text class="m s" x="12" y="42">vrt 1.20 s</text>
+<rect class="sg" x="130" y="0" width="110" height="54" rx="6"/><text class="m s" x="142" y="22">browser</text><text class="m s" x="142" y="42">vrt 1.35 s</text>
+<rect class="sg" x="260" y="0" width="110" height="54" rx="6"/><text class="m s" x="272" y="22">cc1</text><text class="m s" x="272" y="42">vrt 1.41 s</text>
+<rect class="sg" x="390" y="0" width="110" height="54" rx="6"/><text class="m s" x="402" y="22">cc1</text><text class="m s" x="402" y="42">vrt 1.52 s</text>
+<path class="ln" d="M0 74h500"/><text class="s" x="0" y="92">less CPU received ←</text><text class="s" x="380" y="92">→ more</text>
+<text class="s" x="0" y="130">1. Pick the task that is owed the most: the editor runs.</text>
+<text class="s" x="0" y="150">2. While it runs, its vruntime grows (faster for a low weight, slower for a high weight).</text>
+<text class="s" x="0" y="170">3. When another task is owed more, switch; the editor goes back into the queue further right.</text>
+</g>
+</svg><figcaption>The fair class keeps runnable tasks in a red-black tree and repeatedly picks the one that has fallen furthest behind its fair share.</figcaption></figure>
+
+<h3>Nice values are weights</h3>
+<p>The <strong>nice</strong> value (−20 highest priority, 19 lowest, 0 default) maps to a weight. Nice 0 has weight 1024, and each step changes the weight by about 1.25×, which works out to roughly 10% more or less CPU per step when competing with a single other task. A task's vruntime advances in proportion to <code>real runtime × 1024 / weight</code>, so a heavier task's clock runs slower and it gets picked more often.</p>
+<table>
+<thead><tr><th>nice</th><th>−10</th><th>−5</th><th>0</th><th>5</th><th>10</th><th>19</th></tr></thead>
+<tbody><tr><td>weight</td><td>9548</td><td>3121</td><td>1024</td><td>335</td><td>110</td><td>15</td></tr></tbody>
+</table>
+<p>Two busy loops pinned to one CPU, one at nice 0 and one at nice 5, for 5 seconds. Real output:</p>
+```bash
+taskset -c 0 nice -n 0 sh -c 'while :; do :; done' &
+taskset -c 0 nice -n 5 sh -c 'while :; do :; done' &
+# after 5 s, read utime+stime (in ticks) from /proc/<pid>/stat
+```
+```text
+nice 0 : 371 ticks
+nice 5 : 121 ticks
+ratio  : 3.07 : 1
+```
+<p>The weight table predicts 1024 / 335 = 3.06. The measured split of 75% / 25% matches almost exactly. Note what nice does <em>not</em> do: the nice 5 loop still got a quarter of the CPU. Nice changes shares, not who runs first.</p>
+
+<h3>From CFS to EEVDF</h3>
+<p>From Linux 2.6.23 (2007) the fair class was the <strong>Completely Fair Scheduler (CFS)</strong>, which picked the task with the smallest vruntime. In Linux 6.6 (2023) it was replaced by <strong>EEVDF</strong> (Earliest Eligible Virtual Deadline First). EEVDF keeps the same weights and fairness goal but makes the pick more precise:</p>
+<ul>
+<li>A task is <strong>eligible</strong> only if it has received no more than its fair share so far.</li>
+<li>Each task has a <strong>virtual deadline</strong>: its eligible time plus its time slice scaled by weight.</li>
+<li>Among eligible tasks, the one with the <strong>earliest virtual deadline</strong> runs.</li>
+</ul>
+<p>The practical gain is better latency for tasks that run briefly and often (interactive and audio threads) without CFS's collection of heuristics. Tasks can request a shorter slice to be picked sooner. Since Linux 6.12, <strong>sched_ext</strong> also lets a scheduling policy be loaded as a BPF program, mostly used for experimentation and specialized workloads.</p>
+
+<h2>Real-time policies</h2>
+<p>When a task must respond within a bound, fairness is the wrong goal. The real-time class uses fixed priorities 1–99 (higher number wins), like an RTOS (see <a href="rtos-priority-inversion.html">Priority Inversion</a>):</p>
+<ul>
+<li><strong><code>SCHED_FIFO</code></strong>: runs until it blocks, yields or a higher-priority RT task wakes. No time slicing.</li>
+<li><strong><code>SCHED_RR</code></strong>: like FIFO, but tasks of <em>equal</em> priority take turns in fixed time slices (100 ms by default).</li>
+</ul>
+```bash
+$ chrt -m
+SCHED_OTHER min/max priority    : 0/0
+SCHED_FIFO min/max priority     : 1/99
+SCHED_RR min/max priority       : 1/99
+SCHED_BATCH min/max priority    : 0/0
+SCHED_IDLE min/max priority     : 0/0
+SCHED_DEADLINE min/max priority : 0/0
+
+$ sudo chrt -f 50 ./control_loop      # run as SCHED_FIFO priority 50
+$ chrt -p 4321                         # show a running task's policy
+```
+```c
+struct sched_param sp = { .sched_priority = 50 };
+if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)     /* needs CAP_SYS_NICE */
+    perror("sched_setscheduler");
+mlockall(MCL_CURRENT | MCL_FUTURE);                  /* no page faults later */
+```
+<div class="pitfall"><strong>Pitfall: a spinning FIFO task</strong>
+<p>A <code>SCHED_FIFO</code> task in an infinite loop would starve everything else on its CPU, including the shell you'd use to kill it. Linux reserves a safety margin: by default RT tasks may use at most 950,000 µs of every 1,000,000 µs (<code>/proc/sys/kernel/sched_rt_runtime_us</code> and <code>sched_rt_period_us</code>). Don't rely on it for correctness; RT tasks should always block regularly.</p></div>
+<p>Priority alone doesn't guarantee low latency. The kernel itself must be preemptible at the right moments: the <code>PREEMPT_RT</code> configuration, merged into mainline in Linux 6.12, turns most spinlocks into sleeping locks and interrupt handlers into threads, giving worst-case latencies in the tens of microseconds on suitable hardware. Measure with <code>cyclictest</code>.</p>
+
+<h2>SCHED_DEADLINE</h2>
+<p>For periodic work, you can describe the requirement directly: "this task needs <em>runtime</em> R every <em>period</em> P, finished by <em>deadline</em> D". The deadline class schedules by earliest deadline (EDF) and uses admission control: the kernel refuses a new deadline task if the total requested utilization would exceed what the CPUs can provide.</p>
+```bash
+# 2 ms of CPU every 10 ms, finished within 5 ms of each period start
+sudo chrt -d --sched-runtime 2000000 --sched-deadline 5000000 --sched-period 10000000 0 ./sensor_fusion
+```
+
+<h2>Multi-core: placement and balancing</h2>
+<ul>
+<li><strong>Affinity</strong>: <code>taskset -c 2,3 cmd</code> or <code>sched_setaffinity()</code> restricts a task to certain CPUs. cgroup <code>cpuset</code> does the same for groups (see <a href="cgroups-v1-v2-resource-control.html">cgroups</a>).</li>
+<li><strong>Load balancing</strong> moves tasks between run queues, preferring nearby CPUs (same core's hyperthread, same cache, same NUMA node) because moving a task loses its warm cache.</li>
+<li><strong>Isolation</strong> for hard real-time work: boot with <code>isolcpus=</code> or <code>nohz_full=</code> to keep general tasks and the periodic tick off chosen cores, then pin the RT task there.</li>
+</ul>
+
+<h2>Inspecting the scheduler</h2>
+<table>
+<thead><tr><th>Tool</th><th>Shows</th></tr></thead>
+<tbody>
+<tr><td><code>ps -eo pid,cls,rtprio,ni,psr,comm</code></td><td>Policy, RT priority, nice value, current CPU</td></tr>
+<tr><td><code>top</code> / <code>htop</code></td><td>PR and NI columns; <code>rt</code> means real-time</td></tr>
+<tr><td><code>/proc/&lt;pid&gt;/sched</code></td><td>Runtime, number of switches, wait times</td></tr>
+<tr><td><code>/proc/&lt;pid&gt;/status</code></td><td><code>voluntary_ctxt_switches</code> (blocked) vs <code>nonvoluntary</code> (preempted)</td></tr>
+<tr><td><code>perf sched record</code> / <code>perf sched latency</code></td><td>Per-task scheduling delays</td></tr>
+<tr><td><code>cyclictest</code></td><td>Worst-case wake-up latency for RT tuning</td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Linux checks scheduling classes in order: deadline, then real-time, then fair, then idle. The fair class (CFS until 6.6, EEVDF since) shares CPU by weight, with nice values mapping to weights about 1.25× apart; the measured 3.07:1 split between nice 0 and nice 5 matches the table. <code>SCHED_FIFO</code>/<code>SCHED_RR</code> give fixed-priority real-time behaviour, <code>SCHED_DEADLINE</code> schedules by declared runtime and deadline, and affinity and isolation control where tasks run.</p></div>
