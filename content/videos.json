@@ -139,6 +139,231 @@
           ]
         }
       ]
+    },
+    {
+      "id": "linux-kernel-internals",
+      "title": "Linux kernel internals, step by step",
+      "description": "Narrated walkthroughs that follow one event through the kernel: a system call, a memory allocation and a hardware interrupt.",
+      "videos": [
+        {
+          "slug": "how-a-system-call-works",
+          "title": "How a system call works on Arm64 and x86-64",
+          "description": "Follow one write() call from user mode into the kernel and back: registers and call numbers, svc and syscall, pt_regs, the syscall table, copy_from_user, eret and sysret, errno and the vDSO.",
+          "file": "assets/videos/how-a-system-call-works.mp4",
+          "poster": "assets/videos/how-a-system-call-works.jpg",
+          "seconds": 487,
+          "date": "2026-12-08",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "Why system calls exist"
+            ],
+            [
+              29,
+              "Privilege levels"
+            ],
+            [
+              69,
+              "The six steps"
+            ],
+            [
+              102,
+              "Registers and call numbers"
+            ],
+            [
+              147,
+              "The trap on Arm64"
+            ],
+            [
+              195,
+              "The trap on x86-64"
+            ],
+            [
+              239,
+              "Kernel entry and pt_regs"
+            ],
+            [
+              285,
+              "Dispatch"
+            ],
+            [
+              325,
+              "Running the handler"
+            ],
+            [
+              368,
+              "Return and errno"
+            ],
+            [
+              412,
+              "Cost and the vDSO"
+            ],
+            [
+              452,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Arguments travel in registers: x8 holds the call number on Arm64 (write = 64), rax on x86-64 (write = 1).",
+            "svc saves the return address and state in ELR_EL1 and SPSR_EL1 and switches to SP_EL1; syscall puts rip in rcx and rflags in r11 and does not switch the stack.",
+            "Entry code saves every user register into pt_regs, so the rest of the kernel is plain C.",
+            "seccomp and tracers see the call before the number indexes the syscall table; an unknown number returns -ENOSYS.",
+            "Handlers copy user data with copy_from_user; PAN and SMAP stop accidental user-memory access.",
+            "Errors return as small negative numbers; glibc turns -9 into errno = 9 and a -1 return. The vDSO skips the trap for clock reads."
+          ],
+          "related": [
+            "system-calls-arm64-x86-64",
+            "kernel-user-split-shared-memory",
+            "futex-how-mutexes-work",
+            "epoll-select-poll-io-multiplexing"
+          ]
+        },
+        {
+          "slug": "from-malloc-to-ram",
+          "title": "From malloc() to RAM: VMAs, page faults, buddy and slab",
+          "description": "What really happens when you malloc 256 MB: brk versus mmap, VMAs that hold no RAM, the first-touch page fault, the buddy allocator, page tables and the TLB, and slab for kernel objects. With measured VmSize and RSS numbers.",
+          "file": "assets/videos/from-malloc-to-ram.mp4",
+          "poster": "assets/videos/from-malloc-to-ram.jpg",
+          "seconds": 450,
+          "date": "2026-12-08",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "The question"
+            ],
+            [
+              28,
+              "Virtual vs physical addresses"
+            ],
+            [
+              62,
+              "Page tables"
+            ],
+            [
+              108,
+              "malloc: brk or mmap"
+            ],
+            [
+              149,
+              "VMAs: address space only"
+            ],
+            [
+              187,
+              "The page fault"
+            ],
+            [
+              238,
+              "Measuring RSS"
+            ],
+            [
+              284,
+              "The buddy allocator"
+            ],
+            [
+              330,
+              "The TLB"
+            ],
+            [
+              371,
+              "The slab allocator"
+            ],
+            [
+              416,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "malloc is a glibc function: small requests come from the brk heap, requests of 128 KB or more get their own mmap region.",
+            "mmap only records a VMA. Measured: malloc(256 MB) raised VmSize by 262,148 kB but VmRSS by just 4 kB.",
+            "The first write to each page faults; the kernel checks the VMA, takes a zeroed page from the buddy allocator and writes the PTE.",
+            "Touching 128 MB raised RSS by exactly 131,072 kB, with 32,769 page faults counted; free() of the big block called munmap and gave it all back.",
+            "The buddy allocator keeps free lists from order 0 (4 KB) to order 10 (4 MB), splitting and merging buddies.",
+            "The TLB caches translations; slab caches carve pages into same-sized kernel objects such as VMAs."
+          ],
+          "related": [
+            "virtual-physical-memory-buddy-slab",
+            "virtual-memory-mmu-tlb",
+            "kernel-user-split-shared-memory",
+            "linux-page-cache-writeback"
+          ]
+        },
+        {
+          "slug": "how-an-interrupt-reaches-your-driver",
+          "title": "How a hardware interrupt reaches your Linux driver",
+          "description": "One interrupt from the wire to your handler on an Arm64 board with a GICv3: SGI, PPI and SPI, level versus edge, exception entry, acknowledge and hwirq, IRQ domains, irq_desc, EOI and softirqs, threaded IRQs, MSI and debugging with /proc/interrupts.",
+          "file": "assets/videos/how-an-interrupt-reaches-your-driver.mp4",
+          "poster": "assets/videos/how-an-interrupt-reaches-your-driver.jpg",
+          "seconds": 476,
+          "date": "2026-12-08",
+          "topic": "drivers",
+          "chapters": [
+            [
+              0,
+              "Polling vs interrupts"
+            ],
+            [
+              39,
+              "The GIC and interrupt types"
+            ],
+            [
+              78,
+              "Level vs edge triggered"
+            ],
+            [
+              112,
+              "Exception entry"
+            ],
+            [
+              152,
+              "Acknowledge and the hardware IRQ"
+            ],
+            [
+              187,
+              "IRQ domains"
+            ],
+            [
+              230,
+              "Calling your handler"
+            ],
+            [
+              280,
+              "EOI and softirqs"
+            ],
+            [
+              315,
+              "Threaded IRQs"
+            ],
+            [
+              358,
+              "Message-signalled interrupts"
+            ],
+            [
+              397,
+              "/proc/interrupts and debugging"
+            ],
+            [
+              437,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The GIC numbers interrupts: SGIs 0-15, PPIs 16-31, and shared SPIs from 32, so device-tree GIC_SPI 31 is INTID 63.",
+            "A level-triggered line must be cleared in the device or it fires again at once; an edge is latched as pending.",
+            "The CPU saves state and jumps to the IRQ vector (VBAR_EL1 + 0x480 from EL0), then the kernel calls the GIC's root handler.",
+            "Reading ICC_IAR1_EL1 acknowledges the interrupt; the IRQ domain maps hwirq 63 to the Linux IRQ number your driver gets from platform_get_irq.",
+            "The flow handler calls your handler, which returns IRQ_HANDLED or IRQ_NONE; EOI follows, then pending softirqs run in irq_exit.",
+            "Threaded IRQs with IRQF_ONESHOT let slow bus reads sleep; MSI replaces wires with a memory write that the GIC ITS turns into an LPI."
+          ],
+          "related": [
+            "linux-interrupt-path-gic-to-handler",
+            "interrupt-context-vs-process-context",
+            "interrupts-polling-dma",
+            "smp-interprocessor-interrupt-mailbox"
+          ]
+        }
+      ]
     }
   ]
 }

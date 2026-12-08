@@ -1,0 +1,146 @@
+<!--meta
+title: U-Boot Explained: Commands, Environment and Booting Linux
+description: What U-Boot does on an embedded board, its SPL and proper stages, the console and essential commands, environment variables and bootcmd, boot scripts, standard boot (bootstd), FIT images, network booting and debugging.
+topic: boot
+date: 2026-12-08
+read: 14 min read
+featured: 1
+order: 40
+lede: On most embedded Linux boards, the first thing you see on the serial console is U-Boot. It initializes the board, finds a kernel and starts it. Learning a dozen of its commands and how its environment works turns a board that "won't boot" into one you can inspect, fix and boot by hand.
+-->
+<h2>Where U-Boot fits</h2>
+<p>U-Boot ("Das U-Boot", the Universal Boot Loader) runs between the SoC's boot ROM and the Linux kernel (see <a href="bootloader-to-kernel-handoff.html">From Reset Vector to Kernel Entry</a> for the whole chain). On many boards it's built twice from the same source:</p>
+<ul>
+<li><strong>SPL</strong> (Secondary Program Loader): a tiny build that fits in on-chip SRAM, initializes the clocks and DRAM, and loads the next stage.</li>
+<li><strong>U-Boot proper</strong>: the full bootloader in DRAM, with drivers for storage, USB, network and display, filesystems, a command shell and an environment.</li>
+</ul>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="U-Boot boot flow: boot ROM loads SPL, SPL initializes DRAM and loads U-Boot proper (and TF-A on 64-bit Arm); U-Boot proper loads environment, waits bootdelay, runs bootcmd which loads kernel, device tree and initramfs and calls booti; or a key press stops at the console prompt">
+<g transform="translate(20,20)">
+<rect class="ink" x="0" y="0" width="140" height="56" rx="6"/><text class="h" x="12" y="24">Boot ROM</text><text class="s" x="12" y="42">in the SoC</text>
+<rect class="cu" x="170" y="0" width="140" height="56" rx="6"/><text class="h" x="182" y="24">SPL</text><text class="s" x="182" y="42">SRAM: DRAM init</text>
+<rect class="cu" x="340" y="0" width="300" height="56" rx="6"/><text class="h" x="352" y="24">U-Boot proper (DRAM)</text><text class="s" x="352" y="42">drivers, env, shell</text>
+<path class="ln" d="M140 28h30M310 28h30"/>
+<rect class="b" x="340" y="80" width="300" height="44" rx="6"/><text class="m s" x="352" y="107">load environment, count bootdelay</text>
+<path class="ln" d="M490 56v24"/>
+<rect class="sg" x="170" y="150" width="200" height="56" rx="6"/><text class="h" x="182" y="174">key pressed</text><text class="m s" x="182" y="194">=&gt; interactive prompt</text>
+<rect class="wn" x="440" y="150" width="200" height="56" rx="6"/><text class="h" x="452" y="174">timeout</text><text class="m s" x="452" y="194">run $bootcmd</text>
+<path class="ln" d="M450 124l-140 26M530 124v26"/>
+<rect class="ink" x="440" y="222" width="200" height="40" rx="6"/><text class="m s" x="452" y="246">load Image, DTB → booti</text>
+<path class="ln" d="M540 206v16"/>
+</g>
+</svg><figcaption>SPL brings DRAM up; U-Boot proper loads its environment and either drops to a prompt (if you press a key during the countdown) or runs <code>bootcmd</code> to load and start Linux.</figcaption></figure>
+<p>On 64-bit Arm, SPL usually also loads Trusted Firmware-A, which runs at EL3 and then starts U-Boot proper at EL2. U-Boot's source tree supports thousands of boards; each has a <code>*_defconfig</code> and a Device Tree.</p>
+
+<h2>The console</h2>
+<p>Connect to the debug UART (often 115200 8N1, see <a href="uart-i2c-spi-on-the-wire.html">UART on the wire</a>), power on, and press a key during "Hit any key to stop autoboot". You get the <code>=&gt;</code> prompt. The commands you'll use most:</p>
+<table>
+<thead><tr><th>Command</th><th>Does</th></tr></thead>
+<tbody>
+<tr><td><code>help</code>, <code>help &lt;cmd&gt;</code></td><td>List commands (each board builds a different set)</td></tr>
+<tr><td><code>bdinfo</code></td><td>Board info: DRAM banks, relocation address, Device Tree address</td></tr>
+<tr><td><code>printenv</code>, <code>setenv</code>, <code>saveenv</code></td><td>Show, change and persist environment variables</td></tr>
+<tr><td><code>mmc list</code>, <code>mmc dev 1</code>, <code>mmc part</code></td><td>SD/eMMC devices and partitions</td></tr>
+<tr><td><code>ls mmc 1:1 /</code>, <code>load mmc 1:1 ${kernel_addr_r} Image</code></td><td>List and load files (any supported filesystem)</td></tr>
+<tr><td><code>usb start</code>, <code>dhcp</code>, <code>tftpboot</code></td><td>USB storage, network configuration, TFTP download</td></tr>
+<tr><td><code>md.l 0x40000000 10</code>, <code>mw.l</code></td><td>Display or write memory: read registers by hand</td></tr>
+<tr><td><code>i2c dev 0</code>, <code>i2c probe</code>, <code>gpio status</code></td><td>Poke I²C buses and GPIOs during bring-up</td></tr>
+<tr><td><code>fdt addr</code>, <code>fdt print /chosen</code></td><td>Inspect or modify the Device Tree before booting</td></tr>
+<tr><td><code>booti</code> (arm64), <code>bootz</code> (arm32 zImage), <code>bootm</code> (FIT/uImage)</td><td>Start a kernel</td></tr>
+</tbody>
+</table>
+
+<h2>The environment</h2>
+<p>U-Boot's behaviour is driven by <strong>environment variables</strong>: plain <code>name=value</code> strings, loaded at startup from storage (a raw area of eMMC or SPI flash, or a file such as <code>uboot.env</code>) or built-in defaults. Some matter more than others:</p>
+<table>
+<thead><tr><th>Variable</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>bootcmd</code></td><td>Commands run automatically after the countdown</td></tr>
+<tr><td><code>bootdelay</code></td><td>Countdown seconds (-1 = no autoboot, 0 = no chance to stop; still checks keys on some configs)</td></tr>
+<tr><td><code>bootargs</code></td><td>The Linux kernel command line, passed in the Device Tree's <code>/chosen</code> node</td></tr>
+<tr><td><code>kernel_addr_r</code>, <code>fdt_addr_r</code>, <code>ramdisk_addr_r</code></td><td>Safe RAM addresses for loading images, chosen per board</td></tr>
+<tr><td><code>fdtfile</code></td><td>Name of the Device Tree file for this board</td></tr>
+<tr><td><code>ipaddr</code>, <code>serverip</code>, <code>ethaddr</code></td><td>Network settings, MAC address</td></tr>
+</tbody>
+</table>
+<p>Variables can hold commands, which <code>run</code> executes, so environments are small programs. <code>$var</code> or <code>${var}</code> expands a variable.</p>
+
+<h2>Booting Linux by hand</h2>
+<p>Doing the boot step by step is the best way to understand it, and the best way to debug it:</p>
+```bash
+=> mmc dev 1
+=> ls mmc 1:1 /
+   23003648   Image
+      52188   imx8mp-evk.dtb
+=> load mmc 1:1 ${kernel_addr_r} Image
+23003648 bytes read in 245 ms (89.5 MiB/s)
+=> load mmc 1:1 ${fdt_addr_r} imx8mp-evk.dtb
+=> setenv bootargs console=ttymxc1,115200 root=/dev/mmcblk1p2 rootwait rw earlycon
+=> booti ${kernel_addr_r} - ${fdt_addr_r}
+## Flattened Device Tree blob at 50000000
+Starting kernel ...
+```
+<p>The <code>-</code> means "no initramfs". If an initramfs is used, pass its address and size (<code>${ramdisk_addr_r}:${filesize}</code>); <code>filesize</code> is set automatically by the last <code>load</code>. Addresses and file names vary by board; <code>printenv</code> shows what yours uses. <code>booti</code> fixes up the Device Tree (memory size, <code>bootargs</code>, initramfs location) and jumps to the kernel with its address in <code>x0</code>.</p>
+
+<h2>Making it automatic</h2>
+<p>Put the same commands in <code>bootcmd</code>:</p>
+```bash
+=> setenv bootcmd 'load mmc 1:1 ${kernel_addr_r} Image; load mmc 1:1 ${fdt_addr_r} ${fdtfile}; booti ${kernel_addr_r} - ${fdt_addr_r}'
+=> saveenv
+```
+<p>Or keep the logic in a <strong>boot script</strong> on the boot partition, so it can be changed from Linux without touching U-Boot:</p>
+```bash
+# boot.cmd  → compile with:  mkimage -A arm64 -T script -C none -d boot.cmd boot.scr
+setenv bootargs console=ttymxc1,115200 root=/dev/mmcblk1p2 rootwait
+load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} Image
+load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} ${fdtfile}
+booti ${kernel_addr_r} - ${fdt_addr_r}
+```
+
+<h2>Standard boot: let U-Boot find the OS</h2>
+<p>Modern U-Boot includes <strong>standard boot</strong> (<code>bootstd</code>), which scans devices in order (<code>boot_targets</code>) and boots the first one that has something bootable, using any of several methods:</p>
+<ul>
+<li><strong><code>extlinux.conf</code></strong> (in <code>/boot/extlinux/</code>): a simple text menu file naming kernel, DTB, initramfs and arguments. Used by many distributions and Yocto images.</li>
+<li><strong><code>boot.scr</code></strong>: a compiled boot script, as above.</li>
+<li><strong>EFI</strong>: U-Boot implements enough of UEFI to start GRUB or systemd-boot from an EFI System Partition (see <a href="bios-vs-uefi.html">BIOS vs UEFI</a>), which is how generic distribution images boot on Arm boards.</li>
+</ul>
+```bash
+=> bootflow scan -l        # find everything bootable
+=> bootflow list
+=> bootflow select 0; bootflow boot
+```
+```text
+# /boot/extlinux/extlinux.conf
+label linux
+    kernel /Image
+    fdtdir /dtbs
+    append console=ttymxc1,115200 root=/dev/mmcblk1p2 rootwait
+```
+
+<h2>FIT images and verified boot</h2>
+<p>A <strong>FIT</strong> (Flattened Image Tree) bundles the kernel, one or more DTBs, an initramfs and configurations into a single file described like a Device Tree, built with <code>mkimage -f image.its image.itb</code> and started with <code>bootm</code>. FIT supports hashes and RSA/ECDSA <strong>signatures</strong>: with the public key built into U-Boot, it refuses to boot images that aren't signed by you. Combined with a signed U-Boot checked by the SoC's boot ROM, that gives a verified boot chain.</p>
+
+<h2>Network boot for development</h2>
+<p>Copying a kernel to an SD card for every test is slow. Load it over Ethernet instead:</p>
+```bash
+=> setenv serverip 192.168.1.10      # PC running a TFTP server
+=> dhcp                               # or setenv ipaddr 192.168.1.50
+=> tftpboot ${kernel_addr_r} Image
+=> tftpboot ${fdt_addr_r} board.dtb
+=> setenv bootargs console=ttyS0,115200 root=/dev/nfs nfsroot=${serverip}:/srv/rootfs,v3 ip=dhcp
+=> booti ${kernel_addr_r} - ${fdt_addr_r}
+```
+<p>With the root filesystem on NFS too, a rebuilt kernel or a changed file on the PC is live on the next reboot.</p>
+
+<h2>Changing the environment from Linux</h2>
+<p><code>fw_printenv</code> and <code>fw_setenv</code> (from U-Boot's <code>tools/env</code>, usually packaged as <code>libubootenv</code>) read and write the environment from Linux, configured by <code>/etc/fw_env.config</code> with its storage location. Update systems such as SWUpdate, RAUC and Mender use this to switch between A/B root partitions and to implement boot counting: if the new system doesn't confirm a successful boot, U-Boot falls back to the old one.</p>
+
+<h2>When the board doesn't boot</h2>
+<ul>
+<li><strong>Stops at "Starting kernel..."</strong>: wrong DTB for the board, missing <code>earlycon</code>/<code>console</code> in <code>bootargs</code>, or load addresses overlapping (a big kernel loaded over the DTB). Check with <code>bdinfo</code> and the file sizes.</li>
+<li><strong>Kernel panics "unable to mount root"</strong>: wrong <code>root=</code>, missing <code>rootwait</code> for SD/eMMC, or the storage driver isn't built in.</li>
+<li><strong>Environment changes don't stick</strong>: the board may be using built-in defaults ("Warning - bad CRC, using default environment") because no environment storage is configured.</li>
+<li><strong>Nothing at all</strong>: the problem is before U-Boot proper: boot pins, SPL, DRAM configuration.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>U-Boot's SPL initializes DRAM and loads U-Boot proper, which loads its environment and either gives you a command prompt or runs <code>bootcmd</code>. Booting Linux is just loading a kernel and DTB into RAM, setting <code>bootargs</code> and calling <code>booti</code>, which you can do by hand to debug. Automate it with <code>bootcmd</code>, a <code>boot.scr</code>, <code>extlinux.conf</code> or EFI via standard boot, and use FIT signatures for verified boot.</p></div>

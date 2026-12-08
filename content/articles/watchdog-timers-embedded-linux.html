@@ -1,0 +1,153 @@
+<!--meta
+title: Watchdog Timers: Keeping Embedded Systems Alive
+description: What a hardware watchdog does, windowed and independent watchdogs on microcontrollers, how to kick one correctly from an RTOS, the Linux watchdog API and /dev/watchdog, systemd's hardware and per-service watchdogs, and pitfalls that make watchdogs useless.
+topic: firmware
+date: 2026-12-08
+read: 12 min read
+order: 80
+lede: An embedded device in a field cabinet, a vehicle or a satellite can't wait for someone to notice it has hung and press reset. A watchdog timer does that automatically: software must prove it's alive at regular intervals, or the hardware resets it. Simple in principle, and easy to get subtly wrong.
+-->
+<h2>The idea</h2>
+<p>A <strong>watchdog</strong> is a hardware down-counter that runs independently of the CPU. Software must periodically restart it ("kick", "pet", "feed" or "service" the watchdog). If the counter ever reaches zero because software stopped kicking it, the watchdog <strong>resets the system</strong>.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Watchdog counter falls over time; each kick reloads it; when software hangs the kicks stop, the counter reaches zero and the watchdog resets the system">
+<g transform="translate(40,20)">
+<path class="ln" d="M0 0v160h600"/><text class="s" x="-30" y="10">count</text><text class="s" x="560" y="182">time</text>
+<path class="ls" d="M0 20L100 100V20L200 100V20L300 100V20L460 160"/>
+<text class="s ts" x="90" y="16">kick</text><text class="s ts" x="190" y="16">kick</text><text class="s ts" x="290" y="16">kick</text>
+<rect class="wn" x="300" y="120" width="120" height="26" rx="3"/><text class="s" x="308" y="138">software hangs</text>
+<rect class="cu" x="460" y="140" width="130" height="30" rx="4"/><text class="h" x="470" y="160">RESET</text>
+</g>
+</svg><figcaption>While software keeps kicking, the counter never reaches zero. When software hangs, the kicks stop and the watchdog resets the system after the timeout.</figcaption></figure>
+<p>A watchdog catches what software alone can't: infinite loops, deadlocks, a task starved by a runaway higher-priority one, a stack overflow that corrupted the scheduler, interrupts left disabled, or a crash that hung instead of rebooting.</p>
+
+<h2>On microcontrollers</h2>
+<p>Most MCUs have one or two watchdogs. STM32 parts, for example, have both:</p>
+<table>
+<thead><tr><th></th><th>Independent watchdog (IWDG)</th><th>Window watchdog (WWDG)</th></tr></thead>
+<tbody>
+<tr><td>Clock</td><td>Its own low-speed RC oscillator</td><td>Derived from the main bus clock</td></tr>
+<tr><td>Survives a failed main clock</td><td>Yes</td><td>No</td></tr>
+<tr><td>Kick rule</td><td>Any time before the timeout</td><td>Only inside a time <em>window</em>: too early also resets</td></tr>
+<tr><td>Catches</td><td>Hangs</td><td>Hangs <em>and</em> code running too fast (skipped work, runaway loops that still kick)</td></tr>
+<tr><td>Can be stopped once started</td><td>No (by design)</td><td>No</td></tr>
+</tbody>
+</table>
+```c
+/* STM32-style independent watchdog, ~1 s timeout (LSI ≈ 32 kHz) */
+void iwdg_start(void)
+{
+    IWDG->KR  = 0x5555;        /* unlock PR and RLR */
+    IWDG->PR  = 3;             /* prescaler /32  → 1 kHz tick */
+    IWDG->RLR = 1000 - 1;      /* 1000 ticks ≈ 1 s */
+    IWDG->KR  = 0xCCCC;        /* start: from now on it can't be stopped */
+}
+
+static inline void iwdg_kick(void)
+{
+    IWDG->KR = 0xAAAA;         /* reload the counter */
+}
+```
+<p>Magic key values make it unlikely that a wild pointer write accidentally kicks or reconfigures the watchdog. After reset, check the reset-cause register (<code>RCC-&gt;CSR</code> flags on STM32) to learn that the watchdog fired, and log it: a device that silently reboots every few hours hides real bugs.</p>
+
+<h2>Kicking it correctly</h2>
+<p>The most common mistake is kicking the watchdog from a place that keeps running when the system is broken:</p>
+<div class="pitfall"><strong>Pitfall: kicking from a timer interrupt</strong>
+<p>A periodic timer ISR keeps firing even when every task is deadlocked, so a watchdog kicked from it never fires. The watchdog then protects against nothing but a total CPU stop. Kick it from the code whose progress you actually need to prove.</p></div>
+<p>With several tasks, no single task can prove the whole system is healthy. The standard pattern is a <strong>supervisor</strong>: each task checks in, and the watchdog is kicked only when all of them have:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Supervisor pattern: sensor, control and comms tasks set their bit in an alive mask; a low-priority supervisor task kicks the hardware watchdog only when all bits are set, then clears the mask">
+<g transform="translate(20,20)">
+<rect class="sg" x="0" y="0" width="160" height="44" rx="6"/><text class="s" x="12" y="27">sensor task: set bit 0</text>
+<rect class="sg" x="0" y="60" width="160" height="44" rx="6"/><text class="s" x="12" y="87">control task: set bit 1</text>
+<rect class="sg" x="0" y="120" width="160" height="44" rx="6"/><text class="s" x="12" y="147">comms task: set bit 2</text>
+<rect class="cu" x="230" y="50" width="170" height="64" rx="6"/><text class="m" x="244" y="76">alive = 0b111</text><text class="s" x="244" y="98">atomic bitmask</text>
+<path class="ln" d="M160 22l70 40M160 82h70M160 142l70-40"/>
+<rect class="wn" x="460" y="40" width="180" height="84" rx="6"/><text class="h" x="472" y="62">supervisor task</text><text class="s" x="472" y="84">all bits set? kick, clear</text><text class="s" x="472" y="102">any missing? don't kick</text>
+<path class="ln" d="M400 82h60"/>
+<rect class="ink" x="460" y="150" width="180" height="44" rx="6"/><text class="h" x="472" y="177">hardware watchdog</text>
+<path class="lc" d="M550 124v26"/>
+<text class="s" x="0" y="216">If any task hangs or starves, its bit stays clear, the supervisor stops kicking, and the hardware resets.</text>
+</g>
+</svg><figcaption>Each task proves it's making progress; only when all have checked in does the supervisor kick the hardware watchdog.</figcaption></figure>
+<ul>
+<li>Run the supervisor at <strong>low priority</strong>, so CPU starvation by a runaway high-priority task also stops the kicks.</li>
+<li>Have tasks check in at a point that proves <em>useful work</em> (after processing a sample), not just "I woke up".</li>
+<li>Choose the timeout from the slowest legitimate cycle plus margin, including flash erases and other long operations. Don't make it so long that a hang goes unnoticed for minutes.</li>
+<li>Put the device in a safe state on reset: outputs default off, actuators stopped.</li>
+</ul>
+
+<h2>Watchdogs in Linux</h2>
+<p>Linux drivers expose hardware watchdogs (SoC watchdogs, PMIC watchdogs, Intel TCO, <code>softdog</code> as a software fallback) through the watchdog framework as <code>/dev/watchdog0</code>. The protocol is simple:</p>
+<ul>
+<li><strong>Opening</strong> the device starts the watchdog.</li>
+<li><strong>Writing</strong> anything, or the <code>WDIOC_KEEPALIVE</code> ioctl, kicks it.</li>
+<li><strong>Closing</strong> stops it only after writing the magic character <code>'V'</code> first ("magic close"), and only if the kernel wasn't built with <code>CONFIG_WATCHDOG_NOWAYOUT</code>, in which case nothing can stop it.</li>
+</ul>
+```c
+#include <fcntl.h>
+#include <linux/watchdog.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int fd = open("/dev/watchdog0", O_WRONLY);      /* the watchdog is now running */
+    if (fd < 0) { perror("open"); return 1; }
+
+    int timeout = 10;
+    ioctl(fd, WDIOC_SETTIMEOUT, &timeout);          /* driver may round it */
+    ioctl(fd, WDIOC_GETTIMEOUT, &timeout);
+    printf("watchdog timeout: %d s\n", timeout);
+
+    for (int i = 0; i < 30; i++) {
+        if (system_is_healthy())                    /* your real health check */
+            ioctl(fd, WDIOC_KEEPALIVE, 0);
+        sleep(2);
+    }
+
+    if (write(fd, "V", 1) != 1) perror("magic close");   /* allow a clean stop */
+    close(fd);
+    return 0;
+}
+```
+<p>Check what the hardware provides and why the last boot happened:</p>
+```bash
+ls /sys/class/watchdog/
+cat /sys/class/watchdog/watchdog0/{identity,timeout,state,bootstatus}
+wdctl                       # util-linux: timeout, pretimeout, flags, last boot reason
+```
+
+<h2>Let systemd do it</h2>
+<p>On systemd systems you rarely write that loop yourself. systemd can own the hardware watchdog and kick it from PID 1, so a hung kernel or a hung init resets the machine (see <a href="sysvinit-vs-systemd.html">SysV init vs systemd</a>):</p>
+```ini
+# /etc/systemd/system.conf
+[Manager]
+RuntimeWatchdogSec=20s       # PID 1 kicks /dev/watchdog every ~10 s
+RebootWatchdogSec=10min      # covers a hang during reboot itself
+```
+<p>And each service can have its <strong>own software watchdog</strong>: the program must call <code>sd_notify("WATCHDOG=1")</code> regularly, or systemd treats it as hung and restarts it (and, if configured, reboots the machine after repeated failures):</p>
+```ini
+[Unit]
+StartLimitIntervalSec=10min
+StartLimitBurst=3
+StartLimitAction=reboot      # 3 restarts within 10 min: reboot the device
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/control-loop
+WatchdogSec=5s               # must ping at least every 5 s (systemd suggests every 2.5 s)
+Restart=on-watchdog
+```
+<p>This gives a layered design: per-service watchdogs restart individual programs, and the hardware watchdog behind PID 1 catches whole-system hangs.</p>
+
+<h2>Pitfalls</h2>
+<ul>
+<li><strong>Kicking from a thread that doesn't depend on the work</strong>: a separate "watchdog thread" in a deadlocked process keeps kicking happily. Tie kicks to real progress.</li>
+<li><strong>Disabling it in production</strong> because it fired during development. Fix the cause; keep the watchdog.</li>
+<li><strong>Forgetting the bootloader and updates</strong>: a watchdog started by the boot ROM or U-Boot must be kicked by U-Boot until Linux takes over, and long operations like firmware updates must keep kicking.</li>
+<li><strong>Debugging</strong>: halting the CPU in a debugger lets the watchdog reset the target. Most MCUs have a debug freeze bit (for example <code>DBGMCU</code> settings on STM32) to stop the watchdog while halted.</li>
+<li><strong>Reset loops</strong>: a fault that recurs right after boot causes endless resets. Count watchdog resets in persistent storage and fall back to a safe mode or previous firmware after several.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A watchdog is an independent hardware timer that resets the system unless software kicks it in time. Kick it only when the work you care about has demonstrably progressed, typically from a low-priority supervisor that collects check-ins from every task, never from a timer ISR. On Linux use <code>/dev/watchdog</code> or, better, systemd's <code>RuntimeWatchdogSec=</code> for the hardware watchdog plus <code>WatchdogSec=</code> per service.</p></div>

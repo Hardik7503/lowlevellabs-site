@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPIO in Linux: From the Pin to libgpiod and the gpiod API | LowLevel Labs</title>
+<meta name="description" content="How Linux models GPIO controllers and lines, why sysfs GPIO is deprecated, using the GPIO character device with the libgpiod v2 tools and C API, edge events, and how drivers get GPIOs from the Device Tree with the descriptor-based gpiod API.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-gpio-libgpiod-gpiod-api.html">
+<meta property="og:title" content="GPIO in Linux: From the Pin to libgpiod and the gpiod API"><meta property="og:description" content="How Linux models GPIO controllers and lines, why sysfs GPIO is deprecated, using the GPIO character device with the libgpiod v2 tools and C API, edge events, and how drivers get GPIOs from the Device Tree with the descriptor-based gpiod API.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-gpio-libgpiod-gpiod-api.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-gpio-libgpiod-gpiod-api.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-gpio-libgpiod-gpiod-api.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "GPIO in Linux: From the Pin to libgpiod and the gpiod API", "description": "How Linux models GPIO controllers and lines, why sysfs GPIO is deprecated, using the GPIO character device with the libgpiod v2 tools and C API, edge events, and how drivers get GPIOs from the Device Tree with the descriptor-based gpiod API.", "datePublished": "2026-12-08", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/drivers.html">Linux device drivers</a></div>
+<h1>GPIO in Linux: From the Pin to libgpiod and the gpiod API</h1>
+<p class="lede">Blinking an LED or reading a button is the "hello world" of embedded Linux, but how you do it has changed. The old /sys/class/gpio interface is deprecated. Today user space uses the GPIO character device through libgpiod, and drivers use descriptors from the Device Tree. Here is the whole picture, from pin to code.</p>
+<div class="byline"><span>12 min read</span><span>8 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-gpio-libgpiod-gpiod-api.png" width="1600" height="840" alt="Cover diagram: GPIO in Linux: From the Pin to libgpiod and the gpiod API" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#controllers-lines-and-offsets">Controllers, lines and offsets</a></li><li><a href="#why-not-sys-class-gpio">Why not /sys/class/gpio?</a></li><li><a href="#command-line-the-libgpiod-tools">Command-line: the libgpiod tools</a></li><li><a href="#c-the-libgpiod-v2-api">C: the libgpiod v2 API</a></li><li><a href="#active-low-bias-and-drive">Active-low, bias and drive</a></li><li><a href="#in-a-kernel-driver-the-descriptor-api">In a kernel driver: the descriptor API</a></li><li><a href="#when-a-gpio-won-t-work">When a GPIO won&#x27;t work</a></li></ol></aside>
+<article class="prose">
+<h2 id="controllers-lines-and-offsets">Controllers, lines and offsets</h2>
+<p>A <strong>GPIO controller</strong> (or "chip") is a hardware block that drives a set of pins. An SoC typically has several (each a bank of 32 pins), and I/O expanders on I²C or SPI add more. Linux registers each as a <strong><code>gpio_chip</code></strong> and exposes it as <code>/dev/gpiochipN</code>. Each pin on a chip is a <strong>line</strong>, identified by its <strong>offset</strong> within that chip.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="GPIO stack: hardware GPIO banks and an I2C expander are gpio_chip drivers in the kernel gpiolib core; user space reaches them through /dev/gpiochipN and libgpiod; drivers use gpiod descriptors from the Device Tree; pin control selects the GPIO function">
+<rect class="ink" x="20" y="230" width="190" height="50" rx="6"/><text class="h" x="36" y="252">SoC GPIO bank 2</text><text class="s" x="36" y="270">32 pins, MMIO</text>
+<rect class="ink" x="230" y="230" width="190" height="50" rx="6"/><text class="h" x="246" y="252">I²C expander</text><text class="s" x="246" y="270">16 pins, sleeps</text>
+<rect class="b" x="440" y="230" width="220" height="50" rx="6"/><text class="h" x="456" y="252">pin controller</text><text class="s" x="456" y="270">pin = GPIO or UART or …</text>
+<rect class="cu" x="20" y="140" width="640" height="60" rx="8"/><text class="h" x="36" y="164">gpiolib (kernel core)</text><text class="s" x="36" y="186">gpio_chip drivers register here; lines are requested, configured, read and written through it</text>
+<path class="ln" d="M115 230v-30M325 230v-30M550 230v-30"/>
+<rect class="sg" x="20" y="20" width="300" height="90" rx="8"/><text class="h" x="36" y="44">User space</text><text class="m s" x="36" y="68">/dev/gpiochip2  (character device)</text><text class="m s" x="36" y="90">libgpiod: gpioset, gpioget, gpiomon</text>
+<rect class="wn" x="360" y="20" width="300" height="90" rx="8"/><text class="h" x="376" y="44">Kernel drivers</text><text class="m s" x="376" y="68">devm_gpiod_get(dev, "reset", …)</text><text class="m s" x="376" y="90">from DT: reset-gpios = &lt;&amp;gpio2 5 …&gt;</text>
+<path class="ln" d="M170 110v30M510 110v30"/>
+</svg><figcaption>gpiolib sits between GPIO controller drivers and their users. User space goes through the character device; kernel drivers get descriptors described in the Device Tree.</figcaption></figure>
+<p>A pin must also be <strong>muxed</strong> to its GPIO function. Most SoC pins can be a GPIO or a peripheral signal (UART TX, I²C SDA…), chosen by the <strong>pin controller</strong>, usually configured in the Device Tree. A GPIO that "does nothing" is often a pin still muxed to another function.</p>
+
+<h2 id="why-not-sys-class-gpio">Why not /sys/class/gpio?</h2>
+<p>The old sysfs interface (<code>echo 17 &gt; /sys/class/gpio/export</code>) is deprecated and disabled by default in new kernels. Its problems:</p>
+<ul>
+<li>It used global GPIO numbers that change with probe order and kernel version.</li>
+<li>Nothing was released if a program crashed; lines stayed exported.</li>
+<li>No way to set or read several lines atomically, no reliable edge events, no pull-up or open-drain configuration.</li>
+</ul>
+<p>The <strong>GPIO character device</strong> (<code>/dev/gpiochipN</code>, uAPI v2 since Linux 5.10) fixes all of these: lines are requested through a file descriptor and released automatically when it closes, identified by chip and offset or by name, configured with bias and drive, and edge events are queued with kernel timestamps.</p>
+
+<h2 id="command-line-the-libgpiod-tools">Command-line: the libgpiod tools</h2>
+<p>The <strong>libgpiod</strong> project provides tools and a C library on top of the character device. The examples below use libgpiod v2 syntax, found in newer distributions (Debian 13, for example), Yocto and Buildroot. Older distributions, including Ubuntu 24.04, ship v1, whose tools take different options; check with <code>gpiodetect --version</code>.</p>
+<pre><code class="language-bash">gpiodetect                              # list chips: gpiochip0 [pinctrl-bcm2711] (58 lines)
+gpioinfo -c gpiochip0                   # every line: name, direction, consumer, active-low
+gpioinfo GPIO17                         # find a line by its name
+
+gpioget -c gpiochip0 27                 # read a line
+gpioset -c gpiochip0 17=1               # drive high; holds until Ctrl+C (the request stays open)
+gpioset -c gpiochip0 -t 500ms,500ms 17=1   # toggle: blink an LED
+gpiomon -c gpiochip0 -e falling -b pull-up 27   # wait for button presses, with timestamps</code></pre>
+<p>Note that in v2, <code>gpioset</code> keeps running by default: when a process exits, its requested lines are released and may revert to their previous state. That's the price of automatic cleanup, and a common surprise for people coming from sysfs.</p>
+
+<h2 id="c-the-libgpiod-v2-api">C: the libgpiod v2 API</h2>
+<p>Blink an LED on line 17 and read a button on line 27 of <code>gpiochip0</code>:</p>
+<pre><code class="language-c">#include &lt;gpiod.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;unistd.h&gt;
+
+int main(void)
+{
+    struct gpiod_chip *chip = gpiod_chip_open("/dev/gpiochip0");
+    if (!chip) { perror("open chip"); return 1; }
+
+    /* settings shared by the lines we request */
+    struct gpiod_line_settings *out = gpiod_line_settings_new();
+    gpiod_line_settings_set_direction(out, GPIOD_LINE_DIRECTION_OUTPUT);
+    gpiod_line_settings_set_output_value(out, GPIOD_LINE_VALUE_INACTIVE);
+
+    struct gpiod_line_settings *in = gpiod_line_settings_new();
+    gpiod_line_settings_set_direction(in, GPIOD_LINE_DIRECTION_INPUT);
+    gpiod_line_settings_set_bias(in, GPIOD_LINE_BIAS_PULL_UP);
+
+    unsigned int led = 17, button = 27;
+    struct gpiod_line_config *cfg = gpiod_line_config_new();
+    gpiod_line_config_add_line_settings(cfg, &amp;led, 1, out);
+    gpiod_line_config_add_line_settings(cfg, &amp;button, 1, in);
+
+    struct gpiod_request_config *rc = gpiod_request_config_new();
+    gpiod_request_config_set_consumer(rc, "blinky");      /* shows up in gpioinfo */
+
+    struct gpiod_line_request *req = gpiod_chip_request_lines(chip, rc, cfg);
+    if (!req) { perror("request lines"); return 1; }
+
+    for (int i = 0; i &lt; 10; i++) {
+        gpiod_line_request_set_value(req, led, i % 2 ? GPIOD_LINE_VALUE_ACTIVE
+                                                     : GPIOD_LINE_VALUE_INACTIVE);
+        printf("button = %d\n", gpiod_line_request_get_value(req, button));
+        usleep(500 * 1000);
+    }
+
+    gpiod_line_request_release(req);   /* also released automatically on exit */
+    gpiod_request_config_free(rc);
+    gpiod_line_config_free(cfg);
+    gpiod_line_settings_free(in);
+    gpiod_line_settings_free(out);
+    gpiod_chip_close(chip);
+    return 0;
+}</code></pre>
+<p>Build with <code>gcc blinky.c -o blinky $(pkg-config --cflags --libs libgpiod)</code>. For button presses, set <code>gpiod_line_settings_set_edge_detection(in, GPIOD_LINE_EDGE_FALLING)</code>, then poll the request's file descriptor (<code>gpiod_line_request_get_fd()</code>, which fits into an <a href="epoll-select-poll-io-multiplexing.html">epoll loop</a>) and read events with <code>gpiod_line_request_read_edge_events()</code>. Each event carries a kernel timestamp, so you know when the edge happened even if you read it late. Python bindings (<code>gpiod</code> on PyPI) follow the same model.</p>
+
+<h2 id="active-low-bias-and-drive">Active-low, bias and drive</h2>
+<ul>
+<li><strong>Active-low</strong>: many signals are asserted by pulling them low (reset lines, LEDs wired to 3.3 V). Mark them active-low and write "1 = active"; the library inverts for you. Your code then says "assert reset", not "write 0".</li>
+<li><strong>Bias</strong>: pull-up, pull-down or none, for inputs like buttons that would otherwise float.</li>
+<li><strong>Drive</strong>: push-pull (normal), <strong>open-drain</strong> (only pulls low, like <a href="uart-i2c-spi-on-the-wire.html">I²C</a>) or open-source, for shared or wired-OR signals.</li>
+</ul>
+
+<h2 id="in-a-kernel-driver-the-descriptor-api">In a kernel driver: the descriptor API</h2>
+<p>A driver shouldn't know pin numbers. The Device Tree names its GPIOs, with polarity:</p>
+<pre><code class="language-dts">&amp;i2c1 {
+    touch@38 {
+        compatible = "focaltech,ft6236";
+        reg = &lt;0x38&gt;;
+        reset-gpios = &lt;&amp;gpio2 5 GPIO_ACTIVE_LOW&gt;;     /* "reset" function, active-low */
+        interrupt-parent = &lt;&amp;gpio2&gt;;
+        interrupts = &lt;6 IRQ_TYPE_EDGE_FALLING&gt;;      /* a GPIO used as an interrupt */
+    };
+};</code></pre>
+<pre><code class="language-c">#include &lt;linux/gpio/consumer.h&gt;
+
+static int touch_probe(struct i2c_client *client)
+{
+    struct gpio_desc *reset;
+
+    /* finds "reset-gpios" in DT, requests it, starts asserted (in reset) */
+    reset = devm_gpiod_get(&amp;client-&gt;dev, "reset", GPIOD_OUT_HIGH);
+    if (IS_ERR(reset))
+        return dev_err_probe(&amp;client-&gt;dev, PTR_ERR(reset), "no reset GPIO\n");
+
+    usleep_range(5000, 6000);
+    gpiod_set_value_cansleep(reset, 0);      /* logical 0 = deassert; pin goes HIGH */
+    msleep(300);                             /* datasheet start-up time */
+    /* ... talk to the chip over I2C ... */
+    return 0;
+}</code></pre>
+<ul>
+<li>Values are <strong>logical</strong>: <code>1</code> means "active". Because the DT says <code>GPIO_ACTIVE_LOW</code>, writing 1 drives the pin low. Polarity lives in the board description, not the driver.</li>
+<li><code>_cansleep</code> variants are required when the GPIO might be on an I²C or SPI expander, whose access sleeps (see <a href="linux-platform-i2c-spi-drivers.html">Platform, I²C and SPI Drivers</a>). Use the non-sleeping versions only in atomic context with MMIO GPIOs.</li>
+<li><code>devm_gpiod_get_optional()</code> returns <code>NULL</code> when the property is absent, for GPIOs some boards don't wire up.</li>
+<li><code>gpiod_to_irq()</code> gives the interrupt number for a GPIO input; usually you just use the <code>interrupts</code> property as above.</li>
+</ul>
+<p>The old integer API (<code>gpio_request()</code>, <code>gpio_set_value()</code>) is legacy and being removed from the kernel; new drivers use descriptors only.</p>
+
+<h2 id="when-a-gpio-won-t-work">When a GPIO won't work</h2>
+<ol>
+<li><code>gpioinfo</code>: is the line already "used" by another consumer (a driver, or a DT LED or key node)?</li>
+<li>Pin mux: is the pin configured as GPIO? Check <code>/sys/kernel/debug/pinctrl/</code>.</li>
+<li>Polarity: an LED that's "on" when you write 0 is wired active-low; fix it in the DT or request it active-low.</li>
+<li>Electrical: measure the pin. Open-drain outputs need a pull-up; inputs need a defined level.</li>
+<li><code>cat /sys/kernel/debug/gpio</code> shows every requested line, its direction and current value.</li>
+</ol>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Linux exposes each GPIO controller as <code>/dev/gpiochipN</code> with lines addressed by offset or name. Use the libgpiod v2 tools and API from user space (requests are released when the file descriptor closes), and the descriptor-based gpiod API in drivers, with GPIOs and their polarity described in the Device Tree. sysfs GPIO is deprecated; logical values, bias and open-drain configuration replace manual bit-twiddling.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-platform-i2c-spi-drivers.html"><small>Previous in Linux device drivers</small><span>Platform, I²C, and SPI Drivers: What Is Different?</span></a><a class="pn next" href="linux-character-device-read-write.html"><small>Next in Linux device drivers</small><span>From open() to read(): A Linux Character Device Walkthrough</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

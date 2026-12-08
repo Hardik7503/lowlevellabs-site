@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd | LowLevel Labs</title>
+<meta name="description" content="How Linux keeps time and wakes code up on schedule: clock sources and clock events, jiffies and the tick, high-resolution timers, NO_HZ tickless operation, the clocks user space can read, timerfd, and measured wake-up latency.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-timers-hrtimers-timerfd.html">
+<meta property="og:title" content="Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd"><meta property="og:description" content="How Linux keeps time and wakes code up on schedule: clock sources and clock events, jiffies and the tick, high-resolution timers, NO_HZ tickless operation, the clocks user space can read, timerfd, and measured wake-up latency.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-timers-hrtimers-timerfd.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-timers-hrtimers-timerfd.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-timers-hrtimers-timerfd.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd", "description": "How Linux keeps time and wakes code up on schedule: clock sources and clock events, jiffies and the tick, high-resolution timers, NO_HZ tickless operation, the clocks user space can read, timerfd, and measured wake-up latency.", "datePublished": "2026-12-08", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd</h1>
+<p class="lede">"Wake me in 1 ms" sounds simple. Behind it are a hardware counter that tells time, a hardware timer that raises interrupts, two kernel timer systems with different trade-offs, and a scheduler that decides when you actually run. Here is how they fit, with a measurement of how late a 1 ms timer really is.</p>
+<div class="byline"><span>13 min read</span><span>8 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-timers-hrtimers-timerfd.png" width="1600" height="840" alt="Cover diagram: Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#two-hardware-jobs-telling-time-and-making-interrupts">Two hardware jobs: telling time and making interrupts</a></li><li><a href="#the-tick-and-jiffies">The tick and jiffies</a></li><li><a href="#high-resolution-timers">High-resolution timers</a></li><li><a href="#tickless-kernels-no-hz">Tickless kernels (NO_HZ)</a></li><li><a href="#clocks-you-can-read">Clocks you can read</a></li><li><a href="#timerfd-a-timer-you-can-poll">timerfd: a timer you can poll</a></li><li><a href="#timers-in-kernel-code">Timers in kernel code</a></li></ol></aside>
+<article class="prose">
+<h2 id="two-hardware-jobs-telling-time-and-making-interrupts">Two hardware jobs: telling time and making interrupts</h2>
+<p>Every timer system needs two different pieces of hardware:</p>
+<ul>
+<li>A <strong>clock source</strong>: a free-running counter the kernel can read to know what time it is. On Arm it's the generic timer's system counter (<code>CNTVCT_EL0</code>); on x86, the TSC (time stamp counter).</li>
+<li>A <strong>clock event device</strong>: a timer that can be programmed to raise an interrupt at a chosen time. On Arm, the per-CPU generic timer comparator; on x86, the local APIC timer.</li>
+</ul>
+<pre><code class="language-bash">$ cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+tsc                              # arch_sys_counter on Arm
+$ cat /sys/devices/system/clocksource/clocksource0/available_clocksource</code></pre>
+<p>Reading the clock source is cheap, so <code>clock_gettime()</code> runs entirely in user space through the vDSO (see <a href="system-calls-arm64-x86-64.html">How System Calls Work</a>).</p>
+
+<h2 id="the-tick-and-jiffies">The tick and jiffies</h2>
+<p>Classically, the kernel programs the timer to interrupt at a fixed rate, <strong><code>HZ</code></strong> times per second: the <strong>tick</strong> (commonly 100, 250 or 1000). Each tick increments a global counter, <strong><code>jiffies</code></strong>, and runs housekeeping: scheduler accounting (see <a href="linux-scheduler-eevdf-realtime.html">The Linux Scheduler</a>), expiring timeouts, load statistics.</p>
+<p>The kernel's <strong>timer wheel</strong> (<code>timer_list</code>, <code>mod_timer()</code>, <code>msecs_to_jiffies()</code>) is built on jiffies. It's extremely cheap, which matters because the kernel arms and cancels millions of timeouts, most of which never fire (network retransmit timers, I/O timeouts). The cost is resolution: with <code>HZ=250</code>, a jiffy is 4 ms, and expiry may also be rounded up to batch timers together.</p>
+
+<h2 id="high-resolution-timers">High-resolution timers</h2>
+<p>For precise wake-ups, the kernel has <strong>hrtimers</strong>, kept in a per-CPU red-black tree sorted by expiry time with nanosecond resolution. Instead of waiting for the next tick, the kernel reprograms the clock event device for exactly the earliest hrtimer. <code>nanosleep()</code>, <code>clock_nanosleep()</code>, <code>timerfd</code>, POSIX timers and the scheduler's own preemption tick all use hrtimers.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="Clock source counter provides time; clock event device raises interrupts; hrtimer red-black tree ordered by expiry programs the next interrupt; timer wheel based on jiffies handles coarse timeouts; user space uses timerfd and nanosleep on hrtimers">
+<rect class="ink" x="20" y="20" width="200" height="60" rx="6"/><text class="h" x="36" y="44">clock source</text><text class="s" x="36" y="64">TSC / CNTVCT: what time is it</text>
+<rect class="ink" x="20" y="200" width="200" height="60" rx="6"/><text class="h" x="36" y="224">clock event device</text><text class="s" x="36" y="244">APIC / CNTV_CVAL: interrupt at T</text>
+<rect class="cu" x="270" y="20" width="200" height="110" rx="6"/><text class="h" x="286" y="44">hrtimers</text><text class="s" x="286" y="64">rbtree by expiry, ns resolution</text>
+<g transform="translate(286,76)"><rect class="b" x="0" y="0" width="52" height="22" rx="3"/><text class="m s" x="6" y="16">+0.8</text><rect class="b" x="58" y="0" width="52" height="22" rx="3"/><text class="m s" x="64" y="16">+1.0</text><rect class="b" x="116" y="0" width="52" height="22" rx="3"/><text class="m s" x="122" y="16">+4.0</text></g>
+<rect class="sg" x="270" y="160" width="200" height="100" rx="6"/><text class="h" x="286" y="184">timer wheel</text><text class="s" x="286" y="204">jiffies-based, coarse, cheap</text><text class="s" x="286" y="224">timeouts that rarely fire</text>
+<path class="lc" d="M270 110C240 110 245 215 220 215"/><text class="s tc" x="36" y="150">program next expiry</text>
+<path class="ln" d="M220 50h50"/>
+<rect class="wn" x="510" y="20" width="150" height="110" rx="6"/><text class="h" x="526" y="44">user space</text><text class="m s" x="526" y="68">timerfd</text><text class="m s" x="526" y="88">clock_nanosleep</text><text class="m s" x="526" y="108">timer_create</text>
+<path class="ln" d="M510 75h-40"/>
+<rect class="wn" x="510" y="160" width="150" height="100" rx="6"/><text class="h" x="526" y="184">kernel code</text><text class="m s" x="526" y="208">mod_timer</text><text class="m s" x="526" y="228">hrtimer_start</text>
+<path class="ln" d="M510 210h-40"/>
+</svg><figcaption>The clock source tells time; the clock event device interrupts. hrtimers program exact expiries; the jiffies-based timer wheel handles cheap, coarse timeouts.</figcaption></figure>
+
+<h2 id="tickless-kernels-no-hz">Tickless kernels (NO_HZ)</h2>
+<p>A fixed tick wastes power on an idle CPU: it wakes up 250–1000 times a second to find nothing to do. Modern kernels are <strong>tickless</strong>:</p>
+<ul>
+<li><strong><code>NO_HZ_IDLE</code></strong> (the usual default): an idle CPU stops its tick and programs the timer for the next real event. Essential for battery-powered and low-power embedded devices.</li>
+<li><strong><code>NO_HZ_FULL</code></strong>: a CPU running a single task can stop the tick even while busy. Used with <code>isolcpus</code>/<code>nohz_full=</code> for real-time and HPC workloads that can't tolerate any interruption.</li>
+</ul>
+
+<h2 id="clocks-you-can-read">Clocks you can read</h2>
+<table>
+<thead><tr><th>Clock</th><th>Meaning</th><th>Use for</th></tr></thead>
+<tbody>
+<tr><td><code>CLOCK_REALTIME</code></td><td>Wall-clock time; can jump (NTP, admin)</td><td>Timestamps for humans and logs</td></tr>
+<tr><td><code>CLOCK_MONOTONIC</code></td><td>Never jumps; slewed by NTP; stops in suspend</td><td>Timeouts, intervals, periodic work</td></tr>
+<tr><td><code>CLOCK_BOOTTIME</code></td><td>Like monotonic, but counts suspend</td><td>"Time since boot" including sleep</td></tr>
+<tr><td><code>CLOCK_MONOTONIC_RAW</code></td><td>Raw hardware rate, no NTP adjustment</td><td>Measuring hardware itself</td></tr>
+<tr><td><code>CLOCK_TAI</code></td><td>International Atomic Time, no leap seconds</td><td>PTP, TSN, industrial timing</td></tr>
+</tbody>
+</table>
+<div class="pitfall"><strong>Pitfall: measuring intervals with wall-clock time</strong>
+<p>Using <code>gettimeofday()</code> or <code>CLOCK_REALTIME</code> for timeouts breaks when NTP or an administrator changes the time: a timeout can fire hours early or never. Use <code>CLOCK_MONOTONIC</code> for anything that measures "how long".</p></div>
+
+<h2 id="timerfd-a-timer-you-can-poll">timerfd: a timer you can poll</h2>
+<p><code>timerfd_create()</code> turns an hrtimer into a file descriptor that becomes readable when the timer expires. Reading it returns how many expirations have occurred, so missed periods are never silently lost, and it fits into the same <a href="epoll-select-poll-io-multiplexing.html">epoll loop</a> as sockets and signals.</p>
+<p>This program sets a 1 ms periodic timer using <strong>absolute</strong> expiry times and measures how late each wake-up is:</p>
+<pre><code class="language-c">/* tlat.c: how late does a 1 ms periodic timer wake us?  gcc -O2 tlat.c -o tlat */
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;sys/timerfd.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+static int64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &amp;t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+int main(void)
+{
+    const int64_t period = 1000000;                         /* 1 ms */
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    int64_t start = now_ns() + period;
+    struct itimerspec its = {
+        .it_value    = { start / 1000000000, start % 1000000000 },   /* absolute first expiry */
+        .it_interval = { 0, period },
+    };
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &amp;its, NULL);
+
+    int64_t worst = 0, sum = 0, expected = start;
+    const int loops = 5000;
+    for (int i = 0; i &lt; loops; i++) {
+        uint64_t expirations;
+        if (read(tfd, &amp;expirations, sizeof expirations) != sizeof expirations) return 1;  /* blocks */
+        int64_t late = now_ns() - expected;
+        expected += (int64_t)expirations * period;
+        sum += late;
+        if (late &gt; worst) worst = late;
+    }
+    printf("%d wakeups: average %.1f us late, worst %.1f us late\n",
+           loops, sum / (double)loops / 1000, worst / 1000.0);
+    return 0;
+}</code></pre>
+<p>Real results on a 2-CPU virtual machine (standard kernel, not PREEMPT_RT):</p>
+<pre><code class="language-text">idle system                   : 5000 wakeups: average 70.7 us late, worst 2388.0 us late
+2 busy loops competing        : 5000 wakeups: average 34.6 us late, worst 3934.2 us late
+SCHED_FIFO 50, same busy loops: 5000 wakeups: average 30.4 us late, worst 4027.0 us late</code></pre>
+<p>Two lessons. First, the <strong>average</strong> lateness is tens of microseconds: hrtimers really do fire close to the requested time. Second, the <strong>worst case</strong> is milliseconds, even at real-time priority. On this machine the culprit is virtualization: the hypervisor can pause the whole virtual CPU, and nothing inside the guest can prevent that. On bare metal, a stock kernel typically has worst cases in the hundreds of microseconds, and a <code>PREEMPT_RT</code> kernel with tuning (isolated CPUs, <code>mlockall</code>, SCHED_FIFO) brings them to tens of microseconds. Always measure the worst case, not the average, on the real target with tools like <code>cyclictest</code>.</p>
+<p>Two design details in the code matter for periodic tasks: the <strong>absolute</strong> first expiry with <code>TFD_TIMER_ABSTIME</code> avoids drift that relative sleeps accumulate, and using the <strong>expiration count</strong> keeps the schedule aligned even if one period is missed.</p>
+
+<h2 id="timers-in-kernel-code">Timers in kernel code</h2>
+<pre><code class="language-c">/* Coarse timeout: timer wheel */
+static void watchdog_fn(struct timer_list *t)
+{
+    struct mydev *d = timer_container_of(d, t, timer);   /* from_timer() before 6.16 */
+    schedule_work(&amp;d-&gt;reset_work);          /* runs in softirq: don't sleep here */
+}
+timer_setup(&amp;d-&gt;timer, watchdog_fn, 0);
+mod_timer(&amp;d-&gt;timer, jiffies + msecs_to_jiffies(500));
+
+/* Precise periodic callback: hrtimer */
+static enum hrtimer_restart sample_fn(struct hrtimer *t)
+{
+    struct mydev *d = container_of(t, struct mydev, hrt);
+    trigger_adc(d);
+    hrtimer_forward_now(t, ms_to_ktime(1));  /* next period, no drift */
+    return HRTIMER_RESTART;
+}
+hrtimer_setup(&amp;d-&gt;hrt, sample_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+                                         /* before 6.13: hrtimer_init() + d-&gt;hrt.function = sample_fn */
+hrtimer_start(&amp;d-&gt;hrt, ms_to_ktime(1), HRTIMER_MODE_REL);</code></pre>
+<p>Both callbacks run in interrupt or softirq context, so they must not sleep (see <a href="interrupt-context-vs-process-context.html">Kernel Contexts</a>). Cancel them in the driver's remove path with <code>timer_delete_sync()</code> (older kernels: <code>del_timer_sync()</code>) and <code>hrtimer_cancel()</code>. For sleeping in process context, use <code>usleep_range()</code> for microseconds and <code>msleep()</code> for milliseconds, never busy-wait.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A clock source tells the time and a clock event device raises timer interrupts. The jiffies-based timer wheel handles cheap, coarse kernel timeouts; hrtimers give nanosecond-resolution expiries for sleeps, timerfd and the scheduler. Tickless kernels stop the periodic tick when it isn't needed. Use <code>CLOCK_MONOTONIC</code> and absolute expiries for periodic work, and judge timing by the measured worst case: here, tens of microseconds on average but milliseconds worst case on a virtual machine.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="futex-how-mutexes-work.html"><small>Previous in Linux systems</small><span>Futexes: How a Mutex Works Without Entering the Kernel</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

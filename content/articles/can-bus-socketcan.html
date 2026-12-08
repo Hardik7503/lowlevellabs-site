@@ -1,0 +1,165 @@
+<!--meta
+title: CAN Bus Explained: Frames, Arbitration and SocketCAN on Linux
+description: How the Controller Area Network works: differential signalling, dominant and recessive bits, the frame format, bitwise arbitration by ID, error handling and bus-off, CAN FD, and using CAN on Linux with SocketCAN, can-utils and a C example.
+topic: firmware
+date: 2026-12-08
+read: 14 min read
+order: 70
+lede: A modern car has dozens of electronic control units that must share sensor data reliably in an electrically noisy place, with no central master. CAN solves this with two wires, a clever bit-level arbitration scheme and built-in error handling. It's also everywhere in industrial machines, robots, medical devices and e-bikes.
+-->
+<h2>What CAN is for</h2>
+<p><strong>CAN</strong> (Controller Area Network, Bosch, 1986) is a multi-master serial bus: every node can transmit, and every node hears every message. It's designed for short, frequent control messages ("engine speed = 2400 rpm", "brake pressed") that must arrive with bounded delay even in harsh electrical environments.</p>
+<ul>
+<li><strong>Messages, not addresses.</strong> Frames carry an <strong>identifier</strong> that says what the data <em>is</em>, not who it's for. Each node decides which IDs it cares about.</li>
+<li><strong>Priority built into the ID.</strong> Lower ID = higher priority, enforced in hardware with no lost time.</li>
+<li><strong>Robust.</strong> Differential signalling, CRC, acknowledgement by every receiver, automatic retransmission, and nodes that remove themselves if faulty.</li>
+</ul>
+
+<h2>The physical layer: two wires, two states</h2>
+<p>Nodes connect to a twisted pair, <strong>CAN_H</strong> and <strong>CAN_L</strong>, terminated with 120 Ω at each end of the bus. Each node has a <strong>CAN controller</strong> (often built into the microcontroller or SoC) and a <strong>transceiver</strong> chip that converts logic levels to bus voltages.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="CAN bus with three nodes on a twisted pair terminated by 120 ohm resistors; recessive bit both lines at 2.5 V; dominant bit CAN_H 3.5 V and CAN_L 1.5 V; dominant overrides recessive">
+<path class="ln" d="M60 60h560M60 90h560"/><text class="m s" x="20" y="64">CAN_H</text><text class="m s" x="20" y="94">CAN_L</text>
+<rect class="wn" x="60" y="50" width="14" height="50"/><text class="s" x="44" y="122">120 Ω</text>
+<rect class="wn" x="606" y="50" width="14" height="50"/><text class="s" x="590" y="122">120 Ω</text>
+<g transform="translate(140,120)"><rect class="sg" x="0" y="20" width="110" height="50" rx="6"/><text class="h" x="12" y="44">ECU A</text><text class="s" x="12" y="62">controller+xcvr</text><path class="ln" d="M40 20V-60M70 20V-30"/></g>
+<g transform="translate(300,120)"><rect class="sg" x="0" y="20" width="110" height="50" rx="6"/><text class="h" x="12" y="44">ECU B</text><text class="s" x="12" y="62">controller+xcvr</text><path class="ln" d="M40 20V-60M70 20V-30"/></g>
+<g transform="translate(460,120)"><rect class="sg" x="0" y="20" width="110" height="50" rx="6"/><text class="h" x="12" y="44">Linux SBC</text><text class="s" x="12" y="62">can0</text><path class="ln" d="M40 20V-60M70 20V-30"/></g>
+<g transform="translate(60,206)">
+<text class="h" x="0" y="0">Recessive (logic 1)</text><text class="s" x="0" y="20">driver off: both lines ≈ 2.5 V, difference ≈ 0 V</text>
+<text class="h" x="320" y="0">Dominant (logic 0)</text><text class="s" x="320" y="20">CAN_H ≈ 3.5 V, CAN_L ≈ 1.5 V, difference ≈ 2 V</text>
+<text class="s" x="0" y="44">If any node drives dominant, the bus is dominant: a wired-AND. Everyone reads back what's on the bus.</text>
+</g>
+</svg><figcaption>A CAN bus is a terminated twisted pair. Dominant (0) is actively driven and always wins over recessive (1), which is just the bus left alone.</figcaption></figure>
+<p>Noise couples into both wires equally, and receivers look only at the <em>difference</em>, so CAN tolerates interference that would corrupt a single-ended signal. Classic CAN runs up to 1 Mbit/s on short buses; longer buses need lower rates (125 or 250 kbit/s are common), because every node must see each bit within the same bit time.</p>
+
+<h2>The frame</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Classic CAN data frame fields: SOF, 11-bit identifier, RTR, control with DLC, 0 to 8 data bytes, 15-bit CRC, ACK slot, end of frame">
+<g transform="translate(20,40)">
+<rect class="b" x="0" y="0" width="40" height="50"/><text class="m s" x="6" y="30">SOF</text>
+<rect class="cu" x="40" y="0" width="150" height="50"/><text class="m s" x="50" y="22">identifier</text><text class="s" x="50" y="40">11 bits (29 ext)</text>
+<rect class="b" x="190" y="0" width="40" height="50"/><text class="m s" x="196" y="30">RTR</text>
+<rect class="wn" x="230" y="0" width="80" height="50"/><text class="m s" x="240" y="22">control</text><text class="s" x="240" y="40">DLC: length</text>
+<rect class="sg" x="310" y="0" width="160" height="50"/><text class="m s" x="320" y="22">data</text><text class="s" x="320" y="40">0–8 bytes</text>
+<rect class="b" x="470" y="0" width="70" height="50"/><text class="m s" x="480" y="22">CRC</text><text class="s" x="480" y="40">15 bits</text>
+<rect class="sg" x="540" y="0" width="50" height="50"/><text class="m s" x="548" y="30">ACK</text>
+<rect class="b" x="590" y="0" width="50" height="50"/><text class="m s" x="598" y="30">EOF</text>
+<text class="s" x="0" y="80">Arbitration field = identifier (+ RTR). Every receiver that got a correct CRC drives the ACK slot dominant.</text>
+<text class="s" x="0" y="100">The controller inserts a "stuff bit" after 5 identical bits so receivers can stay synchronized.</text>
+</g>
+</svg><figcaption>A classic CAN data frame. The sender leaves the ACK slot recessive; any node that received the frame correctly overwrites it with dominant.</figcaption></figure>
+
+<h2>Arbitration: how two nodes share the bus without collisions</h2>
+<p>When the bus is idle, any node may start a frame. If two start at the same moment, they both send their identifier bit by bit, most significant bit first, and each <strong>reads back</strong> the bus while sending. Because dominant (0) beats recessive (1), the first node to send a 1 while the bus shows 0 knows it has lost. It stops transmitting immediately and becomes a receiver. The winner never notices: its frame continues undamaged.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Arbitration between ID 0x123 and ID 0x125: identical bits until bit 2, where node A sends dominant 0 and node B sends recessive 1; B reads 0, loses and stops transmitting; A continues">
+<g transform="translate(20,20)">
+<text class="m s" x="0" y="16">ID bit</text>
+<text class="m s" x="0" y="50">A: 0x123</text><text class="m s" x="0" y="90">B: 0x125</text><text class="m s" x="0" y="130">bus</text>
+<text class="m s" x="124" y="16">10</text><rect class="sg" x="110" y="30" width="46" height="30"/><text class="m s" x="128" y="50">0</text><rect class="sg" x="110" y="70" width="46" height="30"/><text class="m s" x="128" y="90">0</text><rect class="sg" x="110" y="110" width="46" height="30"/><text class="m s" x="128" y="130">0</text><text class="m s" x="170" y="16">9</text><rect class="sg" x="156" y="30" width="46" height="30"/><text class="m s" x="174" y="50">0</text><rect class="sg" x="156" y="70" width="46" height="30"/><text class="m s" x="174" y="90">0</text><rect class="sg" x="156" y="110" width="46" height="30"/><text class="m s" x="174" y="130">0</text><text class="m s" x="216" y="16">8</text><rect class="b" x="202" y="30" width="46" height="30"/><text class="m s" x="220" y="50">1</text><rect class="b" x="202" y="70" width="46" height="30"/><text class="m s" x="220" y="90">1</text><rect class="b" x="202" y="110" width="46" height="30"/><text class="m s" x="220" y="130">1</text><text class="m s" x="262" y="16">7</text><rect class="sg" x="248" y="30" width="46" height="30"/><text class="m s" x="266" y="50">0</text><rect class="sg" x="248" y="70" width="46" height="30"/><text class="m s" x="266" y="90">0</text><rect class="sg" x="248" y="110" width="46" height="30"/><text class="m s" x="266" y="130">0</text><text class="m s" x="308" y="16">6</text><rect class="sg" x="294" y="30" width="46" height="30"/><text class="m s" x="312" y="50">0</text><rect class="sg" x="294" y="70" width="46" height="30"/><text class="m s" x="312" y="90">0</text><rect class="sg" x="294" y="110" width="46" height="30"/><text class="m s" x="312" y="130">0</text><text class="m s" x="354" y="16">5</text><rect class="b" x="340" y="30" width="46" height="30"/><text class="m s" x="358" y="50">1</text><rect class="b" x="340" y="70" width="46" height="30"/><text class="m s" x="358" y="90">1</text><rect class="b" x="340" y="110" width="46" height="30"/><text class="m s" x="358" y="130">1</text><text class="m s" x="400" y="16">4</text><rect class="sg" x="386" y="30" width="46" height="30"/><text class="m s" x="404" y="50">0</text><rect class="sg" x="386" y="70" width="46" height="30"/><text class="m s" x="404" y="90">0</text><rect class="sg" x="386" y="110" width="46" height="30"/><text class="m s" x="404" y="130">0</text><text class="m s" x="446" y="16">3</text><rect class="sg" x="432" y="30" width="46" height="30"/><text class="m s" x="450" y="50">0</text><rect class="sg" x="432" y="70" width="46" height="30"/><text class="m s" x="450" y="90">0</text><rect class="sg" x="432" y="110" width="46" height="30"/><text class="m s" x="450" y="130">0</text><text class="m s" x="492" y="16">2</text><rect class="sg" x="478" y="30" width="46" height="30"/><text class="m s" x="496" y="50">0</text><rect class="wn" x="478" y="70" width="46" height="30"/><text class="m s" x="496" y="90">1</text><rect class="sg" x="478" y="110" width="46" height="30"/><text class="m s" x="496" y="130">0</text><text class="m s" x="538" y="16">1</text><rect class="b" x="524" y="30" width="46" height="30"/><text class="m s" x="542" y="50">1</text><rect class="b" x="524" y="70" width="46" height="30" style="stroke-dasharray:3 3"/><text class="s" x="534" y="90">rx</text><rect class="b" x="524" y="110" width="46" height="30"/><text class="m s" x="542" y="130">1</text><text class="m s" x="584" y="16">0</text><rect class="b" x="570" y="30" width="46" height="30"/><text class="m s" x="588" y="50">1</text><rect class="b" x="570" y="70" width="46" height="30" style="stroke-dasharray:3 3"/><text class="s" x="580" y="90">rx</text><rect class="b" x="570" y="110" width="46" height="30"/><text class="m s" x="588" y="130">1</text>
+<path class="lc" d="M501 140v16"/>
+<text class="s tc h" x="318" y="170">bit 2: B sends 1 but reads 0 → B lost, switches to receiving</text>
+<text class="s" x="0" y="194">A's frame continues without a single wasted bit; B retries automatically when the bus is free.</text>
+</g>
+</svg><figcaption>Bitwise arbitration. The lower identifier has a 0 earlier, so it always wins. That's why lower IDs mean higher priority.</figcaption></figure>
+<p>This makes CAN's priority deterministic: the highest-priority pending message always gets the bus next. System designers assign IDs so that safety-critical messages (brakes, airbags) have the lowest numbers, and can compute worst-case latency for every message from the IDs, lengths and periods.</p>
+
+<h2>Error handling: nodes that police themselves</h2>
+<p>Every node checks every frame: bit errors (it sent one value and read another outside arbitration), stuff errors, CRC errors, form errors and missing acknowledgements. A node that detects an error sends an <strong>error frame</strong> (six dominant bits, deliberately breaking the stuffing rule), so <em>all</em> nodes discard the frame and the sender retransmits it automatically.</p>
+<p>To stop one broken node from jamming the bus forever, each controller keeps a transmit and receive error counter:</p>
+<table>
+<thead><tr><th>State</th><th>Condition</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td>Error active</td><td>Counters &lt; 128</td><td>Normal; signals errors with active (dominant) error flags</td></tr>
+<tr><td>Error passive</td><td>A counter ≥ 128</td><td>Still communicates, but signals errors only passively and waits longer between its frames</td></tr>
+<tr><td>Bus-off</td><td>Transmit counter ≥ 256</td><td>Disconnects itself from the bus until reset and a recovery sequence</td></tr>
+</tbody>
+</table>
+<p>Successful frames decrement the counters, so occasional noise is forgiven while a persistently faulty node isolates itself.</p>
+
+<h2>CAN FD</h2>
+<p>Classic CAN carries at most 8 data bytes at up to 1 Mbit/s. <strong>CAN FD</strong> (Flexible Data-rate) keeps the same arbitration but switches to a faster bit rate (typically 2–5 Mbit/s, up to 8) for the data phase, and allows up to <strong>64 data bytes</strong> per frame with a stronger CRC. Arbitration still runs at the slower rate so all nodes agree on who won. CAN FD and classic CAN nodes can share a bus only if the classic nodes are FD-tolerant. (CAN XL, the next generation, raises payloads to 2048 bytes.)</p>
+
+<h2>Higher-layer protocols</h2>
+<p>CAN itself only moves frames. Industries define what the IDs and bytes mean:</p>
+<ul>
+<li><strong>Automotive</strong>: OEM-specific message catalogues, usually described in <strong>DBC</strong> files; diagnostics with UDS over ISO-TP (ISO 15765-2), which splits long messages into many frames.</li>
+<li><strong>Trucks, agriculture</strong>: <strong>J1939</strong>, with 29-bit IDs carrying priority, source address and parameter group numbers.</li>
+<li><strong>Industrial automation</strong>: <strong>CANopen</strong>, with object dictionaries, PDOs for process data and SDOs for configuration.</li>
+</ul>
+
+<h2>CAN on Linux: SocketCAN</h2>
+<p>Linux exposes CAN controllers as <strong>network interfaces</strong> (<code>can0</code>, <code>can1</code>) and CAN traffic through ordinary sockets. Supported hardware includes SoC controllers (FlexCAN on i.MX, M_CAN on STM32MP and TI parts), SPI controllers such as the MCP2515/MCP251xFD, and USB adapters. The configuration uses <code>ip</code>, like any network interface:</p>
+```bash
+ip link set can0 type can bitrate 500000            # classic CAN at 500 kbit/s
+ip link set can0 type can bitrate 500000 dbitrate 2000000 fd on   # CAN FD
+ip link set can0 up
+ip -details -statistics link show can0              # state, error counters, bus-off count
+
+# can-utils
+candump can0                          # print every frame: can0  123   [2]  11 22
+cansend can0 123#1122                 # send ID 0x123, 2 bytes 11 22
+cansend can0 18FF5001#0102030405060708   # extended (29-bit) ID
+cangen can0 -g 10                     # generate random traffic every 10 ms
+candump -l can0                       # log to a file for later replay (canplayer)
+```
+<p>For testing without hardware, the <strong>virtual CAN</strong> driver behaves like a bus inside the kernel:</p>
+```bash
+sudo modprobe vcan
+sudo ip link add dev vcan0 type vcan
+sudo ip link set vcan0 up
+candump vcan0 &  cansend vcan0 123#DEADBEEF
+```
+
+<h3>A SocketCAN program in C</h3>
+```c
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int s = socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    if (s < 0) { perror("socket"); return 1; }
+
+    struct ifreq ifr;
+    strcpy(ifr.ifr_name, "can0");
+    ioctl(s, SIOCGIFINDEX, &ifr);                   /* interface name -> index */
+
+    struct sockaddr_can addr = { .can_family = AF_CAN, .can_ifindex = ifr.ifr_ifindex };
+    if (bind(s, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("bind"); return 1; }
+
+    /* only receive IDs 0x100-0x1FF: filtering happens in the kernel */
+    struct can_filter f = { .can_id = 0x100, .can_mask = 0x700 };
+    setsockopt(s, SOL_CAN_RAW, CAN_RAW_FILTER, &f, sizeof f);
+
+    struct can_frame tx = { .can_id = 0x123, .len = 2, .data = { 0x11, 0x22 } };
+    if (write(s, &tx, sizeof tx) != sizeof tx) perror("write");
+
+    struct can_frame rx;
+    while (read(s, &rx, sizeof rx) == sizeof rx) {  /* one frame per read */
+        printf("id 0x%03X  len %d  data", rx.can_id & CAN_SFF_MASK, rx.len);
+        for (int i = 0; i < rx.len; i++)
+            printf(" %02X", rx.data[i]);
+        printf("\n");
+    }
+    close(s);
+    return 0;
+}
+```
+<p>Each <code>read()</code> returns one whole <code>struct can_frame</code>; use <code>struct canfd_frame</code> and the <code>CAN_RAW_FD_FRAMES</code> option for CAN FD. Because it's a socket, it fits into an <a href="epoll-select-poll-io-multiplexing.html">epoll loop</a> with everything else. The kernel also has protocol modules for ISO-TP (<code>CAN_ISOTP</code>) and J1939 (<code>CAN_J1939</code>), so you don't have to segment long messages yourself.</p>
+
+<h2>Bring-up checklist</h2>
+<ul>
+<li><strong>Termination</strong>: exactly two 120 Ω resistors, at the two physical ends. Measure about 60 Ω between CAN_H and CAN_L with the power off.</li>
+<li><strong>Bit rate and sample point</strong> must match on every node. A mismatch shows up as error frames and rising error counters in <code>ip -s link</code>.</li>
+<li><strong>Nobody acknowledges</strong>: a lone node on a bus gets no ACK, so it retransmits forever and ends in error-passive. You need at least two active nodes, or use loopback mode for testing.</li>
+<li><strong>Bus-off</strong>: enable automatic recovery with <code>ip link set can0 type can restart-ms 100</code>, and log it: repeated bus-off means wiring, termination or bit-timing problems.</li>
+<li><strong>Use a CAN analyser or a scope</strong> on the differential signal when the logic looks right but frames still fail.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>CAN is a two-wire differential bus where dominant (0) overrides recessive (1). Frames carry an identifier instead of a destination; simultaneous senders arbitrate bit by bit and the lowest ID wins without corrupting anything. Every node checks and acknowledges frames, errors trigger automatic retransmission, and faulty nodes take themselves bus-off. On Linux, CAN controllers are network interfaces configured with <code>ip</code> and used through SocketCAN sockets and can-utils.</p></div>
