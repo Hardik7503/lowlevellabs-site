@@ -137,7 +137,7 @@ device_create(cls, NULL, devno, NULL, "mydrv0");/* udev creates /dev/mydrv0     
 # read(3, ...)                              &lt;- blocks here until more data</code></pre>
 <div class="key"><strong>Key takeaway</strong>
 <p>The major/minor number in the device file leads the VFS to your <code>cdev</code>; <code>open()</code> creates a <code>struct file</code> whose <code>f_op</code> points to your operations; every later call on that descriptor dispatches through it. Your driver only implements the last step: move data with <code>copy_to_user()</code>/<code>copy_from_user()</code> and return the right count or error.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-platform-i2c-spi-drivers.html"><small>Previous in Linux device drivers</small><span>Platform, I²C, and SPI Drivers: What Is Different?</span></a><a class="pn next" href="linux-kernel-modules-loading.html"><small>Next in Linux device drivers</small><span>How Linux Kernel Modules Load: From insmod to init</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-gpio-libgpiod-gpiod-api.html"><small>Previous in Linux device drivers</small><span>GPIO in Linux: From the Pin to libgpiod and the gpiod API</span></a><a class="pn next" href="linux-kernel-modules-loading.html"><small>Next in Linux device drivers</small><span>How Linux Kernel Modules Load: From insmod to init</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

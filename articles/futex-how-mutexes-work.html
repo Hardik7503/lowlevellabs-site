@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Futexes: How a Mutex Works Without Entering the Kernel | LowLevel Labs</title>
+<meta name="description" content="How pthread mutexes are built on atomic instructions plus the futex system call, why an uncontended lock never enters the kernel, the futex wait/wake protocol, and real strace counts showing 1 kernel call per million uncontended locks.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/futex-how-mutexes-work.html">
+<meta property="og:title" content="Futexes: How a Mutex Works Without Entering the Kernel"><meta property="og:description" content="How pthread mutexes are built on atomic instructions plus the futex system call, why an uncontended lock never enters the kernel, the futex wait/wake protocol, and real strace counts showing 1 kernel call per million uncontended locks.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/futex-how-mutexes-work.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/futex-how-mutexes-work.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/futex-how-mutexes-work.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Futexes: How a Mutex Works Without Entering the Kernel", "description": "How pthread mutexes are built on atomic instructions plus the futex system call, why an uncontended lock never enters the kernel, the futex wait/wake protocol, and real strace counts showing 1 kernel call per million uncontended locks.", "datePublished": "2026-12-08", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>Futexes: How a Mutex Works Without Entering the Kernel</h1>
+<p class="lede">Locking a mutex sounds like a job for the kernel: it may need to put a thread to sleep. Yet on Linux an uncontended lock and unlock is just one atomic instruction each, entirely in user space. The kernel is only called when threads actually collide. That design is called a futex, a fast user-space mutex.</p>
+<div class="byline"><span>12 min read</span><span>8 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/futex-how-mutexes-work.png" width="1600" height="840" alt="Cover diagram: Futexes: How a Mutex Works Without Entering the Kernel" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-a-mutex-must-do">What a mutex must do</a></li><li><a href="#a-futex-is-just-an-integer">A futex is just an integer</a></li><li><a href="#the-classic-three-state-mutex">The classic three-state mutex</a></li><li><a href="#measuring-it">Measuring it</a></li><li><a href="#what-s-built-on-futexes">What&#x27;s built on futexes</a></li><li><a href="#priority-inheritance-futexes">Priority inheritance futexes</a></li><li><a href="#practical-notes">Practical notes</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-a-mutex-must-do">What a mutex must do</h2>
+<p>A mutex has two jobs:</p>
+<ol>
+<li><strong>Mutual exclusion</strong>: only one thread may hold it at a time.</li>
+<li><strong>Sleeping</strong>: a thread that can't get it should sleep, not spin and burn CPU, and be woken when it becomes free.</li>
+</ol>
+<p>Job 1 needs only an <strong>atomic instruction</strong>, which works perfectly in user space. Job 2 needs the scheduler, so it needs the kernel. The futex idea: do job 1 in user space every time, and call the kernel for job 2 <em>only when someone actually has to wait</em>.</p>
+
+<h2 id="a-futex-is-just-an-integer">A futex is just an integer</h2>
+<p>A futex is an ordinary 32-bit integer in user memory, plus a system call, <code>futex()</code>, with two main operations:</p>
+<ul>
+<li><strong><code>FUTEX_WAIT(addr, expected)</code></strong>: "if <code>*addr</code> still equals <code>expected</code>, put me to sleep on this address". The check and the sleep are atomic with respect to wake-ups, which closes the race between deciding to sleep and actually sleeping.</li>
+<li><strong><code>FUTEX_WAKE(addr, n)</code></strong>: "wake up to <code>n</code> threads sleeping on this address".</li>
+</ul>
+<p>The kernel keeps a hash table of wait queues keyed by the futex's address. It doesn't know or care what the integer means; the meaning is defined entirely by user-space code.</p>
+
+<h2 id="the-classic-three-state-mutex">The classic three-state mutex</h2>
+<p>The design from Ulrich Drepper's paper "Futexes Are Tricky", used in essence by glibc, gives the integer three values:</p>
+<table>
+<thead><tr><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>0</code></td><td>Unlocked</td></tr>
+<tr><td><code>1</code></td><td>Locked, nobody waiting</td></tr>
+<tr><td><code>2</code></td><td>Locked, and maybe someone is waiting (unlock must call <code>FUTEX_WAKE</code>)</td></tr>
+</tbody>
+</table>
+<pre><code class="language-c">#include &lt;linux/futex.h&gt;
+#include &lt;stdatomic.h&gt;
+#include &lt;sys/syscall.h&gt;
+#include &lt;unistd.h&gt;
+
+static long futex(atomic_int *addr, int op, int val)
+{
+    return syscall(SYS_futex, addr, op, val, NULL, NULL, 0);
+}
+
+void mutex_lock(atomic_int *m)
+{
+    int c = 0;
+    if (atomic_compare_exchange_strong(m, &amp;c, 1))
+        return;                                   /* fast path: 0 -&gt; 1, no kernel */
+    if (c != 2)
+        c = atomic_exchange(m, 2);                /* mark "contended" */
+    while (c != 0) {
+        futex(m, FUTEX_WAIT_PRIVATE, 2);          /* sleep while it's still 2 */
+        c = atomic_exchange(m, 2);                /* woke up: try again, stay "contended" */
+    }
+}
+
+void mutex_unlock(atomic_int *m)
+{
+    if (atomic_fetch_sub(m, 1) != 1) {            /* was 2: someone may be waiting */
+        atomic_store(m, 0);
+        futex(m, FUTEX_WAKE_PRIVATE, 1);          /* wake exactly one waiter */
+    }                                             /* was 1: fast path, no kernel */
+}</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Futex mutex paths: uncontended lock is a compare-and-swap from 0 to 1 and unlock a decrement from 1 to 0, all in user space; contended lock sets the value to 2 and calls FUTEX_WAIT; unlock sees 2, stores 0 and calls FUTEX_WAKE">
+<text class="h" x="20" y="24">Uncontended: user space only</text>
+<g transform="translate(20,38)">
+<rect class="sg" x="0" y="0" width="190" height="50" rx="6"/><text class="m s" x="12" y="22">lock: CAS 0 → 1</text><text class="s" x="12" y="40">one atomic instruction</text>
+<rect class="sg" x="220" y="0" width="160" height="50" rx="6"/><text class="s" x="232" y="30">critical section</text>
+<rect class="sg" x="410" y="0" width="230" height="50" rx="6"/><text class="m s" x="422" y="22">unlock: 1 → 0</text><text class="s" x="422" y="40">was 1, nobody waiting: done</text>
+<path class="ln" d="M190 25h30M380 25h30"/>
+</g>
+<text class="h" x="20" y="130">Contended: the kernel only now</text>
+<g transform="translate(20,144)">
+<rect class="wn" x="0" y="0" width="190" height="50" rx="6"/><text class="m s" x="12" y="22">thread B: CAS fails</text><text class="s" x="12" y="40">set value to 2</text>
+<rect class="cu" x="220" y="0" width="190" height="50" rx="6"/><text class="m s" x="232" y="22">FUTEX_WAIT(m, 2)</text><text class="s" x="232" y="40">sleeps in the kernel</text>
+<rect class="wn" x="440" y="0" width="200" height="50" rx="6"/><text class="m s" x="452" y="22">thread A unlock: was 2</text><text class="s" x="452" y="40">store 0, FUTEX_WAKE(m, 1)</text>
+<path class="ln" d="M190 25h30"/>
+<path class="lc" d="M540 50v40H315V50"/><text class="s tc" x="330" y="108">B wakes, retries the exchange, gets the lock</text>
+</g>
+<text class="s" x="20" y="286">The kernel never sees the lock at all unless a thread really has to sleep or be woken.</text>
+</svg><figcaption>The uncontended path is two atomic instructions. System calls happen only when a thread must sleep (<code>FUTEX_WAIT</code>) or a sleeper must be woken (<code>FUTEX_WAKE</code>).</figcaption></figure>
+<p>Why value 2 instead of just "locked"? Without it, every unlock would have to call <code>FUTEX_WAKE</code> just in case someone was sleeping, which would defeat the purpose. Value 2 records "there may be sleepers", so the common unlock (value 1) stays in user space.</p>
+
+<h2 id="measuring-it">Measuring it</h2>
+<p>A program in which each thread locks and unlocks a normal <code>pthread_mutex_t</code> one million times, counting futex system calls with <code>strace</code>:</p>
+<pre><code class="language-c">/* mtx.c: count how often a pthread mutex needs the kernel.  gcc -O2 -pthread mtx.c -o mtx */
+#include &lt;pthread.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static long counter;
+
+static void *worker(void *arg)
+{
+    long n = (long)arg;
+    for (long i = 0; i &lt; n; i++) {
+        pthread_mutex_lock(&amp;lock);
+        counter++;
+        pthread_mutex_unlock(&amp;lock);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    int threads = argc &gt; 1 ? atoi(argv[1]) : 1;
+    pthread_t t[8];
+    for (int i = 0; i &lt; threads; i++) pthread_create(&amp;t[i], NULL, worker, (void *)1000000L);
+    for (int i = 0; i &lt; threads; i++) pthread_join(t[i], NULL);
+    printf("threads=%d counter=%ld\n", threads, counter);
+    return 0;
+}</code></pre>
+<p>Real output on a 2-CPU machine:</p>
+<pre><code class="language-bash">$ strace -f -c -e trace=futex ./mtx 1
+threads=1 counter=1000000
+  0.00    0.000000           0         1           futex     # 1 call for 1,000,000 lock/unlock pairs
+
+$ strace -f -c -e trace=futex ./mtx 4
+threads=4 counter=4000000
+100.00    0.012233           7      1584       581 futex     # 1584 calls for 4,000,000 pairs</code></pre>
+<p>With one thread there's never contention, so a million lock/unlock pairs cost <strong>zero</strong> futex calls for the mutex; the single call comes from <code>pthread_join</code>, which also waits on a futex. With four threads fighting over one lock on two CPUs, only 1584 of 4 million operations needed the kernel: <strong>over 99.9% completed in user space</strong>. The 581 "errors" are <code>EAGAIN</code>: the value changed between the user-space check and <code>FUTEX_WAIT</code>, so the kernel refused to sleep and the thread simply retried, which is the race protection working.</p>
+
+<h2 id="what-s-built-on-futexes">What's built on futexes</h2>
+<p>Almost every blocking primitive in user-space Linux is a futex underneath:</p>
+<table>
+<thead><tr><th>Primitive</th><th>Futex use</th></tr></thead>
+<tbody>
+<tr><td><code>pthread_mutex_t</code></td><td>Lock word as above; adaptive mutexes spin briefly before sleeping</td></tr>
+<tr><td><code>pthread_cond_t</code></td><td>Waiters sleep on a sequence counter; signal and broadcast wake them</td></tr>
+<tr><td><code>sem_t</code> (POSIX semaphores)</td><td>The count is the futex value</td></tr>
+<tr><td><code>pthread_join</code>, <code>pthread_once</code>, barriers, rwlocks</td><td>Variations on wait/wake</td></tr>
+<tr><td>C++ <code>std::mutex</code>, <code>std::atomic::wait</code>, Rust <code>Mutex</code>, Go runtime</td><td>Directly or via glibc</td></tr>
+</tbody>
+</table>
+
+<h2 id="priority-inheritance-futexes">Priority inheritance futexes</h2>
+<p>A normal futex has no owner, so the kernel can't boost a low-priority thread holding a lock that a high-priority thread needs: the <a href="rtos-priority-inversion.html">priority inversion</a> problem. <strong>PI futexes</strong> (<code>FUTEX_LOCK_PI</code>/<code>FUTEX_UNLOCK_PI</code>) store the owner's thread ID in the futex word, so on contention the kernel knows the owner and applies priority inheritance. You get them with:</p>
+<pre><code class="language-c">pthread_mutexattr_t a;
+pthread_mutexattr_init(&amp;a);
+pthread_mutexattr_setprotocol(&amp;a, PTHREAD_PRIO_INHERIT);   /* PI futex underneath */
+pthread_mutex_init(&amp;lock, &amp;a);</code></pre>
+<p>Real-time Linux applications should use PI mutexes for any lock shared between threads of different priorities (see <a href="linux-scheduler-eevdf-realtime.html">The Linux Scheduler</a>).</p>
+
+<h2 id="practical-notes">Practical notes</h2>
+<ul>
+<li><strong>Don't write your own mutex</strong> for production code; the example above is for understanding. glibc's handles robust mutexes (owner died), PI, timeouts, and many corner cases.</li>
+<li><strong><code>_PRIVATE</code> futex ops</strong> are faster and are what glibc uses for process-private mutexes; process-shared mutexes in shared memory (see <a href="kernel-user-split-shared-memory.html">shared memory</a>) use the non-private form, keyed by the physical page.</li>
+<li><strong>Contention is the real cost.</strong> If <code>perf</code> or <code>strace -c</code> shows many futex calls, the fix is reducing sharing (per-thread data, finer-grained locks, lock-free queues), not a faster lock.</li>
+<li><strong>Diagnosing a hang</strong>: threads stuck in <code>futex(…FUTEX_WAIT…)</code> in <code>strace -p</code> or <code>cat /proc/&lt;pid&gt;/task/*/wchan</code> showing <code>futex_wait_queue</code> are blocked on a lock; <code>gdb -p</code> then <code>thread apply all bt</code> shows which.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A futex is a 32-bit integer in user memory plus a <code>FUTEX_WAIT</code>/<code>FUTEX_WAKE</code> system call. Mutexes acquire and release with atomic instructions in user space, and only call the kernel to sleep or wake when threads actually collide. Measured here: a million uncontended lock/unlock pairs needed no futex calls, and four contending threads needed the kernel for fewer than 0.1% of operations.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="epoll-select-poll-io-multiplexing.html"><small>Previous in Linux systems</small><span>select, poll and epoll: How One Thread Serves Thousands of Connections</span></a><a class="pn next" href="linux-timers-hrtimers-timerfd.html"><small>Next in Linux systems</small><span>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

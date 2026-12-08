@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Linux Page Cache: Why the Second Read Is Faster | LowLevel Labs</title>
+<meta name="description" content="How Linux caches file data in RAM, what happens on read() and write(), dirty pages and writeback, fsync, O_DIRECT, mmap, and measured examples of cold vs warm reads and dirty pages draining on sync.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-page-cache-writeback.html">
+<meta property="og:title" content="The Linux Page Cache: Why the Second Read Is Faster"><meta property="og:description" content="How Linux caches file data in RAM, what happens on read() and write(), dirty pages and writeback, fsync, O_DIRECT, mmap, and measured examples of cold vs warm reads and dirty pages draining on sync.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-page-cache-writeback.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-page-cache-writeback.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-page-cache-writeback.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "The Linux Page Cache: Why the Second Read Is Faster", "description": "How Linux caches file data in RAM, what happens on read() and write(), dirty pages and writeback, fsync, O_DIRECT, mmap, and measured examples of cold vs warm reads and dirty pages draining on sync.", "datePublished": "2026-12-08", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>The Linux Page Cache: Why the Second Read Is Faster</h1>
+<p class="lede">Read a large file twice and the second time is much faster. Write a file and the command returns before the disk has done anything. Both come from the page cache, the part of RAM Linux uses to hold file data. It's why free memory looks low on a healthy system, and why pulling power at the wrong moment loses data.</p>
+<div class="byline"><span>12 min read</span><span>8 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-page-cache-writeback.png" width="1600" height="840" alt="Cover diagram: The Linux Page Cache: Why the Second Read Is Faster" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-the-page-cache-is">What the page cache is</a></li><li><a href="#reads-hits-misses-and-readahead">Reads: hits, misses and readahead</a></li><li><a href="#writes-dirty-pages-and-writeback">Writes: dirty pages and writeback</a></li><li><a href="#durability-fsync-and-friends">Durability: fsync and friends</a></li><li><a href="#mmap-and-the-page-cache">mmap and the page cache</a></li><li><a href="#bypassing-the-cache">Bypassing the cache</a></li><li><a href="#my-free-memory-is-almost-zero">&quot;My free memory is almost zero&quot;</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-the-page-cache-is">What the page cache is</h2>
+<p>Storage is slow compared with RAM: even fast NVMe takes tens of microseconds per access, and an SD card or eMMC can take milliseconds. So Linux keeps recently used file data in RAM, in 4 KB pages, indexed by <em>(file, offset)</em>. That's the <strong>page cache</strong>.</p>
+<p>Every ordinary file read and write goes through it. Programs never talk to the disk directly; they copy to and from page-cache pages, and the kernel moves those pages to and from storage in the background.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="read and write go through the page cache: read hit copies from cached page; read miss reads from storage into the cache first; write copies into the cache and marks the page dirty; writeback flushes dirty pages to storage later">
+<rect class="sg" x="20" y="20" width="170" height="54" rx="6"/><text class="h" x="36" y="44">read(fd, buf)</text><text class="s" x="36" y="62">copy_to_user</text>
+<rect class="wn" x="20" y="110" width="170" height="54" rx="6"/><text class="h" x="36" y="134">write(fd, buf)</text><text class="s" x="36" y="152">copy_from_user</text>
+<rect class="cu" x="250" y="20" width="200" height="200" rx="8"/><text class="h" x="266" y="44">Page cache (RAM)</text>
+<rect class="b" x="266" y="60" width="168" height="26" rx="3"/><text class="m s" x="274" y="78">file A, page 0   clean</text>
+<rect class="b" x="266" y="92" width="168" height="26" rx="3"/><text class="m s" x="274" y="110">file A, page 1   clean</text>
+<rect class="wn" x="266" y="124" width="168" height="26" rx="3"/><text class="m s" x="274" y="142">file B, page 7   dirty</text>
+<rect class="wn" x="266" y="156" width="168" height="26" rx="3"/><text class="m s" x="274" y="174">file B, page 8   dirty</text>
+<rect class="ink" x="510" y="80" width="150" height="80" rx="6"/><text class="h" x="526" y="110">Storage</text><text class="s" x="526" y="130">eMMC, SSD, SD</text>
+<path class="ls" d="M250 73h-60"/><text class="s ts" x="196" y="96">hit: fast</text>
+<path class="ln" d="M510 100H450"/><text class="s" x="462" y="94">miss</text>
+<path class="lc" d="M190 137h60"/>
+<path class="lc dash" d="M450 150h60"/><text class="s tc" x="452" y="184">writeback (later)</text>
+<text class="s" x="20" y="260">A write returns once the data is in the cache. The disk is updated seconds later, or on fsync().</text>
+</svg><figcaption>Reads are served from cached pages when possible; writes land in the cache as dirty pages and are flushed to storage later.</figcaption></figure>
+
+<h2 id="reads-hits-misses-and-readahead">Reads: hits, misses and readahead</h2>
+<ul>
+<li><strong>Hit</strong>: the page is cached; <code>read()</code> just copies it to the caller.</li>
+<li><strong>Miss</strong>: the kernel allocates a page, asks the filesystem and block layer to fill it from storage, waits, then copies.</li>
+<li><strong>Readahead</strong>: on sequential reads the kernel fetches pages beyond the one requested, so the next reads hit. <code>posix_fadvise(POSIX_FADV_SEQUENTIAL)</code> makes it more aggressive.</li>
+</ul>
+<p>Measuring it: this program asks the kernel to drop one file's cached pages, then reads the file twice.</p>
+<pre><code class="language-c">/* pcache.c: read a file cold (not cached) and warm (cached).  gcc -O2 pcache.c -o pcache */
+#define _GNU_SOURCE
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+static double secs(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &amp;t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static double read_all(const char *path)
+{
+    static char buf[1 &lt;&lt; 20];
+    int fd = open(path, O_RDONLY);
+    double t0 = secs();
+    long total = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) &gt; 0)
+        total += n;
+    double dt = secs() - t0;
+    close(fd);
+    printf("  read %ld MB in %7.1f ms  = %7.0f MB/s\n", total &gt;&gt; 20, dt * 1e3, (total &gt;&gt; 20) / dt);
+    return dt;
+}
+
+int main(int argc, char **argv)
+{
+    const char *path = argc &gt; 1 ? argv[1] : "big.bin";
+    int fd = open(path, O_RDONLY);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   /* ask the kernel to drop this file's cached pages */
+    close(fd);
+
+    printf("cold (from storage):\n"); read_all(path);
+    printf("warm (from page cache):\n"); read_all(path);
+    return 0;
+}</code></pre>
+<p>Real output for a 512 MB file:</p>
+<pre><code class="language-text">cold (from storage):
+  read 512 MB in   207.4 ms  =    2469 MB/s
+warm (from page cache):
+  read 512 MB in    69.4 ms  =    7374 MB/s</code></pre>
+<p>Three times faster on the second read, and this machine's "storage" is a fast virtual disk. On an eMMC or SD card reading at 50–300 MB/s, the cold read would take seconds and the warm read would still take about 70 ms: a difference of 10–50×. The warm read's speed is essentially memory copy speed.</p>
+
+<h2 id="writes-dirty-pages-and-writeback">Writes: dirty pages and writeback</h2>
+<p>A <code>write()</code> copies data into a page-cache page, marks it <strong>dirty</strong>, and returns. The data is <em>not</em> on disk yet. Kernel flusher threads write dirty pages back later. You can watch it happen (real output, writing 256 MB):</p>
+<pre><code class="language-bash">$ grep Dirty /proc/meminfo
+Dirty:                 0 kB
+$ dd if=/dev/zero of=dirty.bin bs=1M count=256     # returns immediately
+$ grep Dirty /proc/meminfo
+Dirty:            262200 kB                         # 256 MB waiting in RAM
+$ sync                                              # took 0.25 s here
+$ grep -E 'Dirty|Writeback' /proc/meminfo
+Dirty:                80 kB
+Writeback:             4 kB</code></pre>
+<p>Writeback is triggered by:</p>
+<table>
+<thead><tr><th>Trigger</th><th>Tunable (this system's value)</th></tr></thead>
+<tbody>
+<tr><td>Dirty data older than a limit</td><td><code>vm.dirty_expire_centisecs</code> = 3000 (30 s)</td></tr>
+<tr><td>Periodic flusher wake-up</td><td><code>vm.dirty_writeback_centisecs</code> = 500 (5 s)</td></tr>
+<tr><td>Dirty memory above a background threshold</td><td><code>vm.dirty_background_ratio</code> = 10% of available memory</td></tr>
+<tr><td>Dirty memory above a hard threshold: writers are throttled</td><td><code>vm.dirty_ratio</code> = 20%</td></tr>
+<tr><td>Explicit request</td><td><code>fsync()</code>, <code>fdatasync()</code>, <code>sync</code>, <code>msync()</code></td></tr>
+<tr><td>Memory pressure</td><td>Reclaim writes dirty pages out before freeing them</td></tr>
+</tbody>
+</table>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Timeline: write returns at once; data sits dirty in RAM; flusher writes it back after about 30 seconds; power loss in that window loses the data; fsync forces the write and waits for the device">
+<g transform="translate(20,30)">
+<path class="ln" d="M0 60h640"/>
+<rect class="sg" x="0" y="40" width="90" height="40" rx="4"/><text class="m s" x="10" y="65">write()</text>
+<rect class="wn" x="100" y="40" width="330" height="40" rx="4"/><text class="s" x="112" y="65">dirty in RAM: power loss here loses it</text>
+<rect class="cu" x="440" y="40" width="200" height="40" rx="4"/><text class="s" x="452" y="65">writeback to storage</text>
+<text class="m s" x="100" y="104">0 s</text><text class="m s" x="420" y="104">≈ 30 s</text>
+<rect class="sg" x="0" y="122" width="90" height="36" rx="4"/><text class="m s" x="10" y="145">write()</text>
+<rect class="cu" x="100" y="122" width="200" height="36" rx="4"/><text class="m s" x="112" y="145">fsync(): waits</text>
+<text class="s" x="320" y="145">returns only when the device says it's stored</text>
+</g>
+</svg><figcaption>Without <code>fsync()</code>, a successful <code>write()</code> only means "in RAM". With it, the call returns once the data and the file's metadata are on stable storage.</figcaption></figure>
+
+<h2 id="durability-fsync-and-friends">Durability: fsync and friends</h2>
+<p>Write, then <code>fsync()</code>, is the contract for "this data survives a crash":</p>
+<pre><code class="language-c">int fd = open("settings.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+write(fd, buf, len);
+fsync(fd);                          /* data and metadata on storage */
+close(fd);
+rename("settings.tmp", "settings.conf");   /* atomic replace */
+int dir = open(".", O_RDONLY | O_DIRECTORY);
+fsync(dir);                         /* make the rename itself durable */
+close(dir);</code></pre>
+<p>This "write a temporary file, fsync, rename, fsync the directory" pattern is how databases, package managers and careful embedded firmware update configuration files: after a power cut you have either the complete old file or the complete new one, never a half-written one.</p>
+<div class="pitfall"><strong>Embedded pitfall: pulling the power</strong>
+<p>Devices are often switched off without a clean shutdown. Anything still dirty in the page cache is lost, and a filesystem without a journal can be left inconsistent. Call <code>fsync()</code> after writes that matter, keep logs on a separate partition, consider a read-only root filesystem, and use a power-loss-tolerant filesystem (ext4 with journaling, F2FS, or UBIFS on raw NAND, see <a href="nor-vs-nand.html">NOR vs NAND</a>).</p></div>
+
+<h2 id="mmap-and-the-page-cache">mmap and the page cache</h2>
+<p><code>mmap()</code> on a file maps page-cache pages straight into the process's address space (see <a href="virtual-physical-memory-buddy-slab.html">From malloc() to RAM</a>). Reading the memory reads the cached page, with no copy. Writing to a <code>MAP_SHARED</code> mapping dirties the page directly, and <code>msync()</code> is its <code>fsync()</code>. Shared libraries work this way: every process running <code>libc.so</code> maps the same cached pages.</p>
+
+<h2 id="bypassing-the-cache">Bypassing the cache</h2>
+<ul>
+<li><strong><code>O_DIRECT</code></strong> transfers between your buffer and the device with no page cache, so buffers must be aligned (usually 512 B or 4 KB). Databases use it because they manage their own cache.</li>
+<li><strong><code>posix_fadvise(POSIX_FADV_DONTNEED)</code></strong> drops a file's clean cached pages (used in the example above). Backup tools use it so copying a huge file doesn't push everything else out of the cache.</li>
+<li><strong><code>echo 1 &gt; /proc/sys/vm/drop_caches</code></strong> drops all clean page cache (root only). Useful for benchmarks, harmful as "tuning".</li>
+</ul>
+
+<h2 id="my-free-memory-is-almost-zero">"My free memory is almost zero"</h2>
+<p>That's normal. Unused RAM is wasted RAM, so Linux fills it with page cache. Clean cache can be dropped instantly when a program needs memory. Look at <strong><code>MemAvailable</code></strong> in <code>/proc/meminfo</code> (or the "available" column in <code>free -h</code>), not <code>MemFree</code>. Page cache used by a cgroup counts against its memory limit, which the kernel reclaims first (see <a href="cgroups-v1-v2-resource-control.html">cgroups</a>).</p>
+<pre><code class="language-bash">free -h                         # "buff/cache" and "available" columns
+grep -E 'Cached|Dirty|Writeback|MemAvailable' /proc/meminfo
+fincore big.bin                 # how much of a file is cached (util-linux)
+vmstat 1                        # bi/bo = blocks in/out per second</code></pre>
+<div class="key"><strong>Key takeaway</strong>
+<p>Linux keeps file data in RAM as the page cache. Reads hit the cache when they can (3× faster here even on a fast disk, far more on flash), and writes land in it as dirty pages that flusher threads write back seconds later. <code>write()</code> success means "in RAM"; use <code>fsync()</code> for data that must survive a crash. Low "free" memory is the cache doing its job; check <code>MemAvailable</code>.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="virtual-physical-memory-buddy-slab.html"><small>Previous in Linux systems</small><span>Virtual vs Physical Memory: From malloc() to RAM</span></a><a class="pn next" href="cgroups-v1-v2-resource-control.html"><small>Next in Linux systems</small><span>cgroups and cgroup v2: Resource Control in Linux, with Examples</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

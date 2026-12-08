@@ -109,7 +109,7 @@ booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r}</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Each boot stage exists because of a constraint: no DRAM, no drivers, separate security. Boot ROM loads SPL into SRAM; SPL trains DRAM and loads TF-A and U-Boot; U-Boot loads the kernel and DTB and jumps with the CPU in the documented state. When a board is silent, find the last stage that spoke and check its contract with the next.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="mbr-vs-gpt-bootloader.html"><small>Previous in Boot & platform</small><span>MBR vs. GPT: How Does a Bootloader Get Started?</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="mbr-vs-gpt-bootloader.html"><small>Previous in Boot & platform</small><span>MBR vs. GPT: How Does a Bootloader Get Started?</span></a><a class="pn next" href="u-boot-bootloader-explained.html"><small>Next in Boot & platform</small><span>U-Boot Explained: Commands, Environment and Booting Linux</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

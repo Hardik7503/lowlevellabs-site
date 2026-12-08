@@ -225,7 +225,7 @@ systemctl set-property nginx.service CPUWeight=200 MemoryHigh=1G</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>A cgroup is a group of processes with shared limits, managed through files under <code>/sys/fs/cgroup</code>. Controllers enforce CPU time, memory, I/O and process counts for the whole group. cgroup v1 gave each controller its own tree; v2 uses one unified tree with consistent files such as <code>cpu.max</code> and <code>memory.max</code>. systemd, Docker and Kubernetes all express their limits by writing those files.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="virtual-physical-memory-buddy-slab.html"><small>Previous in Linux systems</small><span>Virtual vs Physical Memory: From malloc() to RAM</span></a><a class="pn next" href="sysvinit-vs-systemd.html"><small>Next in Linux systems</small><span>SysV init vs systemd: How Linux Starts Services, with Examples</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-page-cache-writeback.html"><small>Previous in Linux systems</small><span>The Linux Page Cache: Why the Second Read Is Faster</span></a><a class="pn next" href="sysvinit-vs-systemd.html"><small>Next in Linux systems</small><span>SysV init vs systemd: How Linux Starts Services, with Examples</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

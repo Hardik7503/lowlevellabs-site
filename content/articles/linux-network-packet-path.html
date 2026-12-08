@@ -1,0 +1,117 @@
+<!--meta
+title: The Life of a Network Packet in Linux: From NIC to Socket
+description: Follow a received packet from the wire through the NIC's DMA ring, the interrupt and NAPI polling, sk_buff, GRO, the IP and TCP layers and the socket buffer to recv(), then the transmit path back out, with the tools to watch each stage.
+topic: drivers
+date: 2026-12-08
+read: 14 min read
+order: 70
+lede: A packet arrives at the Ethernet port. A few microseconds later a call to recv() returns its payload. In between, it was written to RAM by DMA, announced by an interrupt, collected by a polling loop, wrapped in an sk_buff, checked by three protocol layers and queued on a socket. Here is every step, in order.
+-->
+<h2>The receive path at a glance</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 470" role="img" aria-label="Receive path: NIC writes frame by DMA into a ring buffer, raises interrupt, driver schedules NAPI, softirq polls ring and builds sk_buff, GRO merges, netif_receive_skb, IP layer routes and netfilter, TCP or UDP layer, socket receive queue, recv copies to user">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="260" height="46" rx="6"/><text class="h" x="12" y="20">1. NIC receives frame</text><text class="s" x="12" y="37">checks CRC, filters MAC</text>
+<rect class="wn" x="0" y="56" width="260" height="46" rx="6"/><text class="h" x="12" y="76">2. DMA into RX ring buffer</text><text class="s" x="12" y="93">descriptor marked done</text>
+<rect class="wn" x="0" y="112" width="260" height="46" rx="6"/><text class="h" x="12" y="132">3. Interrupt (MSI-X per queue)</text><text class="s" x="12" y="149">driver masks it, napi_schedule()</text>
+<rect class="cu" x="0" y="168" width="260" height="46" rx="6"/><text class="h" x="12" y="188">4. NAPI poll (softirq)</text><text class="s" x="12" y="205">up to 64 packets per round</text>
+<rect class="cu" x="0" y="224" width="260" height="46" rx="6"/><text class="h" x="12" y="244">5. Build sk_buff, GRO merge</text><text class="s" x="12" y="261">refill ring with fresh buffers</text>
+<path class="ln" d="M130 46v10M130 102v10M130 158v10M130 214v10"/>
+<rect class="cu" x="360" y="0" width="280" height="46" rx="6"/><text class="h" x="372" y="20">6. netif_receive_skb</text><text class="s" x="372" y="37">taps (tcpdump), bridge, VLAN</text>
+<rect class="cu" x="360" y="56" width="280" height="46" rx="6"/><text class="h" x="372" y="76">7. IP layer</text><text class="s" x="372" y="93">checks, netfilter, routing: local?</text>
+<rect class="cu" x="360" y="112" width="280" height="46" rx="6"/><text class="h" x="372" y="132">8. TCP / UDP</text><text class="s" x="372" y="149">find socket, ordering, ACKs</text>
+<rect class="sg" x="360" y="168" width="280" height="46" rx="6"/><text class="h" x="372" y="188">9. Socket receive queue</text><text class="s" x="372" y="205">wake the waiting reader / epoll</text>
+<rect class="sg" x="360" y="224" width="280" height="46" rx="6"/><text class="h" x="372" y="244">10. recv() in the application</text><text class="s" x="372" y="261">copy payload to user buffer</text>
+<path class="ln" d="M500 46v10M500 102v10M500 158v10M500 214v10"/>
+<path class="lc" d="M260 247c50 0 50-224 100-224"/>
+<text class="s" x="0" y="310">Steps 1–2: hardware.  3–5: the NIC driver.  6–9: the network stack, in softirq context.  10: the application.</text>
+<rect class="ink" x="0" y="330" width="640" height="110" rx="8"/>
+<text class="h" x="16" y="354">Where the time goes</text>
+<text class="s" x="16" y="378">No CPU copy until step 10: the NIC writes the frame straight into kernel memory, and the stack passes a pointer.</text>
+<text class="s" x="16" y="398">Interrupts are batched (coalescing) and turned off while NAPI polls, so a busy NIC causes few interrupts.</text>
+<text class="s" x="16" y="418">Multiple RX queues, each with its own interrupt and CPU, let several cores process packets in parallel.</text>
+</g>
+</svg><figcaption>A received packet passes through hardware, the driver and the network stack before an application reads it. Steps 1–9 happen without any action from the application.</figcaption></figure>
+
+<h2>1–2. The NIC and the RX ring</h2>
+<p>At startup the driver allocates a <strong>receive ring</strong>: a circular array of descriptors in DMA-able memory, each pointing to an empty buffer (see <a href="linux-kernel-dma-api.html">DMA in the Linux Kernel</a>). When a frame arrives, the NIC checks its Ethernet CRC and destination MAC, takes the next free descriptor, <strong>DMAs</strong> the frame into its buffer, writes the length and status into the descriptor and marks it done. Many NICs also verify IP/TCP checksums and record the result in the descriptor, and compute a hash of the addresses and ports.</p>
+<p>Modern NICs have <strong>several RX queues</strong>. The hash picks a queue (<strong>RSS</strong>, Receive Side Scaling), so all packets of one connection go to the same queue and the same CPU, keeping them in order while spreading different connections across cores.</p>
+
+<h2>3–4. Interrupt, then NAPI polling</h2>
+<p>Interrupting the CPU once per packet doesn't scale: at 10 Gb/s with small packets that's millions of interrupts per second (see <a href="interrupts-polling-dma.html">Interrupts vs Polling vs DMA</a>). Linux drivers use <strong>NAPI</strong>, a hybrid:</p>
+<ol>
+<li>The first packet raises an interrupt (on that queue's own MSI-X vector, see <a href="linux-interrupt-path-gic-to-handler.html">How a Hardware Interrupt Reaches Your Driver</a>).</li>
+<li>The handler does almost nothing: it masks that queue's interrupt and calls <code>napi_schedule()</code>.</li>
+<li>In the <code>NET_RX</code> softirq, the kernel calls the driver's <strong>poll</strong> function, which processes up to a budget of packets (64 by default) from the ring.</li>
+<li>If the ring empties before the budget is used, the driver calls <code>napi_complete_done()</code> and re-enables the interrupt. If not, it stays in polling mode.</li>
+</ol>
+```c
+static int mynic_poll(struct napi_struct *napi, int budget)
+{
+    struct mynic_rxq *q = container_of(napi, struct mynic_rxq, napi);
+    int done = 0;
+
+    while (done < budget && rx_desc_ready(q)) {
+        struct sk_buff *skb = mynic_build_skb(q);   /* wrap the DMA'd buffer */
+        skb->protocol = eth_type_trans(skb, q->netdev);
+        napi_gro_receive(napi, skb);                 /* into the stack, with GRO */
+        mynic_refill(q);                             /* give the ring a fresh buffer */
+        done++;
+    }
+    if (done < budget && napi_complete_done(napi, done))
+        mynic_enable_rx_irq(q);                      /* quiet again: back to interrupts */
+    return done;
+}
+```
+<p>Under light load you get interrupt-like latency; under heavy load, efficient polling with interrupts off. If the softirq can't keep up, the work moves to the per-CPU <code>ksoftirqd</code> thread so user space isn't starved.</p>
+
+<h2>5. sk_buff and GRO</h2>
+<p>Every packet in the stack is described by a <strong><code>struct sk_buff</code></strong> ("skb"): metadata (device, protocol, timestamps, checksum status, hash) plus pointers into the packet data. Layers move the <code>data</code> pointer forward as they consume headers instead of copying the packet.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="sk_buff pointers into a packet buffer: head, data, tail, end; Ethernet, IP and TCP headers followed by payload; each layer advances the data pointer past its header">
+<g transform="translate(20,20)">
+<rect class="b" x="0" y="40" width="60" height="50"/><text class="s" x="8" y="70">headroom</text>
+<rect class="cu" x="60" y="40" width="90" height="50"/><text class="m s" x="70" y="70">Ethernet</text>
+<rect class="wn" x="150" y="40" width="90" height="50"/><text class="m s" x="170" y="70">IP</text>
+<rect class="sg" x="240" y="40" width="90" height="50"/><text class="m s" x="262" y="70">TCP</text>
+<rect class="b" x="330" y="40" width="220" height="50"/><text class="m s" x="400" y="70">payload</text>
+<rect class="b" x="550" y="40" width="90" height="50" style="stroke-dasharray:4 4"/><text class="s" x="558" y="70">tailroom</text>
+<text class="m s" x="0" y="20">head</text><text class="m s" x="60" y="20">data →</text><text class="m s" x="540" y="20">tail</text><text class="m s" x="620" y="20">end</text>
+<text class="s" x="0" y="124">eth_type_trans() pulls past Ethernet; ip_rcv() past IP; tcp_v4_rcv() past TCP.</text>
+<text class="s" x="0" y="144">Only pointers move. The payload is copied once, by recv(), into the application's buffer.</text>
+</g>
+</svg><figcaption>An sk_buff points into one buffer. Each protocol layer "pulls" its header by moving the data pointer, so packets travel up the stack without being copied.</figcaption></figure>
+<p><strong>GRO</strong> (Generic Receive Offload) merges consecutive segments of the same TCP flow into one large skb before they go up the stack, so the IP and TCP code runs once per batch instead of once per 1500-byte packet.</p>
+
+<h2>6–9. Through the stack to the socket</h2>
+<ul>
+<li><strong><code>__netif_receive_skb()</code></strong> delivers to packet taps first (that's where <code>tcpdump</code> sees the packet), then handles VLANs and bridges, then hands it to the protocol handler for its EtherType.</li>
+<li><strong>IP</strong> (<code>ip_rcv</code>) validates the header, runs the <strong>netfilter</strong> hooks (iptables/nftables firewall rules, connection tracking), then looks up the <strong>route</strong>: deliver locally, forward to another interface, or drop.</li>
+<li><strong>TCP</strong> (<code>tcp_v4_rcv</code>) finds the socket from the address/port 4-tuple, checks sequence numbers, handles out-of-order segments, sends ACKs, and appends the data to the socket's <strong>receive queue</strong>. UDP is much simpler: find the socket, queue the datagram.</li>
+<li>Queuing wakes whatever is waiting on that socket: a thread blocked in <code>recv()</code>, or an <a href="epoll-select-poll-io-multiplexing.html">epoll</a> instance.</li>
+</ul>
+
+<h2>10. recv() and the copy</h2>
+<p>The application's <code>recv()</code> (a <a href="system-calls-arm64-x86-64.html">system call</a>) takes data from the socket's receive queue and copies it into the user buffer, freeing skbs as they're consumed. That's the only copy of the payload in the whole receive path. If the receive queue fills because the application reads too slowly, TCP advertises a smaller window and the sender slows down; UDP simply drops.</p>
+
+<h2>The transmit path, briefly</h2>
+<p>Sending reverses the journey: <code>send()</code> copies data into skbs; TCP segments it, IP routes and adds headers; the packet passes a <strong>queueing discipline</strong> (qdisc: fq, fq_codel, pfifo) that schedules and shapes traffic; the driver's <code>ndo_start_xmit()</code> maps the skb for DMA, fills a TX descriptor and rings the doorbell. When the NIC finishes, a TX-completion (also handled in NAPI) unmaps and frees the skb. <strong>TSO/GSO</strong> lets TCP hand the NIC one large buffer that the hardware splits into wire-sized segments.</p>
+
+<h2>Watching each stage</h2>
+<table>
+<thead><tr><th>Stage</th><th>Command</th></tr></thead>
+<tbody>
+<tr><td>NIC counters, drops, ring size</td><td><code>ethtool -S eth0</code>, <code>ethtool -g eth0</code></td></tr>
+<tr><td>Offloads (GRO, TSO, checksums)</td><td><code>ethtool -k eth0</code></td></tr>
+<tr><td>Interrupts per queue and CPU</td><td><code>grep eth0 /proc/interrupts</code></td></tr>
+<tr><td>Softirq load per CPU</td><td><code>cat /proc/softirqs</code>, <code>mpstat -P ALL 1</code> (%soft)</td></tr>
+<tr><td>Backlog drops and squeezes</td><td><code>cat /proc/net/softnet_stat</code></td></tr>
+<tr><td>Protocol statistics</td><td><code>nstat -az</code>, <code>netstat -s</code></td></tr>
+<tr><td>Socket queues</td><td><code>ss -tnmi</code> (Recv-Q, memory, TCP info)</td></tr>
+<tr><td>Packets themselves</td><td><code>tcpdump -i eth0 -nn</code></td></tr>
+<tr><td>Where drops happen</td><td><code>perf record -e skb:kfree_skb</code>, <code>dropwatch</code></td></tr>
+</tbody>
+</table>
+<div class="pitfall"><strong>Pitfall: "the network is slow" on an embedded board</strong>
+<p>A single-core SoC handling all interrupts and softirqs on CPU 0 is a common bottleneck. Check <code>/proc/softirqs</code> and <code>top</code> for <code>ksoftirqd</code>. Enable GRO and checksum offload if the MAC supports them, increase the RX ring size with <code>ethtool -G</code>, and on multi-core parts spread queues or use RPS (<code>/sys/class/net/eth0/queues/rx-0/rps_cpus</code>).</p></div>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The NIC DMAs frames into a ring and raises one interrupt; NAPI then polls the ring in softirq context with interrupts off, wrapping each frame in an sk_buff and merging flows with GRO. The packet climbs through IP (netfilter, routing) and TCP/UDP by moving pointers, not copying, lands on the socket's receive queue, and is copied exactly once when the application calls <code>recv()</code>.</p></div>

@@ -114,7 +114,7 @@ ret = devm_request_threaded_irq(dev, irq, sensor_hardirq, sensor_thread,
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Process context may sleep; softirq and hard IRQ contexts may not. Keep hard IRQ handlers to acknowledging the device and scheduling work, and do everything slow, sleeping or bus-related in a threaded IRQ or workqueue.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-interrupt-path-gic-to-handler.html"><small>Previous in Linux device drivers</small><span>How a Hardware Interrupt Reaches Your Linux Driver</span></a><a class="pn next" href="linux-kernel-locking-spinlock-mutex.html"><small>Next in Linux device drivers</small><span>Spinlocks vs Mutexes in the Linux Kernel</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-interrupt-path-gic-to-handler.html"><small>Previous in Linux device drivers</small><span>How a Hardware Interrupt Reaches Your Linux Driver</span></a><a class="pn next" href="linux-network-packet-path.html"><small>Next in Linux device drivers</small><span>The Life of a Network Packet in Linux: From NIC to Socket</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

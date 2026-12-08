@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Ordering and Barriers: Why Your Flag Isn&#x27;t Enough | LowLevel Labs</title>
+<meta name="description" content="Why CPUs and compilers reorder memory accesses, how x86&#x27;s strong model differs from Arm&#x27;s weak one, acquire and release semantics, C11 atomics, what they compile to on each architecture, and the Linux kernel&#x27;s barrier API.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/memory-ordering-barriers-atomics.html">
+<meta property="og:title" content="Memory Ordering and Barriers: Why Your Flag Isn&#x27;t Enough"><meta property="og:description" content="Why CPUs and compilers reorder memory accesses, how x86&#x27;s strong model differs from Arm&#x27;s weak one, acquire and release semantics, C11 atomics, what they compile to on each architecture, and the Linux kernel&#x27;s barrier API.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/memory-ordering-barriers-atomics.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/memory-ordering-barriers-atomics.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/memory-ordering-barriers-atomics.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Memory Ordering and Barriers: Why Your Flag Isn't Enough", "description": "Why CPUs and compilers reorder memory accesses, how x86's strong model differs from Arm's weak one, acquire and release semantics, C11 atomics, what they compile to on each architecture, and the Linux kernel's barrier API.", "datePublished": "2026-12-08", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/cpu.html">CPU internals</a></div>
+<h1>Memory Ordering and Barriers: Why Your Flag Isn&#x27;t Enough</h1>
+<p class="lede">One thread writes some data and sets a flag. Another waits for the flag, then reads the data. On x86 this usually works; on Arm it can read stale data even though the flag was set. The reason is memory ordering, and the fix is a single well-placed acquire and release.</p>
+<div class="byline"><span>14 min read</span><span>8 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/memory-ordering-barriers-atomics.png" width="1600" height="840" alt="Cover diagram: Memory Ordering and Barriers: Why Your Flag Isn&#x27;t Enough" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-bug">The bug</a></li><li><a href="#who-reorders-and-why">Who reorders, and why</a></li><li><a href="#strong-vs-weak-memory-models">Strong vs weak memory models</a></li><li><a href="#the-fix-acquire-and-release">The fix: acquire and release</a></li><li><a href="#what-it-compiles-to">What it compiles to</a></li><li><a href="#the-memory-orders">The memory orders</a></li><li><a href="#what-about-volatile">What about volatile?</a></li><li><a href="#in-the-linux-kernel">In the Linux kernel</a></li><li><a href="#practical-rules">Practical rules</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-bug">The bug</h2>
+<pre><code class="language-c">int data;
+int ready;                         /* plain int: the bug */
+
+void producer(void)                /* runs on core 0 */
+{
+    data = 42;
+    ready = 1;
+}
+
+void consumer(void)                /* runs on core 1 */
+{
+    while (!ready) { }
+    use(data);                     /* may see 0 on Arm! */
+}</code></pre>
+<p>It looks obviously right: <code>data</code> is written before <code>ready</code>. But two different machines can reorder these accesses, and nothing in this code forbids it.</p>
+
+<h2 id="who-reorders-and-why">Who reorders, and why</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 260" role="img" aria-label="Three sources of reordering: the compiler moves or merges accesses; the CPU's store buffer lets later loads pass earlier stores; out-of-order execution and caches make stores visible to other cores in a different order">
+<rect class="sg" x="20" y="20" width="200" height="200" rx="8"/><text class="h" x="36" y="46">1. The compiler</text>
+<text class="s" x="36" y="72">Reorders independent</text><text class="s" x="36" y="90">accesses, keeps values in</text><text class="s" x="36" y="108">registers, removes</text><text class="s" x="36" y="126">"redundant" loads, e.g.</text><text class="s" x="36" y="144">hoists while(!ready) into</text><text class="s" x="36" y="162">one load and an infinite loop.</text>
+<rect class="cu" x="240" y="20" width="200" height="200" rx="8"/><text class="h" x="256" y="46">2. The store buffer</text>
+<text class="s" x="256" y="72">A core's stores wait in a</text><text class="s" x="256" y="90">private buffer before</text><text class="s" x="256" y="108">reaching the cache. Its</text><text class="s" x="256" y="126">own later loads don't</text><text class="s" x="256" y="144">wait for them. Happens</text><text class="s" x="256" y="162">even on x86.</text>
+<rect class="wn" x="460" y="20" width="200" height="200" rx="8"/><text class="h" x="476" y="46">3. Weak ordering</text>
+<text class="s" x="476" y="72">On Arm, RISC-V, POWER,</text><text class="s" x="476" y="90">stores and loads to</text><text class="s" x="476" y="108">different addresses may</text><text class="s" x="476" y="126">become visible to other</text><text class="s" x="476" y="144">cores in any order, for</text><text class="s" x="476" y="162">speed.</text>
+<text class="s" x="20" y="250">Cache coherence (MESI) keeps each single address consistent. It says nothing about the order of different addresses.</text>
+</svg><figcaption>Reordering is a deliberate performance feature at every level. Single-threaded code never notices it; only other threads (or devices) can observe it.</figcaption></figure>
+<p>The rule every level follows: <strong>a single thread always sees its own operations in program order</strong>. Reordering is only visible to <em>another</em> observer, another core or a DMA device. Since the hardware can't know which accesses you share, you have to tell it, and the compiler, where order matters.</p>
+
+<h2 id="strong-vs-weak-memory-models">Strong vs weak memory models</h2>
+<table>
+<thead><tr><th>Reordering allowed?</th><th>x86 / x86-64 (TSO)</th><th>Arm, RISC-V (weak)</th></tr></thead>
+<tbody>
+<tr><td>Load after load</td><td>No</td><td>Yes</td></tr>
+<tr><td>Store after store</td><td>No</td><td>Yes</td></tr>
+<tr><td>Store after load</td><td>No</td><td>Yes</td></tr>
+<tr><td>Load after earlier store (different address)</td><td><strong>Yes</strong> (store buffer)</td><td>Yes</td></tr>
+</tbody>
+</table>
+<p>x86's "Total Store Order" only allows the last case, so the producer/consumer bug above mostly hides on x86 (though the <em>compiler</em> can still break it). Arm allows all four: the consumer's core may see <code>ready = 1</code> before <code>data = 42</code>. That's why so much code "breaks when ported to Arm".</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="Without ordering on Arm: core 0 writes data then ready, but ready becomes visible to core 1 first, so core 1 reads stale data; with release and acquire, data is guaranteed visible before ready">
+<text class="h" x="20" y="24">Weak ordering without barriers</text>
+<g transform="translate(20,36)">
+<text class="m s" x="0" y="20">core 0</text><text class="m s" x="0" y="80">core 1</text>
+<rect class="sg" x="80" y="4" width="130" height="26" rx="3"/><text class="m s" x="90" y="22">data = 42</text>
+<rect class="cu" x="230" y="4" width="130" height="26" rx="3"/><text class="m s" x="240" y="22">ready = 1</text>
+<rect class="cu" x="250" y="64" width="150" height="26" rx="3"/><text class="m s" x="260" y="82">sees ready == 1</text>
+<rect class="wn" x="420" y="64" width="150" height="26" rx="3"/><text class="m s" x="430" y="82">reads data: 0 !</text>
+<path class="lc dash" d="M295 30v34"/><text class="s" x="440" y="22">data = 42 still in flight</text>
+</g>
+<text class="h" x="20" y="150">With release / acquire</text>
+<g transform="translate(20,162)">
+<rect class="sg" x="80" y="4" width="130" height="26" rx="3"/><text class="m s" x="90" y="22">data = 42</text>
+<rect class="cu" x="230" y="4" width="170" height="26" rx="3"/><text class="m s" x="240" y="22">store_release(ready)</text>
+<rect class="cu" x="250" y="44" width="170" height="26" rx="3"/><text class="m s" x="260" y="62">load_acquire(ready)</text>
+<rect class="sg" x="440" y="44" width="150" height="26" rx="3"/><text class="m s" x="450" y="62">reads data: 42</text>
+</g>
+</svg><figcaption>Release says "everything I wrote before this is visible before this". Acquire says "nothing I read after this happens before this". Paired on the same variable, they carry the data across.</figcaption></figure>
+
+<h2 id="the-fix-acquire-and-release">The fix: acquire and release</h2>
+<p>You don't need a full barrier. You need a one-directional guarantee on each side:</p>
+<ul>
+<li>A <strong>release store</strong> prevents earlier reads and writes from moving after it. The producer publishes with release.</li>
+<li>An <strong>acquire load</strong> prevents later reads and writes from moving before it. The consumer checks with acquire.</li>
+<li>When an acquire load reads the value written by a release store, everything before the release is visible after the acquire. This is the <strong>synchronizes-with</strong> relationship.</li>
+</ul>
+<pre><code class="language-c">#include &lt;stdatomic.h&gt;
+
+int data;
+atomic_int ready;
+
+void producer(void)
+{
+    data = 42;                                                   /* ordinary write */
+    atomic_store_explicit(&amp;ready, 1, memory_order_release);      /* publish        */
+}
+
+int consumer(void)
+{
+    while (!atomic_load_explicit(&amp;ready, memory_order_acquire))  /* wait           */
+        ;
+    return data;                                                 /* guaranteed 42  */
+}</code></pre>
+<p>This fixes all three levels at once: the compiler won't move the accesses across, won't cache <code>ready</code> in a register, and emits whatever instructions the CPU needs.</p>
+
+<h2 id="what-it-compiles-to">What it compiles to</h2>
+<p>Real output from Clang 18 at <code>-O2</code>, same source for both targets:</p>
+<table>
+<thead><tr><th>C11 operation</th><th>x86-64</th><th>AArch64</th></tr></thead>
+<tbody>
+<tr><td>store, <code>relaxed</code></td><td><code>movl $1, ready</code></td><td><code>str w11, [x10]</code></td></tr>
+<tr><td>store, <code>release</code></td><td><code>movl $1, ready</code></td><td><code>stlr w10, [x8]</code> (store-release)</td></tr>
+<tr><td>store, <code>seq_cst</code></td><td><code>xchgl %eax, ready</code></td><td><code>stlr w10, [x8]</code></td></tr>
+<tr><td>load, <code>acquire</code></td><td><code>movl ready, %eax</code></td><td><code>ldar w9, [x8]</code> (load-acquire)</td></tr>
+<tr><td><code>atomic_fetch_add</code></td><td><code>lock xaddl</code></td><td><code>ldaxr</code>/<code>stlxr</code> loop (Armv8.0)</td></tr>
+<tr><td>full fence, <code>seq_cst</code></td><td><code>mfence</code></td><td><code>dmb ish</code></td></tr>
+</tbody>
+</table>
+<p>Three things stand out:</p>
+<ul>
+<li>On x86, release and acquire are <strong>plain <code>mov</code>s</strong>: TSO already gives those guarantees, so the atomics cost nothing extra in hardware. They still matter, because they stop the compiler reordering.</li>
+<li>On Arm, they become dedicated instructions, <code>stlr</code> and <code>ldar</code>, which are cheaper than full barriers.</li>
+<li>Only sequential consistency for stores costs something on x86 (<code>xchg</code>, an implicitly locked instruction), because it must also stop the store buffer from letting later loads pass.</li>
+</ul>
+<p>With Armv8.1's Large System Extensions (<code>-march=armv8.1-a</code>), read-modify-write operations like <code>fetch_add</code> become single atomic instructions such as <code>ldaddal</code> instead of a retry loop.</p>
+
+<h2 id="the-memory-orders">The memory orders</h2>
+<table>
+<thead><tr><th>Order</th><th>Guarantees</th><th>Use for</th></tr></thead>
+<tbody>
+<tr><td><code>relaxed</code></td><td>Atomicity only, no ordering</td><td>Statistics counters, reference counts being incremented</td></tr>
+<tr><td><code>acquire</code> (loads)</td><td>Later accesses stay after</td><td>Taking a lock, reading a published flag or pointer</td></tr>
+<tr><td><code>release</code> (stores)</td><td>Earlier accesses stay before</td><td>Releasing a lock, publishing data</td></tr>
+<tr><td><code>acq_rel</code></td><td>Both, for read-modify-write</td><td>Compare-and-swap in lock-free structures</td></tr>
+<tr><td><code>seq_cst</code> (default)</td><td>One global order of all seq_cst operations</td><td>When in doubt; algorithms like Dekker/Peterson</td></tr>
+</tbody>
+</table>
+<p>The default, <code>atomic_store(&amp;x, 1)</code> without <code>_explicit</code>, is <code>seq_cst</code>: always correct, sometimes slower. Use weaker orders only where you can explain why they're enough.</p>
+
+<h2 id="what-about-volatile">What about volatile?</h2>
+<p><code>volatile</code> stops the <em>compiler</em> from caching or removing accesses, but gives <strong>no ordering against other variables and no CPU barriers</strong>. A <code>volatile</code> flag fixes the infinite-loop part of the bug and still lets Arm reorder <code>data</code> and <code>ready</code>. Use <code>volatile</code> for memory-mapped registers (see <a href="c-volatile-memory-mapped-io.html">volatile and MMIO</a>) and atomics for data shared between threads.</p>
+
+<h2 id="in-the-linux-kernel">In the Linux kernel</h2>
+<p>The kernel has its own memory model and API, which work the same way:</p>
+<table>
+<thead><tr><th>Kernel API</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>READ_ONCE(x)</code>, <code>WRITE_ONCE(x, v)</code></td><td>One real access, not torn or merged by the compiler (no CPU ordering)</td></tr>
+<tr><td><code>smp_store_release(&amp;x, v)</code>, <code>smp_load_acquire(&amp;x)</code></td><td>Release/acquire between CPUs</td></tr>
+<tr><td><code>smp_mb()</code>, <code>smp_wmb()</code>, <code>smp_rmb()</code></td><td>Full, write and read barriers between CPUs (compile to nothing on UP kernels)</td></tr>
+<tr><td><code>mb()</code>, <code>wmb()</code>, <code>rmb()</code></td><td>Barriers that also order against devices</td></tr>
+<tr><td><code>dma_wmb()</code>, <code>dma_rmb()</code></td><td>Order CPU accesses to DMA-coherent memory (see <a href="linux-kernel-dma-api.html">DMA in the kernel</a>)</td></tr>
+<tr><td><code>atomic_t</code>, <code>atomic_inc()</code>, <code>atomic_fetch_add_release()</code> …</td><td>Atomic integers with explicit ordering variants</td></tr>
+</tbody>
+</table>
+<p>Locks (spinlocks, mutexes) already contain acquire on lock and release on unlock. That's why code that uses locks correctly never needs explicit barriers: data written inside a critical section is visible to the next thread that takes the lock (see <a href="futex-how-mutexes-work.html">Futexes</a> and <a href="linux-kernel-locking-spinlock-mutex.html">Spinlocks vs Mutexes</a>).</p>
+
+<h2 id="practical-rules">Practical rules</h2>
+<ul>
+<li><strong>Prefer locks.</strong> They get ordering right automatically. Reach for atomics only for simple flags, counters, or measured hot spots.</li>
+<li><strong>Pair them.</strong> Every release must have a matching acquire on the same variable, or it guarantees nothing.</li>
+<li><strong>Test on Arm.</strong> Code tested only on x86 has never been tested against weak ordering. Run your concurrency tests on an Arm board or server too.</li>
+<li><strong>Use the tools.</strong> ThreadSanitizer (<code>-fsanitize=thread</code>) finds data races in user space; the kernel's KCSAN does the same in the kernel; <code>herd7</code> with the Linux kernel memory model checks small litmus tests formally.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Compilers and CPUs reorder memory accesses that a single thread can't tell apart; x86 reorders little, Arm and RISC-V reorder a lot. Publish shared data with a release store and read it with an acquire load (C11 <code>memory_order_release</code>/<code>acquire</code>, kernel <code>smp_store_release</code>/<code>smp_load_acquire</code>). On x86 these compile to plain moves; on Arm to <code>stlr</code> and <code>ldar</code>. <code>volatile</code> is not a substitute.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="cache-coherence-mesi.html"><small>Previous in CPU internals</small><span>MESI Cache Coherence Explained</span></a><a class="pn next" href="dma-cache-coherency.html"><small>Next in CPU internals</small><span>DMA and Cache Coherency</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

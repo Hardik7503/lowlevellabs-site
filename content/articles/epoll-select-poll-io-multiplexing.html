@@ -1,0 +1,184 @@
+<!--meta
+title: select, poll and epoll: How One Thread Serves Thousands of Connections
+description: Why blocking I/O doesn't scale, how select and poll work and where they break down, how epoll's interest list and ready list fix it, level vs edge triggering, and a tested single-threaded echo server serving 1000 clients.
+topic: linux
+date: 2026-12-08
+read: 13 min read
+featured: 1
+order: 80
+lede: A web server, a message broker or an IoT gateway may hold thousands of open connections, most of them idle at any moment. Giving each one a thread wastes memory and context switches. I/O multiplexing lets one thread wait on all of them at once and act only on the ones that are ready.
+-->
+<h2>The problem with one thread per connection</h2>
+<p>A plain <code>read()</code> on a socket <strong>blocks</strong> until data arrives. The simplest server design gives every client its own thread that sits in <code>read()</code>. That works for tens of clients, but each thread costs a stack (often 8 MB of virtual address space and at least a few KB of real memory), a kernel task, and a context switch every time it wakes. With 10,000 mostly idle clients, the machine spends its effort managing sleepers.</p>
+<p>What a server actually needs is one question answered efficiently: <em>"Of all my file descriptors, which ones can I read or write right now without blocking?"</em> That is <strong>I/O multiplexing</strong>. Linux offers three generations of it: <code>select</code>, <code>poll</code> and <code>epoll</code>.</p>
+
+<h2>select() and poll(): ask about everything, every time</h2>
+```c
+fd_set rd;
+FD_ZERO(&rd);
+for (int i = 0; i < nclients; i++)
+    FD_SET(client[i], &rd);                     /* rebuild the whole set every call */
+int n = select(maxfd + 1, &rd, NULL, NULL, NULL);
+for (int i = 0; i < nclients; i++)              /* then scan the whole set again    */
+    if (FD_ISSET(client[i], &rd))
+        handle(client[i]);
+```
+<p>Both <code>select()</code> and <code>poll()</code> take the <strong>full list</strong> of descriptors on every call. The kernel copies it in, checks every descriptor, adds the caller to every descriptor's wait queue, sleeps, then removes itself from all of them and copies the result back. The program then scans the whole list to find the few that are ready.</p>
+<ul>
+<li>Cost per call is <strong>O(number watched)</strong>, not O(number ready). With 10,000 connections and 3 active, you pay for 10,000.</li>
+<li><code>select()</code> also has a fixed limit: <code>FD_SETSIZE</code> is 1024 on Linux, and descriptors above 1023 can't be used at all.</li>
+<li><code>poll()</code> removes the 1024 limit by using an array of <code>struct pollfd</code>, but keeps the O(n) cost.</li>
+</ul>
+
+<h2>epoll: register once, get only what's ready</h2>
+<p><code>epoll</code> (Linux 2.6, 2002) splits the job into two parts the kernel remembers between calls:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 320" role="img" aria-label="epoll instance in the kernel holds an interest list of registered sockets and a ready list; when a packet arrives a socket's callback adds it to the ready list; epoll_wait returns only ready entries">
+<rect class="ink" x="20" y="20" width="170" height="80" rx="6"/><text class="h" x="36" y="46">Your thread</text><text class="m s" x="36" y="70">epoll_wait()</text><text class="s" x="36" y="88">sleeps until ready</text>
+<rect class="cu" x="240" y="20" width="420" height="270" rx="8"/><text class="h" x="256" y="44">epoll instance (kernel)</text>
+<rect class="b" x="256" y="60" width="200" height="214" rx="6"/><text class="h" x="270" y="82">interest list</text><text class="s" x="270" y="100">red-black tree, set by epoll_ctl</text>
+<g transform="translate(270,112)">
+<rect class="b" x="0" y="0" width="170" height="24" rx="3"/><text class="m s" x="8" y="17">listen socket</text>
+<rect class="b" x="0" y="30" width="170" height="24" rx="3"/><text class="m s" x="8" y="47">client 1</text>
+<rect class="sg" x="0" y="60" width="170" height="24" rx="3"/><text class="m s" x="8" y="77">client 2  (data!)</text>
+<rect class="b" x="0" y="90" width="170" height="24" rx="3"/><text class="m s" x="8" y="107">client 3</text>
+<rect class="sg" x="0" y="120" width="170" height="24" rx="3"/><text class="m s" x="8" y="137">client 4  (data!)</text>
+</g>
+<rect class="sg" x="476" y="60" width="168" height="214" rx="6"/><text class="h" x="490" y="82">ready list</text><text class="s" x="490" y="100">only fds with events</text>
+<rect class="b" x="490" y="172" width="140" height="24" rx="3"/><text class="m s" x="498" y="189">client 2</text>
+<rect class="b" x="490" y="232" width="140" height="24" rx="3"/><text class="m s" x="498" y="249">client 4</text>
+<path class="ls" d="M440 184h50M440 244h50"/><text class="s ts" x="446" y="216">callback</text>
+<path class="lc" d="M560 60V8H105V20"/><text class="s tc" x="290" y="300">epoll_wait returns 2 entries, not 5</text>
+</svg><figcaption>epoll keeps the list of watched descriptors inside the kernel. When a socket becomes ready, a callback puts it on the ready list, so <code>epoll_wait()</code> only ever looks at what's ready.</figcaption></figure>
+<ol>
+<li><strong><code>epoll_create1()</code></strong> creates an epoll instance and returns a file descriptor for it.</li>
+<li><strong><code>epoll_ctl(ADD/MOD/DEL)</code></strong> registers interest in a descriptor once. The kernel stores it in a red-black tree (the <em>interest list</em>) and hooks a callback into that socket's wait queue.</li>
+<li>When data arrives on a registered socket, its wake-up path runs the callback, which adds the entry to the <strong>ready list</strong> and wakes any thread sleeping in <code>epoll_wait()</code>.</li>
+<li><strong><code>epoll_wait()</code></strong> copies out only the ready entries. Its cost is proportional to the number of ready descriptors, not the number watched.</li>
+</ol>
+
+<h2>A tested epoll echo server</h2>
+<p>A complete single-threaded TCP echo server. Each <code>epoll_event</code> carries a user-chosen <code>data</code> field; here it holds the descriptor so the loop knows which socket is ready.</p>
+```c
+/* epoll_echo.c: one thread serving many TCP clients.  gcc -O2 epoll_echo.c -o epoll_echo */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define MAX_EVENTS 64
+
+int main(void)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9000),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (bind(lfd, (struct sockaddr *)&a, sizeof a) || listen(lfd, 128)) { perror("bind/listen"); return 1; }
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);                       /* 1. create the interest list */
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = lfd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &ev);                      /* 2. watch the listening socket */
+
+    struct epoll_event ready[MAX_EVENTS];
+    for (;;) {
+        int n = epoll_wait(ep, ready, MAX_EVENTS, -1);          /* 3. sleep until something is ready */
+        for (int i = 0; i < n; i++) {
+            int fd = ready[i].data.fd;
+            if (fd == lfd) {                                     /* new connection(s) */
+                int c;
+                while ((c = accept4(lfd, NULL, NULL, SOCK_NONBLOCK)) >= 0) {
+                    struct epoll_event cev = { .events = EPOLLIN | EPOLLRDHUP, .data.fd = c };
+                    epoll_ctl(ep, EPOLL_CTL_ADD, c, &cev);
+                }
+            } else {                                             /* data from a client */
+                char buf[4096];
+                ssize_t r;
+                while ((r = read(fd, buf, sizeof buf)) > 0)
+                    if (write(fd, buf, r) < 0) break;            /* echo it back */
+                if (r == 0 || (ready[i].events & (EPOLLRDHUP | EPOLLHUP))) {
+                    close(fd);                                   /* closing also removes it from epoll */
+                }
+            }
+        }
+    }
+}
+```
+<p>Tested with 1000 simultaneous clients on one thread (real output):</p>
+```text
+1000 clients connected, 1000 echoes correct, 1.05 s
+server threads: 1
+```
+<p>And <code>strace -c</code> on the server while 200 clients each connected, sent 10 bytes, received the echo and disconnected:</p>
+```text
+% time     seconds  usecs/call     calls    errors syscall
+ 39.26    0.004308           7       599       199 read
+ 33.39    0.003664          18       200           write
+  4.92    0.000540           2       201         1 accept4
+  3.43    0.000376           1       200           epoll_ctl
+  1.94    0.000213          23         9           epoll_wait
+```
+<p>Only <strong>9 calls to <code>epoll_wait</code></strong> served 200 clients: each wake-up returned a batch of ready sockets. The 199 <code>read</code> "errors" are <code>EAGAIN</code>: the loop reads until a non-blocking socket is empty, which is exactly what it's supposed to do.</p>
+
+<h2>Level-triggered vs edge-triggered</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Level-triggered epoll reports a socket on every epoll_wait while unread data remains; edge-triggered reports it once when new data arrives, so the program must read until EAGAIN">
+<text class="s" x="20" y="24">socket receive buffer over time: 3 KB arrives, program reads 1 KB per wake-up</text>
+<g transform="translate(20,40)">
+<text class="h" x="0" y="18">Level-triggered (default)</text>
+<rect class="sg" x="230" y="0" width="90" height="28" rx="3"/><text class="m s" x="240" y="19">ready</text>
+<rect class="sg" x="340" y="0" width="90" height="28" rx="3"/><text class="m s" x="350" y="19">ready</text>
+<rect class="sg" x="450" y="0" width="90" height="28" rx="3"/><text class="m s" x="460" y="19">ready</text>
+<text class="s" x="0" y="50">"fd has data" is reported on every epoll_wait until the buffer is empty. Forgiving.</text>
+<text class="h" x="0" y="100">Edge-triggered (EPOLLET)</text>
+<rect class="cu" x="230" y="82" width="90" height="28" rx="3"/><text class="m s" x="240" y="101">new data</text>
+<rect class="b" x="340" y="82" width="90" height="28" rx="3"/><text class="m s" x="350" y="101">silent</text>
+<rect class="b" x="450" y="82" width="90" height="28" rx="3"/><text class="m s" x="460" y="101">silent</text>
+<text class="s" x="0" y="132">Reported once when data arrives. Read until EAGAIN, or the leftover 2 KB is never reported.</text>
+</g>
+</svg><figcaption>Level-triggered epoll behaves like <code>poll</code>. Edge-triggered reports changes, which saves wake-ups but requires draining each socket completely.</figcaption></figure>
+<ul>
+<li><strong>Level-triggered</strong> (default) is safest. The example above is level-triggered but still drains each socket, which is efficient and harmless.</li>
+<li><strong>Edge-triggered</strong> (<code>EPOLLET</code>) must be combined with non-blocking sockets and "read until <code>EAGAIN</code>". Forgetting either causes a connection that silently stalls.</li>
+<li><strong><code>EPOLLONESHOT</code></strong> disables the descriptor after one event until re-armed with <code>EPOLL_CTL_MOD</code>, which is useful when several threads call <code>epoll_wait</code> on the same instance and each socket must be handled by only one of them.</li>
+<li><strong><code>EPOLLEXCLUSIVE</code></strong> avoids waking every thread for one new connection (the "thundering herd").</li>
+</ul>
+
+<h2>Comparison</h2>
+<table>
+<thead><tr><th></th><th>select</th><th>poll</th><th>epoll</th></tr></thead>
+<tbody>
+<tr><td>Descriptor limit</td><td>1024 (<code>FD_SETSIZE</code>)</td><td>None</td><td>None</td></tr>
+<tr><td>List passed each call</td><td>Yes (bitmaps)</td><td>Yes (array)</td><td>No, registered once</td></tr>
+<tr><td>Cost per wait</td><td>O(watched)</td><td>O(watched)</td><td>O(ready)</td></tr>
+<tr><td>Edge-triggered mode</td><td>No</td><td>No</td><td>Yes</td></tr>
+<tr><td>Portable</td><td>POSIX, everywhere</td><td>POSIX</td><td>Linux only (BSD/macOS: kqueue)</td></tr>
+<tr><td>Best for</td><td>A handful of fds, portability</td><td>Small sets</td><td>Many connections, servers</td></tr>
+</tbody>
+</table>
+
+<h2>Everything is a file descriptor</h2>
+<p>epoll's power multiplies because Linux turns almost every event source into a file descriptor that one loop can watch together:</p>
+<ul>
+<li><strong>Timers</strong>: <code>timerfd_create()</code> (see <a href="linux-timers-hrtimers-timerfd.html">Linux Timers</a>)</li>
+<li><strong>Signals</strong>: <code>signalfd()</code> (see <a href="linux-signals-delivery.html">Linux Signals</a>)</li>
+<li><strong>Wake-ups from other threads</strong>: <code>eventfd()</code></li>
+<li><strong>Child processes</strong>: <code>pidfd_open()</code></li>
+<li><strong>Devices</strong>: a driver that implements <code>.poll</code> in its <code>file_operations</code> works with select, poll and epoll alike</li>
+</ul>
+<p>That's how event loops in nginx, Redis, Node.js (libuv), systemd and most embedded gateways are built: one thread, one <code>epoll_wait</code>, many sources.</p>
+<div class="note"><strong>And io_uring?</strong>
+<p>epoll tells you a socket is <em>ready</em>; you still make one system call per read or write. <code>io_uring</code> (Linux 5.1+) goes further: the program submits operations into a shared ring and collects completions from another, batching many I/Os with few or no system calls. For most network servers, epoll remains the simple, well-understood default.</p></div>
+
+<h2>Pitfalls</h2>
+<ul>
+<li><strong>Blocking sockets with edge triggering</strong> hang the whole loop on the last <code>read</code>. Always use <code>O_NONBLOCK</code>/<code>SOCK_NONBLOCK</code> with an event loop.</li>
+<li><strong>Doing slow work in the loop</strong> (disk I/O, heavy computation, DNS) stalls every connection. Hand it to a worker thread and signal completion with an <code>eventfd</code>.</li>
+<li><strong>Closing a descriptor removes it from epoll only when the last reference closes.</strong> If it was <code>dup()</code>ed or inherited by a child, events can keep arriving. Call <code>EPOLL_CTL_DEL</code> explicitly when in doubt.</li>
+<li><strong>Ignoring <code>EPOLLHUP</code>/<code>EPOLLERR</code></strong> leaves dead sockets reported forever. They're always reported even if you didn't ask.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>select</code> and <code>poll</code> pass and scan every descriptor on every call, so their cost grows with the number watched. <code>epoll</code> registers descriptors once in a kernel interest list and uses wake-up callbacks to build a ready list, so <code>epoll_wait</code> costs only as much as the number ready. One thread with non-blocking sockets and an epoll loop served 1000 clients here, needing 9 waits for 200 connections.</p></div>

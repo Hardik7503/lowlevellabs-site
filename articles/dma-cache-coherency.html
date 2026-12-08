@@ -140,7 +140,7 @@ void *ring = dma_alloc_coherent(dev, size, &amp;ring_dma, GFP_KERNEL);</code></p
 
 <div class="key"><strong>Key takeaway</strong>
 <p>On non-coherent systems, clean the cache before a device reads memory and invalidate it before the CPU reads what a device wrote. Align buffers to cache lines. In Linux, use the DMA API, respect buffer ownership, and let it decide what maintenance the platform needs.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="cache-coherence-mesi.html"><small>Previous in CPU internals</small><span>MESI Cache Coherence Explained</span></a><a class="pn next" href="armv7-vs-armv8-aarch64.html"><small>Next in CPU internals</small><span>Armv7-A vs. Armv8-A: Understanding AArch32 and AArch64</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="memory-ordering-barriers-atomics.html"><small>Previous in CPU internals</small><span>Memory Ordering and Barriers: Why Your Flag Isn&#x27;t Enough</span></a><a class="pn next" href="armv7-vs-armv8-aarch64.html"><small>Next in CPU internals</small><span>Armv7-A vs. Armv8-A: Understanding AArch32 and AArch64</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

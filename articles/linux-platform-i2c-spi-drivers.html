@@ -135,7 +135,7 @@ regmap_update_bits(map, CTRL_REG, CTRL_ENABLE, CTRL_ENABLE);   /* same code eith
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Platform devices are memory-mapped and accessed directly. I²C and SPI devices sit behind a controller, so their drivers send bus transactions that can fail and can sleep. Controller and device drivers are separate, regmap can hide the difference, and sleeping access means threaded interrupts and no spinlocks around register I/O.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-driver-probe.html"><small>Previous in Linux device drivers</small><span>What Happens When a Linux Driver Probes?</span></a><a class="pn next" href="linux-character-device-read-write.html"><small>Next in Linux device drivers</small><span>From open() to read(): A Linux Character Device Walkthrough</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-driver-probe.html"><small>Previous in Linux device drivers</small><span>What Happens When a Linux Driver Probes?</span></a><a class="pn next" href="linux-gpio-libgpiod-gpiod-api.html"><small>Next in Linux device drivers</small><span>GPIO in Linux: From the Pin to libgpiod and the gpiod API</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">
