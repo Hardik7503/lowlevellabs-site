@@ -165,7 +165,7 @@ Restart=on-watchdog</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>A watchdog is an independent hardware timer that resets the system unless software kicks it in time. Kick it only when the work you care about has demonstrably progressed, typically from a low-priority supervisor that collects check-ins from every task, never from a timer ISR. On Linux use <code>/dev/watchdog</code> or, better, systemd's <code>RuntimeWatchdogSec=</code> for the hardware watchdog plus <code>WatchdogSec=</code> per service.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="can-bus-socketcan.html"><small>Previous in Embedded firmware</small><span>CAN Bus Explained: Frames, Arbitration and SocketCAN on Linux</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="can-bus-socketcan.html"><small>Previous in Embedded firmware</small><span>CAN Bus Explained: Frames, Arbitration and SocketCAN on Linux</span></a><a class="pn next" href="fixed-point-arithmetic-q-format.html"><small>Next in Embedded firmware</small><span>Fixed-Point Arithmetic: Q15 and Q16.16 for Microcontrollers</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

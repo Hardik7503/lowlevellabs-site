@@ -1,0 +1,133 @@
+<!--meta
+title: Secure Boot: How a Chip Trusts Only Your Firmware
+description: How a boot ROM, a key hash burned into fuses and digital signatures form a chain of trust from reset to the root filesystem. Covers each stage (ROM, SPL/TF-A, U-Boot FIT verification, dm-verity), anti-rollback, measured vs verified boot, UEFI Secure Boot, and a runnable OpenSSL simulation of a two-stage chain.
+topic: boot
+date: 2026-12-14
+read: 13 min read
+featured: 1
+order: 50
+lede: Anyone with a JTAG cable or an SD card can try to run their own code on your device. Secure boot makes the chip refuse. It starts from one thing an attacker can't change, code in ROM and a key hash in fuses, and extends that trust one stage at a time, each stage checking the signature of the next before jumping to it.
+-->
+<h2>The problem</h2>
+<p>A normal boot chain trusts whatever it finds. The ROM loads a bootloader from flash, the bootloader loads a kernel, the kernel mounts a root filesystem. Replace any of those files and the device happily runs your version. For a product, that means cloned firmware, malware that survives reboots, and lost safety certifications.</p>
+<p>Secure boot answers one question at each step: <strong>"was this image signed by the owner of the device?"</strong> If not, the boot stops.</p>
+
+<h2>Signing in one paragraph</h2>
+<p>The vendor has a <strong>private key</strong>, kept offline in a hardware security module. To sign an image, the build system hashes it (SHA-256) and computes a <strong>signature</strong> over that hash with the private key (RSA or ECDSA). The device holds the matching <strong>public key</strong>. To verify, it hashes the image itself and checks the signature against that hash with the public key. Change one bit of the image and the hashes no longer match. Without the private key, nobody can produce a valid signature for a modified image. Public keys can be public; only the private key is secret.</p>
+<p>Note what signing doesn't do: it doesn't hide the firmware. Confidentiality needs encryption as well, which many SoCs also support, with a separate key.</p>
+
+<h2>The chain of trust</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 330" role="img" aria-label="Chain of trust: boot ROM and fused key hash are the root; ROM verifies the first-stage loader, which verifies TF-A and OP-TEE and U-Boot, which verifies the kernel FIT image, and the kernel verifies the root filesystem with dm-verity">
+<g transform="translate(20,20)">
+<rect class="cu" x="0" y="0" width="200" height="70" rx="8"/><text class="h" x="14" y="24">Root of trust</text><text class="s" x="14" y="44">boot ROM (immutable)</text><text class="s" x="14" y="60">+ key hash in eFuses</text>
+<rect class="sg" x="240" y="0" width="190" height="70" rx="8"/><text class="h" x="254" y="24">Stage 1</text><text class="s" x="254" y="44">SPL or TF-A BL2</text><text class="s" x="254" y="60">signed by vendor key</text>
+<rect class="sg" x="470" y="0" width="190" height="70" rx="8"/><text class="h" x="484" y="24">Stage 2</text><text class="s" x="484" y="44">TF-A BL31, OP-TEE,</text><text class="s" x="484" y="60">U-Boot</text>
+<path class="ln" d="M200 35h38M430 35h38"/>
+<text class="s" x="206" y="26">verify</text><text class="s" x="436" y="26">verify</text>
+<rect class="sg" x="470" y="130" width="190" height="70" rx="8"/><text class="h" x="484" y="154">Stage 3</text><text class="s" x="484" y="174">Linux kernel + DTB</text><text class="s" x="484" y="190">in a signed FIT image</text>
+<path class="ln" d="M565 70v58"/><text class="s" x="572" y="104">verify</text>
+<rect class="sg" x="240" y="130" width="190" height="70" rx="8"/><text class="h" x="254" y="154">Stage 4</text><text class="s" x="254" y="174">root filesystem</text><text class="s" x="254" y="190">dm-verity hash tree</text>
+<path class="ln" d="M470 165h-38"/><text class="s" x="436" y="156">verify</text>
+<rect class="wn" x="0" y="130" width="200" height="70" rx="8"/><text class="h" x="14" y="154">Any check fails</text><text class="s" x="14" y="174">stop, or boot a</text><text class="s" x="14" y="190">recovery image</text>
+<path class="lc dash" d="M240 165h-38"/>
+<rect class="b" x="0" y="240" width="660" height="56" rx="8"/><text class="s" x="14" y="264">Each stage carries the public key for the next one. Trust only ever flows forward from the ROM:</text><text class="s" x="14" y="284">if every link checks the next, the last stage is as trustworthy as the first.</text>
+</g>
+</svg><figcaption>A typical Arm Linux secure-boot chain. Names vary by vendor (NXP HAB/AHAB, STM32MP, TI HS devices, Rockchip, Raspberry Pi), but the shape is the same.</figcaption></figure>
+
+<h3>The root: ROM and fuses</h3>
+<p>Everything rests on two things the attacker can't modify:</p>
+<ul>
+<li><strong>The boot ROM</strong>: mask ROM inside the SoC, written at the factory. It contains the signature-verification code.</li>
+<li><strong>One-time-programmable fuses (eFuses / OTP)</strong>: the device owner burns in the <strong>hash of the root public key</strong>, then a "secure boot enabled" fuse. Burning a fuse is permanent.</li>
+</ul>
+<p>Why a hash and not the key? A 2048-bit RSA public key needs 256 bytes; fuses are expensive and few. A SHA-256 hash is 32 bytes. The real public key ships inside the boot image, and the ROM first checks that its hash matches the fuses, then uses it to verify the signature. Many SoCs store several key hashes so a compromised key can be revoked by burning a revoke fuse.</p>
+
+<h3>The middle: bootloaders</h3>
+<p>The first-stage loader (U-Boot SPL, or TF-A BL2 on many Arm SoCs) is verified by the ROM. It then verifies the next images: TF-A BL31 (the secure monitor), OP-TEE (the trusted OS), and U-Boot proper. Each stage has the next stage's public key compiled in or embedded in its own signed data, so the trust carries forward.</p>
+
+<h3>The kernel: signed FIT images</h3>
+<p>U-Boot's verified boot uses a <strong>FIT image</strong>: a device-tree-format container holding the kernel, device trees and initramfs, with hashes of each, and a signed <strong>configuration</strong> that binds a particular kernel to a particular DTB (so an attacker can't mix a signed old kernel with a signed new DTB). The public key lives in U-Boot's own control device tree, which is itself covered by the stage-2 signature.</p>
+```bash
+# build side: sign the FIT and put the public key into U-Boot's DTB
+mkimage -f image.its -k keys/ -K u-boot.dtb -r image.itb
+# device side, U-Boot console
+=> bootm ${loadaddr}
+## Loading kernel from FIT Image at 82000000 ...
+   Verifying Hash Integrity ... sha256,rsa2048:dev+ OK
+```
+<p>The <code>-r</code> flag marks the key "required", so U-Boot refuses to boot anything not signed by it. (The console lines show the format U-Boot prints; your key name and addresses will differ.) More on U-Boot itself in <a href="u-boot-bootloader-explained.html">U-Boot explained</a>.</p>
+
+<h3>The root filesystem: dm-verity</h3>
+<p>The rootfs is too big to hash at boot. <strong>dm-verity</strong> builds a Merkle hash tree over the read-only partition; the kernel checks only the 32-byte root hash, passed on the signed kernel command line, and then verifies each 4 KB block when it's first read. A modified block returns an I/O error. Android and ChromeOS work this way.</p>
+
+<h2>Try it: a two-stage chain with OpenSSL</h2>
+<p>This script models the chain on a PC: a "fuse" holds the hash of the root key, stage 1 verifies the bootloader with the root key, and the bootloader carries the key that verifies the kernel.</p>
+```bash
+# vendor keys: one for the bootloader stage, one for the kernel stage
+openssl ecparam -name prime256v1 -genkey -noout -out rom_key.pem
+openssl ec -in rom_key.pem -pubout -out rom_pub.pem
+openssl ecparam -name prime256v1 -genkey -noout -out os_key.pem
+openssl ec -in os_key.pem -pubout -out os_pub.pem
+
+# "fuse": the SHA-256 of the ROM-trusted public key (DER)
+openssl ec -pubin -in rom_pub.pem -outform DER -out rom_pub.der
+echo "fuse (hash of root public key): $(sha256sum rom_pub.der | cut -c1-16)..."
+
+# images: the bootloader embeds the next stage's public key
+head -c 65536 /dev/urandom > bl2.bin;  cat os_pub.pem >> bl2.bin
+head -c 262144 /dev/urandom > kernel.bin
+openssl dgst -sha256 -sign rom_key.pem -out bl2.sig    bl2.bin
+openssl dgst -sha256 -sign os_key.pem  -out kernel.sig kernel.bin
+
+verify() { openssl dgst -sha256 -verify "$1" -signature "$2" "$3"; }
+echo "-- boot: stage 1 checks bl2 with the fused key";         verify rom_pub.pem bl2.sig bl2.bin
+echo "-- boot: stage 2 checks kernel with the key inside bl2";  verify os_pub.pem kernel.sig kernel.bin
+
+printf '\x01' | dd of=kernel.bin bs=1 seek=1000 conv=notrunc 2>/dev/null
+echo "-- attacker flips one byte of the kernel";               verify os_pub.pem kernel.sig kernel.bin
+
+# attacker: own key, re-signed bootloader; the "ROM" compares key hashes
+openssl ecparam -name prime256v1 -genkey -noout -out evil.pem
+openssl ec -in evil.pem -pubout -outform DER -out evil.der
+echo "   their key hash: $(sha256sum evil.der | cut -c1-16)...  fuse: $(sha256sum rom_pub.der | cut -c1-16)..."
+```
+<p>Real output (OpenSSL 3.0; its "read EC key" status lines removed):</p>
+```bash
+fuse (hash of root public key): 73a80c5e9a809179...
+-- boot: stage 1 checks bl2 with the fused key
+Verified OK
+-- boot: stage 2 checks kernel with the key inside bl2
+Verified OK
+-- attacker flips one byte of the kernel
+Verification failure
+   their key hash: 52a6bea57b226a95...  fuse: 73a80c5e9a809179...
+```
+<p>The last line is the attack the fuse stops. The attacker builds their own bootloader, signs it with their own key, and ships their public key alongside it. The signature is perfectly valid, for <em>their</em> key. But the ROM compares the hash of the supplied key with the fuses before it checks any signature, and here the hashes don't match, so a real ROM would stop.</p>
+<p>That's the whole job of the fuse: it decides <em>which</em> public key is allowed to sign. The ECDSA P-256 signatures here are 71 bytes each, and a real ROM performs exactly these two checks: key hash, then signature.</p>
+
+<h2>Things that go wrong in practice</h2>
+<table>
+<thead><tr><th>Problem</th><th>What happens</th><th>Defence</th></tr></thead>
+<tbody>
+<tr><td>Rollback</td><td>Attacker installs an <em>old</em>, validly signed image with a known bug</td><td>Security version number in the image, minimum version in fuses or RPMB, bumped on every security fix</td></tr>
+<tr><td>A gap in the chain</td><td>One stage loads something unverified: a U-Boot script, an unsigned DTB overlay, an environment from flash</td><td>Disable or sign scripts, use a fixed signed environment, require signed configurations</td></tr>
+<tr><td>Debug left open</td><td>JTAG lets an attacker halt the CPU after verification and change memory</td><td>Disable or authenticate debug with fuses on production units</td></tr>
+<tr><td>Check-then-use</td><td>Image verified in flash, then re-read from flash after an attacker swaps it</td><td>Copy to RAM first, verify the RAM copy, run that copy</td></tr>
+<tr><td>Fault injection</td><td>A voltage or clock glitch skips the "signature bad" branch</td><td>ROMs and loaders with redundant checks; hardened parts for high-value devices</td></tr>
+<tr><td>Lost private key</td><td>Anyone can sign firmware for every device</td><td>HSM-held keys, several key slots with revocation fuses</td></tr>
+</tbody>
+</table>
+<p>And the operational one: <strong>closing</strong> the device (burning the "secure boot only" fuse) is irreversible. Burn the wrong key hash and the board will never boot again. Every vendor's guide says to test with secure boot in "check and warn" mode first, and they mean it.</p>
+
+<h2>Verified boot vs measured boot</h2>
+<ul>
+<li><strong>Verified boot</strong> (everything above): each stage <em>refuses</em> to run unsigned code.</li>
+<li><strong>Measured boot</strong>: each stage <em>records</em> a hash of the next stage into a TPM's Platform Configuration Registers (PCR = hash(PCR ‖ new hash)) and runs it anyway. Later, the TPM can prove to a remote server exactly what booted (remote attestation), or release a disk-encryption key only if the measurements match.</li>
+</ul>
+<p>Many systems use both: verification to block, measurement to prove.</p>
+
+<h2>On PCs: UEFI Secure Boot</h2>
+<p>PCs follow the same idea with different names (see <a href="bios-vs-uefi.html">BIOS vs UEFI</a>). The firmware holds a <strong>Platform Key</strong> (PK), <strong>Key Exchange Keys</strong> (KEK), an allowed-signatures database (<strong>db</strong>) and a revoked list (<strong>dbx</strong>). Linux distributions boot through <strong>shim</strong>, a small loader signed by Microsoft's UEFI CA that carries the distribution's own key, which then verifies GRUB and the kernel. Kernel modules are checked against keys built into the kernel when module signature enforcement is on.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Secure boot is a chain: immutable ROM code checks the first loader against a public key whose hash is burned into fuses, and every stage verifies the signature of the next before running it, down to the kernel (signed FIT) and root filesystem (dm-verity). In the OpenSSL simulation, a one-byte change to the kernel failed verification, and a bootloader re-signed with another key was rejected because its key hash didn't match the fuse. Close the gaps (rollback, unsigned scripts, open JTAG) or the chain is only as strong as its weakest link.</p></div>

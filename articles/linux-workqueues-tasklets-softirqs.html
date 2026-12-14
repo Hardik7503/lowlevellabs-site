@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers | LowLevel Labs</title>
+<meta name="description" content="Why an interrupt handler must hand most of its work to later, and the kernel&#x27;s options for doing so: softirqs, tasklets (now deprecated), BH workqueues, normal workqueues, delayed work and threaded IRQs. What context each runs in, whether it can sleep, how to choose, and what /proc/softirqs and kworker threads show on a real system.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-workqueues-tasklets-softirqs.html">
+<meta property="og:title" content="Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers"><meta property="og:description" content="Why an interrupt handler must hand most of its work to later, and the kernel&#x27;s options for doing so: softirqs, tasklets (now deprecated), BH workqueues, normal workqueues, delayed work and threaded IRQs. What context each runs in, whether it can sleep, how to choose, and what /proc/softirqs and kworker threads show on a real system.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-workqueues-tasklets-softirqs.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-workqueues-tasklets-softirqs.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-workqueues-tasklets-softirqs.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers", "description": "Why an interrupt handler must hand most of its work to later, and the kernel's options for doing so: softirqs, tasklets (now deprecated), BH workqueues, normal workqueues, delayed work and threaded IRQs. What context each runs in, whether it can sleep, how to choose, and what /proc/softirqs and kworker threads show on a real system.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/drivers.html">Linux device drivers</a></div>
+<h1>Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers</h1>
+<p class="lede">An interrupt handler runs with that interrupt line blocked and must not sleep, so it should do almost nothing: acknowledge the device, grab the data, and leave. Everything else, from parsing a packet to talking to an I2C chip, gets deferred. Linux has several ways to defer work, and picking the right one comes down to one question: does this code need to sleep?</p>
+<div class="byline"><span>13 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-workqueues-tasklets-softirqs.png" width="1600" height="840" alt="Cover diagram: Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#top-half-and-bottom-half">Top half and bottom half</a></li><li><a href="#softirqs-the-foundation">Softirqs: the foundation</a></li><li><a href="#tasklets-simple-and-deprecated">Tasklets: simple, and deprecated</a></li><li><a href="#workqueues-the-default-choice">Workqueues: the default choice</a></li><li><a href="#threaded-irqs-the-shortcut">Threaded IRQs: the shortcut</a></li><li><a href="#choosing">Choosing</a></li></ol></aside>
+<article class="prose">
+<h2 id="top-half-and-bottom-half">Top half and bottom half</h2>
+<p>Work triggered by an interrupt is split in two (see <a href="interrupt-context-vs-process-context.html">interrupt vs process context</a>):</p>
+<ul>
+<li><strong>Top half</strong>: the hard IRQ handler. It runs immediately, in interrupt context, and must be short. It can't sleep, can't take a mutex, can't call anything that might wait.</li>
+<li><strong>Bottom half</strong>: the deferred part. It runs a little later, with interrupts enabled, so other devices aren't kept waiting.</li>
+</ul>
+<p>"Bottom half" is a role, not one API. These are the mechanisms that fill it:</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Deferral mechanisms by context: softirqs, tasklets and BH workqueues run in softirq context and cannot sleep; workqueues and threaded IRQs run in kernel threads and can sleep">
+<g transform="translate(20,20)">
+<rect class="cu" x="0" y="0" width="640" height="46" rx="8"/><text class="h" x="14" y="20">Hard IRQ handler (top half)</text><text class="s" x="14" y="38">ack the device, read status, queue the rest. Microseconds.</text>
+<path class="ln" d="M160 46v30M480 46v30"/>
+<rect class="wn" x="0" y="78" width="310" height="150" rx="8"/><text class="h" x="14" y="100">Softirq context: can't sleep</text>
+<text class="m s" x="14" y="128">softirq</text><text class="s" x="110" y="128">fixed list, core kernel only</text>
+<text class="m s" x="14" y="154">tasklet</text><text class="s" x="110" y="154">deprecated, old drivers</text>
+<text class="m s" x="14" y="180">BH workqueue</text><text class="s" x="130" y="180">tasklet replacement</text>
+<text class="s" x="14" y="210">runs at irq_exit or in ksoftirqd</text>
+<rect class="sg" x="330" y="78" width="310" height="150" rx="8"/><text class="h" x="344" y="100">Process context: can sleep</text>
+<text class="m s" x="344" y="128">workqueue</text><text class="s" x="440" y="128">kworker threads</text>
+<text class="m s" x="344" y="154">delayed work</text><text class="s" x="450" y="154">run after a delay</text>
+<text class="m s" x="344" y="180">threaded IRQ</text><text class="s" x="450" y="180">one thread per IRQ</text>
+<text class="s" x="344" y="210">mutexes, I2C/SPI, GFP_KERNEL OK</text>
+<text class="s" x="0" y="262">Faster start, stricter rules ←                                    → More latency, ordinary kernel code</text>
+</g>
+</svg><figcaption>The left side runs sooner but under interrupt-like rules. The right side runs in a scheduled thread, where blocking is allowed.</figcaption></figure>
+
+<h2 id="softirqs-the-foundation">Softirqs: the foundation</h2>
+<p>A softirq is a statically defined bottom half. There are exactly ten, compiled into the kernel, and drivers don't add new ones. You can watch them run on any system. This is a small virtual machine shortly after boot:</p>
+<pre><code class="language-bash">$ cat /proc/softirqs
+                    CPU0       CPU1
+          HI:          0          0
+       TIMER:       1424       2105
+      NET_TX:          4          3
+      NET_RX:        673        938
+       BLOCK:        146       6863
+    IRQ_POLL:          0          0
+     TASKLET:          3         41
+       SCHED:       8326       8145
+     HRTIMER:          1          1
+         RCU:       1634       1592</code></pre>
+<p>Each row is a softirq type, each column a CPU, each number how many times it has run there. <code>NET_RX</code> is where received packets are processed (the "NAPI poll" in <a href="linux-network-packet-path.html">the packet path</a>), <code>BLOCK</code> completes disk I/O, <code>RCU</code> runs <a href="rcu-read-copy-update.html">RCU</a> callbacks. On a busy server these numbers climb by millions.</p>
+<p>How they run:</p>
+<ul>
+<li>An IRQ handler calls <code>raise_softirq(NET_RX_SOFTIRQ)</code>, which just sets a bit in a per-CPU pending mask.</li>
+<li>On the way out of the interrupt, <code>irq_exit()</code> sees the pending bit and runs the handler, with interrupts enabled again.</li>
+<li>If softirqs keep re-raising themselves (a flood of packets), the kernel stops after a time budget and hands the rest to the per-CPU <strong><code>ksoftirqd/N</code></strong> thread, so user space isn't starved.</li>
+</ul>
+<p>The same softirq can run on several CPUs at once, so its handler must handle its own locking. That, and the fixed list, is why drivers don't use softirqs directly.</p>
+
+<h2 id="tasklets-simple-and-deprecated">Tasklets: simple, and deprecated</h2>
+<p>Tasklets are built on two of those softirqs (<code>HI</code> and <code>TASKLET</code>) and add one guarantee: <strong>a given tasklet never runs on two CPUs at the same time</strong>. That made them easy for drivers, and many older drivers use them:</p>
+<pre><code class="language-c">static void my_tasklet_fn(struct tasklet_struct *t)
+{
+    struct my_dev *md = from_tasklet(md, t, tasklet);
+    /* process data; still atomic context: no sleeping */
+}
+
+tasklet_setup(&amp;md-&gt;tasklet, my_tasklet_fn);    /* in probe */
+tasklet_schedule(&amp;md-&gt;tasklet);                /* in the IRQ handler */
+tasklet_kill(&amp;md-&gt;tasklet);                    /* in remove */</code></pre>
+<p>Tasklets have long been on the kernel's list of things to remove, because they can't be prioritized and run in the context of whatever was interrupted. Linux 6.9 added <strong>BH workqueues</strong> (<code>WQ_BH</code>, and the shared <code>system_bh_wq</code>) as the replacement: the familiar workqueue API, executing in softirq context. New code that truly needs softirq-context deferral should use those.</p>
+
+<h2 id="workqueues-the-default-choice">Workqueues: the default choice</h2>
+<p>A workqueue runs your function in a kernel thread, a <strong>kworker</strong>, in ordinary process context. It can sleep, take mutexes, allocate with <code>GFP_KERNEL</code> and talk to slow buses. For most drivers, this is the right bottom half.</p>
+<pre><code class="language-c">#include &lt;linux/interrupt.h&gt;
+#include &lt;linux/workqueue.h&gt;
+
+struct my_dev {
+    struct work_struct rx_work;
+    struct i2c_client *client;
+    /* ... */
+};
+
+static void my_rx_work(struct work_struct *work)
+{
+    struct my_dev *md = container_of(work, struct my_dev, rx_work);
+    int val = i2c_smbus_read_byte_data(md-&gt;client, 0x10);  /* may sleep: fine here */
+    /* ... push val to an input/IIO buffer ... */
+}
+
+static irqreturn_t my_irq(int irq, void *data)
+{
+    struct my_dev *md = data;
+    schedule_work(&amp;md-&gt;rx_work);             /* on the shared system_wq */
+    return IRQ_HANDLED;
+}
+
+/* probe():  INIT_WORK(&amp;md-&gt;rx_work, my_rx_work);
+ *           devm_request_irq(dev, irq, my_irq, 0, "my-dev", md);
+ * remove(): free the IRQ first, then cancel_work_sync(&amp;md-&gt;rx_work); */</code></pre>
+<p>(This driver fragment is written against the current kernel API but wasn't built here: the test machine has no kernel headers.)</p>
+<p>The details that matter:</p>
+<ul>
+<li><strong>Scheduling twice is fine</strong>: if the work is already pending, <code>schedule_work()</code> does nothing and returns false. Several interrupts may be coalesced into one run, so the work function should process <em>everything</em> that's waiting, not just one item.</li>
+<li><strong>Teardown order</strong>: stop the source (free the IRQ), then <code>cancel_work_sync()</code>, which waits for a running instance to finish. Freeing <code>md</code> while work is queued is a classic use-after-free.</li>
+<li><strong>Delayed work</strong>: <code>INIT_DELAYED_WORK</code> plus <code>schedule_delayed_work(&amp;dw, msecs_to_jiffies(50))</code> for debouncing and polling, cancelled with <code>cancel_delayed_work_sync()</code>.</li>
+<li><strong>Your own queue</strong>: <code>alloc_workqueue("my-dev", WQ_UNBOUND | WQ_MEM_RECLAIM, 0)</code> when you need ordering, isolation from other users, or a guarantee of progress under memory pressure (<code>WQ_MEM_RECLAIM</code> creates a dedicated rescuer thread). <code>alloc_ordered_workqueue()</code> runs one item at a time, in order.</li>
+</ul>
+
+<h3>Who are all these kworkers?</h3>
+<p>Since "concurrency-managed workqueues" (cmwq), queues don't own threads. Shared <strong>worker pools</strong> per CPU (normal and high priority) plus unbound pools supply threads on demand. The thread name tells you which pool and what it's running:</p>
+<pre><code class="language-bash">$ ps -eo pid,comm | grep -E "kworker|ksoftirqd"
+    4 kworker/R-rcu_gp
+    5 kworker/R-sync_wq
+    6 kworker/R-kvfree_rcu_reclaim
+    7 kworker/R-slub_flushwq
+    8 kworker/R-netns
+    9 kworker/0:0-events
+   10 kworker/0:0H-events_highpri
+   11 kworker/0:1-events
+   12 kworker/u8:0-flush-254:0
+   13 kworker/R-mm_percpu_wq
+   14 ksoftirqd/0
+   19 kworker/R-vmap_drain</code></pre>
+<table>
+<thead><tr><th>Name</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>kworker/0:1-events</code></td><td>CPU 0 pool, worker 1, currently running an item from the <code>events</code> queue (<code>system_wq</code>)</td></tr>
+<tr><td><code>kworker/0:0H</code></td><td>CPU 0 high-priority pool</td></tr>
+<tr><td><code>kworker/u8:0-flush-254:0</code></td><td>Unbound pool 8, doing writeback for block device 254:0</td></tr>
+<tr><td><code>kworker/R-netns</code></td><td>Rescuer thread of a <code>WQ_MEM_RECLAIM</code> queue</td></tr>
+<tr><td><code>ksoftirqd/0</code></td><td>Runs softirqs for CPU 0 when they overflow</td></tr>
+</tbody>
+</table>
+<p>A kworker stuck at 100% CPU is usually one work item looping. <code>cat /proc/&lt;pid&gt;/stack</code>, or the <code>workqueue:workqueue_execute_start</code> trace event, tells you which function.</p>
+
+<h2 id="threaded-irqs-the-shortcut">Threaded IRQs: the shortcut</h2>
+<p>If all the IRQ does is "wake up and do slow work", <code>request_threaded_irq()</code> gives you a dedicated thread per interrupt without a separate workqueue:</p>
+<pre><code class="language-c">ret = devm_request_threaded_irq(dev, irq, NULL, my_irq_thread,
+                                IRQF_ONESHOT, "my-sensor", md);</code></pre>
+<p>With a <code>NULL</code> primary handler and <code>IRQF_ONESHOT</code>, the line stays masked until <code>my_irq_thread</code> returns, which is exactly right for level-triggered I2C/SPI sensors. It's the most common pattern in modern sensor and PMIC drivers.</p>
+
+<h2 id="choosing">Choosing</h2>
+<table>
+<thead><tr><th>You need to…</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>Sleep: I2C/SPI transfers, mutexes, <code>GFP_KERNEL</code>, firmware loading</td><td>Workqueue, or a threaded IRQ</td></tr>
+<tr><td>Handle a slow device's interrupt in one place</td><td>Threaded IRQ with <code>IRQF_ONESHOT</code></td></tr>
+<tr><td>Run something later (debounce, timeout, poll)</td><td>Delayed work</td></tr>
+<tr><td>Very low latency, no sleeping, high rate (network, block core)</td><td>Softirq (core code) or NAPI for network drivers</td></tr>
+<tr><td>Replace an existing tasklet</td><td>BH workqueue (6.9+), or a normal workqueue if sleeping is fine</td></tr>
+<tr><td>Ordered, isolated processing</td><td><code>alloc_ordered_workqueue()</code></td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Keep the hard IRQ handler tiny and defer the rest. Softirqs (a fixed set of ten, visible in <code>/proc/softirqs</code>) and the deprecated tasklets run in atomic context and can't sleep. Workqueues and threaded IRQs run in kernel threads and can. For a driver, the default is a workqueue or a threaded IRQ; reach for softirq-context deferral only when latency truly demands it, and cancel pending work before freeing the device.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-network-packet-path.html"><small>Previous in Linux device drivers</small><span>The Life of a Network Packet in Linux: From NIC to Socket</span></a><a class="pn next" href="linux-kernel-locking-spinlock-mutex.html"><small>Next in Linux device drivers</small><span>Spinlocks vs Mutexes in the Linux Kernel</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

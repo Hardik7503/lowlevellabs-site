@@ -158,7 +158,7 @@ hrtimer_start(&amp;d-&gt;hrt, ms_to_ktime(1), HRTIMER_MODE_REL);</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>A clock source tells the time and a clock event device raises timer interrupts. The jiffies-based timer wheel handles cheap, coarse kernel timeouts; hrtimers give nanosecond-resolution expiries for sleeps, timerfd and the scheduler. Tickless kernels stop the periodic tick when it isn't needed. Use <code>CLOCK_MONOTONIC</code> and absolute expiries for periodic work, and judge timing by the measured worst case: here, tens of microseconds on average but milliseconds worst case on a virtual machine.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="futex-how-mutexes-work.html"><small>Previous in Linux systems</small><span>Futexes: How a Mutex Works Without Entering the Kernel</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="futex-how-mutexes-work.html"><small>Previous in Linux systems</small><span>Futexes: How a Mutex Works Without Entering the Kernel</span></a><a class="pn next" href="rcu-read-copy-update.html"><small>Next in Linux systems</small><span>RCU Explained: Read-Copy-Update Without the Mystery</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

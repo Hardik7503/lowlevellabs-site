@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RCU Explained: Read-Copy-Update Without the Mystery | LowLevel Labs</title>
+<meta name="description" content="How Linux&#x27;s read-copy-update lets readers run with no locks and no atomic writes: publish with one pointer store, wait for a grace period, then free. The kernel API (rcu_read_lock, rcu_dereference, rcu_assign_pointer, synchronize_rcu, kfree_rcu), RCU lists, and a measured userspace test where RCU readers ran 11 to 14 times faster than an rwlock.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rcu-read-copy-update.html">
+<meta property="og:title" content="RCU Explained: Read-Copy-Update Without the Mystery"><meta property="og:description" content="How Linux&#x27;s read-copy-update lets readers run with no locks and no atomic writes: publish with one pointer store, wait for a grace period, then free. The kernel API (rcu_read_lock, rcu_dereference, rcu_assign_pointer, synchronize_rcu, kfree_rcu), RCU lists, and a measured userspace test where RCU readers ran 11 to 14 times faster than an rwlock.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rcu-read-copy-update.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rcu-read-copy-update.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rcu-read-copy-update.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "RCU Explained: Read-Copy-Update Without the Mystery", "description": "How Linux's read-copy-update lets readers run with no locks and no atomic writes: publish with one pointer store, wait for a grace period, then free. The kernel API (rcu_read_lock, rcu_dereference, rcu_assign_pointer, synchronize_rcu, kfree_rcu), RCU lists, and a measured userspace test where RCU readers ran 11 to 14 times faster than an rwlock.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>RCU Explained: Read-Copy-Update Without the Mystery</h1>
+<p class="lede">Routing tables, open files, loaded modules: the kernel reads some data millions of times per second and changes it rarely. A lock on every read, even a reader-writer lock, becomes the bottleneck. RCU makes reads almost free by making writers do the waiting. Here's how it works, and a measurement of what it buys.</p>
+<div class="byline"><span>14 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rcu-read-copy-update.png" width="1600" height="840" alt="Cover diagram: RCU Explained: Read-Copy-Update Without the Mystery" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-problem-with-read-locks">The problem with read locks</a></li><li><a href="#the-three-steps">The three steps</a></li><li><a href="#the-kernel-api">The kernel API</a></li><li><a href="#how-the-kernel-knows-readers-are-done">How the kernel knows readers are done</a></li><li><a href="#measured-rcu-vs-rwlock-in-user-space">Measured: RCU vs rwlock in user space</a></li><li><a href="#rcu-protected-lists">RCU-protected lists</a></li><li><a href="#rules-that-keep-rcu-correct">Rules that keep RCU correct</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-problem-with-read-locks">The problem with read locks</h2>
+<p>A reader-writer lock lets many readers in at once, so it sounds ideal for read-mostly data. But every <code>read_lock</code> still <strong>writes</strong> to the lock word, to count readers. On a multi-core machine that cache line bounces between every CPU that reads (see <a href="cache-coherence-mesi.html">cache coherence</a>). The more CPUs read, the slower each read becomes, even though nobody is writing.</p>
+<p><strong>RCU</strong> (read-copy-update) removes that write. Readers just read. Writers never modify data a reader might be looking at; instead they build a new copy, swap a pointer, and wait until no reader can still be using the old copy before freeing it.</p>
+
+<h2 id="the-three-steps">The three steps</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 320" role="img" aria-label="RCU update: copy the old object and modify the copy, publish it with rcu_assign_pointer, wait for a grace period until pre-existing readers finish, then free the old object">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="14">1. Copy and update privately</text>
+<rect class="b" x="0" y="26" width="120" height="44" rx="6"/><text class="m s" x="12" y="52">cfg ─▶ v1</text>
+<rect class="sg" x="150" y="26" width="140" height="44" rx="6"/><text class="m s" x="162" y="52">new v2 (unseen)</text>
+<text class="h" x="340" y="14">2. Publish: one pointer store</text>
+<rect class="sg" x="340" y="26" width="300" height="44" rx="6"/><text class="m s" x="352" y="52">rcu_assign_pointer(cfg, v2)</text>
+<text class="s" x="0" y="100">New readers now see v2. Readers that started earlier may still hold v1.</text>
+<text class="h" x="0" y="136">3. Wait for a grace period, then free v1</text>
+<g transform="translate(0,150)">
+<path class="ls" d="M0 60h640"/>
+<rect class="b" x="20" y="10" width="200" height="28" rx="4"/><text class="s" x="72" y="29">reader A (sees v1)</text>
+<rect class="b" x="40" y="44" width="260" height="28" rx="4"/><text class="s" x="72" y="63">reader B (sees v1)</text>
+<rect class="sg" x="330" y="10" width="160" height="28" rx="4"/><text class="s" x="340" y="29">reader C (sees v2)</text>
+<path class="lc" d="M60 0v110"/><text class="s" x="66" y="104">publish</text>
+<path class="lc" d="M300 0v110"/><text class="s" x="306" y="104">old readers done</text>
+<rect class="cu" x="450" y="80" width="190" height="30" rx="4"/><text class="s" x="460" y="100">free(v1) is now safe</text>
+<path class="ls" d="M60 124h240"/><text class="s" x="130" y="142">grace period</text>
+</g>
+</g>
+</svg><figcaption>Writers wait for every reader that <em>might</em> hold the old pointer. Readers that start after the publish see the new version, so they don't extend the wait.</figcaption></figure>
+<ol>
+<li><strong>Copy</strong> the object and change the copy. Nobody can see it yet.</li>
+<li><strong>Publish</strong> it by storing its address into the shared pointer, with release ordering so the contents are visible before the pointer is.</li>
+<li><strong>Wait</strong> for a <strong>grace period</strong>: until every reader that was running at publish time has finished. Then free the old copy.</li>
+</ol>
+<p>Every reader sees either the complete old version or the complete new one, never a mix.</p>
+
+<h2 id="the-kernel-api">The kernel API</h2>
+<pre><code class="language-c">struct config {
+    int  timeout_ms;
+    char name[32];
+    struct rcu_head rcu;                       /* for kfree_rcu() */
+};
+static struct config __rcu *cur_cfg;
+static DEFINE_SPINLOCK(cfg_lock);              /* writers still exclude each other */
+
+/* reader: any context, including IRQ handlers */
+int get_timeout(void)
+{
+    int t;
+    rcu_read_lock();
+    t = rcu_dereference(cur_cfg)-&gt;timeout_ms;
+    rcu_read_unlock();
+    return t;
+}
+
+/* writer: process context */
+int set_timeout(int ms)
+{
+    struct config *new, *old;
+
+    new = kmalloc(sizeof(*new), GFP_KERNEL);
+    if (!new)
+        return -ENOMEM;
+    spin_lock(&amp;cfg_lock);
+    old = rcu_dereference_protected(cur_cfg, lockdep_is_held(&amp;cfg_lock));
+    *new = *old;                               /* 1. copy */
+    new-&gt;timeout_ms = ms;                      /*    update the copy */
+    rcu_assign_pointer(cur_cfg, new);          /* 2. publish */
+    spin_unlock(&amp;cfg_lock);
+    kfree_rcu(old, rcu);                       /* 3. free after a grace period, without blocking */
+    return 0;
+}</code></pre>
+<p>(Kernel code; not built here, as the test machine has no kernel headers. The userspace version below was built and run.)</p>
+<table>
+<thead><tr><th>Call</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>rcu_read_lock()</code> / <code>rcu_read_unlock()</code></td><td>Mark a read-side critical section. In a non-preemptible kernel this compiles to nothing at all; with preemption it's a per-task counter. No shared writes, no atomics.</td></tr>
+<tr><td><code>rcu_dereference(p)</code></td><td>Load an RCU-protected pointer safely (stops the compiler re-reading or splitting the load)</td></tr>
+<tr><td><code>rcu_assign_pointer(p, v)</code></td><td>Publish with release ordering, so the object's contents are visible first</td></tr>
+<tr><td><code>synchronize_rcu()</code></td><td>Block until a grace period has passed. Process context only; can take milliseconds.</td></tr>
+<tr><td><code>call_rcu()</code> / <code>kfree_rcu()</code></td><td>Queue a callback or a free to run after a grace period, without blocking the caller</td></tr>
+</tbody>
+</table>
+<p>Note the spinlock: RCU makes readers lock-free, but <strong>writers still need to coordinate with each other</strong>, usually with an ordinary lock.</p>
+
+<h2 id="how-the-kernel-knows-readers-are-done">How the kernel knows readers are done</h2>
+<p>This is the clever part. A reader in a classic RCU read-side section isn't allowed to block or be scheduled away. So once <em>every CPU</em> has passed through a <strong>quiescent state</strong> (a context switch, a return to user space, running the idle loop), any reader that existed at publish time must have finished. The kernel tracks those per-CPU events and declares the grace period over when all CPUs have reported one. Readers don't record anything; the scheduler's normal activity is the evidence.</p>
+<p>That's why readers are so cheap and why <code>synchronize_rcu()</code> is slow: it waits for every CPU to context-switch. Preemptible kernels use a slightly different scheme with a per-task nesting counter, and <strong>SRCU</strong> exists for readers that must sleep.</p>
+
+<h2 id="measured-rcu-vs-rwlock-in-user-space">Measured: RCU vs rwlock in user space</h2>
+<p>The <a href="https://liburcu.org/">liburcu</a> library implements RCU for user-space programs with the same API names. This test runs two reader threads that check a shared config's invariant as fast as they can, while a writer replaces the config about every millisecond. It runs once with RCU and once with a <code>pthread_rwlock</code>:</p>
+<pre><code class="language-c">/* rcu.c: readers vs a writer, userspace RCU (liburcu) vs pthread rwlock.
+   gcc -O2 -pthread rcu.c -o rcu -lurcu */
+#include &lt;urcu.h&gt;                 /* rcu_read_lock, rcu_dereference, synchronize_rcu */
+#include &lt;pthread.h&gt;
+#include &lt;stdatomic.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;unistd.h&gt;
+
+struct config { long version; long check; };       /* invariant: check == version * 2 */
+
+static struct config *cfg;                          /* shared pointer */
+static pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+static atomic_int stop, mode;                        /* mode 0 = RCU, 1 = rwlock */
+static atomic_long reads, torn, updates;
+
+static void *reader(void *arg)
+{
+    rcu_register_thread();
+    long n = 0, bad = 0;
+    while (!atomic_load(&amp;stop)) {
+        if (atomic_load(&amp;mode) == 0) {
+            rcu_read_lock();                         /* costs almost nothing */
+            struct config *c = rcu_dereference(cfg);
+            if (c-&gt;check != c-&gt;version * 2) bad++;
+            rcu_read_unlock();
+        } else {
+            pthread_rwlock_rdlock(&amp;rw);              /* atomic RMW on a shared line */
+            if (cfg-&gt;check != cfg-&gt;version * 2) bad++;
+            pthread_rwlock_unlock(&amp;rw);
+        }
+        n++;
+    }
+    atomic_fetch_add(&amp;reads, n); atomic_fetch_add(&amp;torn, bad);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+static void *writer(void *arg)
+{
+    for (long v = 1; !atomic_load(&amp;stop); v++) {
+        struct config *nc = malloc(sizeof *nc);     /* 1. copy and update privately */
+        nc-&gt;version = v; nc-&gt;check = v * 2;
+        if (atomic_load(&amp;mode) == 0) {
+            struct config *old = cfg;
+            rcu_assign_pointer(cfg, nc);             /* 2. publish with one pointer store */
+            synchronize_rcu();                       /* 3. wait for readers that might see old */
+            free(old);                               /* 4. now nobody can be using it */
+        } else {
+            pthread_rwlock_wrlock(&amp;rw);
+            struct config *old = cfg; cfg = nc;
+            pthread_rwlock_unlock(&amp;rw);
+            free(old);
+        }
+        atomic_fetch_add(&amp;updates, 1);
+        usleep(1000);
+    }
+    return NULL;
+}
+
+int main(void)
+{
+    for (int m = 0; m &lt; 2; m++) {
+        atomic_store(&amp;mode, m); atomic_store(&amp;stop, 0);
+        atomic_store(&amp;reads, 0); atomic_store(&amp;torn, 0); atomic_store(&amp;updates, 0);
+        cfg = calloc(1, sizeof *cfg);
+        pthread_t r[2], w;
+        for (int i = 0; i &lt; 2; i++) pthread_create(&amp;r[i], NULL, reader, NULL);
+        pthread_create(&amp;w, NULL, writer, NULL);
+        sleep(2); atomic_store(&amp;stop, 1);
+        for (int i = 0; i &lt; 2; i++) pthread_join(r[i], NULL);
+        pthread_join(w, NULL);
+        printf("%-7s reads: %6.1f M/s   updates: %ld   torn reads: %ld\n",
+               m ? "rwlock" : "RCU", atomic_load(&amp;reads) / 2.0 / 1e6, atomic_load(&amp;updates), atomic_load(&amp;torn));
+        free(cfg);
+    }
+    return 0;
+}</code></pre>
+<p>Real output, two runs, on a 2-vCPU virtual machine (liburcu 0.14, GCC 13):</p>
+<pre><code class="language-bash">$ ./rcu &amp;&amp; ./rcu
+RCU     reads:  131.7 M/s   updates: 366   torn reads: 0
+rwlock  reads:   11.8 M/s   updates: 1794   torn reads: 0
+RCU     reads:  143.4 M/s   updates: 354   torn reads: 0
+rwlock  reads:   10.0 M/s   updates: 1798   torn reads: 0</code></pre>
+<p>Read the numbers in both directions:</p>
+<ul>
+<li><strong>Readers: 11 to 14 times faster</strong> with RCU, and no reader ever saw a half-updated config. The rwlock readers spend most of their time bouncing the lock's cache line between the two CPUs.</li>
+<li><strong>Writers: about 5 times slower.</strong> In 2 seconds the RCU writer managed about 360 updates against about 1,800, because each <code>synchronize_rcu()</code> waited roughly 4 ms for a grace period on top of the 1 ms sleep. Using a deferred free (<code>call_rcu</code> in liburcu, <code>kfree_rcu</code> in the kernel) removes that wait from the writer.</li>
+</ul>
+<p>That trade, cheap reads and expensive writes, is the whole design. RCU is for data that is read far more than it's written.</p>
+
+<h2 id="rcu-protected-lists">RCU-protected lists</h2>
+<p>The most common use in the kernel is linked lists that are searched constantly and modified rarely:</p>
+<pre><code class="language-c">/* reader */
+rcu_read_lock();
+list_for_each_entry_rcu(e, &amp;dev_list, node)
+    if (e-&gt;id == id) { found = e-&gt;value; break; }
+rcu_read_unlock();
+
+/* writer (holding the list's spinlock) */
+list_add_rcu(&amp;new-&gt;node, &amp;dev_list);           /* publish */
+list_del_rcu(&amp;old-&gt;node);                      /* unlink: readers may still be on it */
+kfree_rcu(old, rcu);                           /* free after the grace period */</code></pre>
+<p><code>list_del_rcu()</code> deliberately leaves the removed node's <code>next</code> pointer intact, so a reader standing on it can still walk forward. Only after the grace period is the memory reused.</p>
+
+<h2 id="rules-that-keep-rcu-correct">Rules that keep RCU correct</h2>
+<ul>
+<li><strong>Don't block inside <code>rcu_read_lock()</code></strong> (no mutexes, no sleeping allocations). Use SRCU if readers must sleep.</li>
+<li><strong>Don't use the pointer after <code>rcu_read_unlock()</code></strong>. If you need the object longer, take a reference count inside the section.</li>
+<li><strong>Always use the accessors</strong>: <code>rcu_dereference()</code> to read, <code>rcu_assign_pointer()</code> to publish. Sparse and lockdep (<code>CONFIG_PROVE_RCU</code>) catch plain accesses to <code>__rcu</code> pointers.</li>
+<li><strong>Never call <code>synchronize_rcu()</code> from atomic context</strong>; use <code>call_rcu()</code>/<code>kfree_rcu()</code> instead.</li>
+<li><strong>Readers see old data for a while.</strong> That's fine for routing tables and config; it's not fine where every reader must see the latest write immediately.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>RCU makes readers nearly free: they take no lock and write no shared memory. Writers copy, publish with a single pointer store, and wait for a grace period (until every CPU has passed a quiescent state) before freeing the old version. Measured in user space, RCU readers ran 11 to 14 times faster than with a reader-writer lock, with no torn reads, while each synchronous update cost a few milliseconds. Use it for data that's read constantly and changed rarely.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-timers-hrtimers-timerfd.html"><small>Previous in Linux systems</small><span>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

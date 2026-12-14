@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undefined Behavior in C: When the Optimizer Deletes Your Check | LowLevel Labs</title>
+<meta name="description" content="What undefined behavior really means, why the compiler is allowed to assume it never happens, and real GCC output showing a NULL check deleted, an overflow test folded to 0 and a loop running past INT_MAX. Plus the common UB traps in embedded and kernel code and how to catch them with UBSan.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/c-undefined-behavior-embedded.html">
+<meta property="og:title" content="Undefined Behavior in C: When the Optimizer Deletes Your Check"><meta property="og:description" content="What undefined behavior really means, why the compiler is allowed to assume it never happens, and real GCC output showing a NULL check deleted, an overflow test folded to 0 and a loop running past INT_MAX. Plus the common UB traps in embedded and kernel code and how to catch them with UBSan.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/c-undefined-behavior-embedded.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/c-undefined-behavior-embedded.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/c-undefined-behavior-embedded.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Undefined Behavior in C: When the Optimizer Deletes Your Check", "description": "What undefined behavior really means, why the compiler is allowed to assume it never happens, and real GCC output showing a NULL check deleted, an overflow test folded to 0 and a loop running past INT_MAX. Plus the common UB traps in embedded and kernel code and how to catch them with UBSan.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>Undefined Behavior in C: When the Optimizer Deletes Your Check</h1>
+<p class="lede">A driver checks a pointer for NULL, and the check vanishes from the binary. A loop is supposed to stop at INT_MAX, and runs on. The compiler isn't broken: the code broke a rule of the C language, and the optimizer used that broken rule as a promise. This is undefined behavior, and it's one of the most expensive bugs in low-level code.</p>
+<div class="byline"><span>13 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/c-undefined-behavior-embedded.png" width="1600" height="840" alt="Cover diagram: Undefined Behavior in C: When the Optimizer Deletes Your Check" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-undefined-actually-means">What &quot;undefined&quot; actually means</a></li><li><a href="#the-experiment">The experiment</a></li><li><a href="#catching-it-ubsan">Catching it: UBSan</a></li><li><a href="#ub-traps-common-in-embedded-and-kernel-code">UB traps common in embedded and kernel code</a></li><li><a href="#a-defensive-build">A defensive build</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-undefined-actually-means">What "undefined" actually means</h2>
+<p>The C standard sorts questionable code into three bins:</p>
+<table>
+<thead><tr><th>Category</th><th>Meaning</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>Implementation-defined</td><td>Each compiler picks a behaviour and documents it</td><td><code>sizeof(long)</code>, right shift of a negative number</td></tr>
+<tr><td>Unspecified</td><td>One of several outcomes; no need to document which</td><td>Evaluation order of function arguments</td></tr>
+<tr><td><strong>Undefined</strong></td><td>No requirements at all</td><td>Signed overflow, NULL dereference, out-of-bounds access, shifting by ≥ the type's width</td></tr>
+</tbody>
+</table>
+<p>"No requirements" is the key phrase. It doesn't mean "does whatever the hardware does". It means the compiler may assume <strong>the situation never happens</strong>, and optimize the rest of the program on that assumption. Since a correct program never triggers UB, any code that could only matter if UB happened is dead code, and dead code gets deleted.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Optimizer reasoning: d->irq is read, so d cannot be NULL, so the later if (!d) check is always false and is removed">
+<g transform="translate(20,20)">
+<rect class="b" x="0" y="0" width="190" height="64" rx="8"/><text class="m s" x="14" y="26">int irq = d-&gt;irq;</text><text class="s" x="14" y="48">dereference</text>
+<rect class="cu" x="230" y="0" width="200" height="64" rx="8"/><text class="s" x="244" y="26">"If d were NULL, that</text><text class="s" x="244" y="46">was UB, so d != NULL"</text>
+<rect class="wn" x="470" y="0" width="190" height="64" rx="8"/><text class="m s" x="484" y="26">if (!d) return -1;</text><text class="s" x="484" y="48">always false: delete</text>
+<path class="ln" d="M190 32h38M430 32h38"/>
+<rect class="b" x="0" y="120" width="660" height="70" rx="8"/><text class="h" x="14" y="146">The result at -O2</text><text class="m s" x="14" y="172">get_irq:  mov (%rdi),%eax ; ret       ← no NULL test left</text>
+</g>
+</svg><figcaption>The optimizer isn't guessing. It follows the rules: a dereference is a promise that the pointer is valid, and it uses that promise everywhere downstream.</figcaption></figure>
+
+<h2 id="the-experiment">The experiment</h2>
+<p>Four small functions, each with a classic UB pattern. <code>noipa</code> stops GCC from seeing the arguments at the call site, so each function is compiled on its own merits.</p>
+<pre><code class="language-c">#include &lt;limits.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+
+/* 1: overflow check that relies on signed wrap-around */
+__attribute__((noipa)) int will_overflow(int x) { return x + 1 &lt; x; }
+
+/* 2: dereference before the NULL check */
+struct dev { int irq; };
+__attribute__((noipa)) int get_irq(struct dev *d)
+{
+    int irq = d-&gt;irq;            /* UB if d == NULL ... */
+    if (!d)                      /* ... so the compiler may delete this */
+        return -1;
+    return irq;
+}
+
+/* 3: shifting by the width of the type */
+__attribute__((noipa)) unsigned mask(unsigned bits) { return (1u &lt;&lt; bits) - 1; }
+
+/* 4: loop with signed counter that "can't" overflow */
+__attribute__((noipa)) int count_up(int start)
+{
+    int n = 0;
+    for (int i = start; i &gt; 0 &amp;&amp; n &lt; 5; i++) n++;
+    return n;
+}
+
+int main(void)
+{
+    printf("will_overflow(INT_MAX) = %d\n", will_overflow(INT_MAX));
+    printf("mask(32)               = 0x%x\n", mask(32));
+    printf("count_up(INT_MAX - 2)  = %d\n", count_up(INT_MAX - 2));
+    return 0;
+}</code></pre>
+<p>Real output, GCC 13 on x86-64:</p>
+<pre><code class="language-bash">== gcc -O0
+will_overflow(INT_MAX) = 0
+mask(32)               = 0x0
+count_up(INT_MAX - 2)  = 3
+== gcc -O2
+will_overflow(INT_MAX) = 0
+mask(32)               = 0x0
+count_up(INT_MAX - 2)  = 5
+== gcc -O2 -fwrapv
+will_overflow(INT_MAX) = 1
+mask(32)               = 0x0
+count_up(INT_MAX - 2)  = 3</code></pre>
+<h3>1. The overflow check that's always false</h3>
+<p>The programmer expects <code>INT_MAX + 1</code> to wrap to <code>INT_MIN</code>, which is less than <code>x</code>, giving 1. But signed overflow is UB, so mathematically <code>x + 1 &lt; x</code> can never be true, and GCC folds it to a constant, <em>even at <code>-O0</code></em> here:</p>
+<pre><code class="language-asm">will_overflow:
+    xor    %eax,%eax       # return 0, the comparison is gone
+    ret</code></pre>
+<p>The correct way to ask "would this overflow?" never performs the overflowing operation:</p>
+<pre><code class="language-c">if (x &gt; INT_MAX - 1) { /* would overflow */ }
+/* or, with GCC/Clang, checked arithmetic: */
+int r;
+if (__builtin_add_overflow(x, 1, &amp;r)) { /* overflowed, r holds the wrapped value */ }</code></pre>
+<h3>2. The NULL check that disappears</h3>
+<p>This is the pattern from the diagram, and it's not hypothetical. In 2009 a Linux TUN driver bug had exactly this shape: a pointer was dereferenced, then checked for NULL, the check was optimized away, and the result was an exploitable kernel hole. Since then the kernel builds with <code>-fno-delete-null-pointer-checks</code>. The <code>-O2</code> code:</p>
+<pre><code class="language-asm">get_irq:
+    mov    (%rdi),%eax     # load d-&gt;irq, no test of d at all
+    ret</code></pre>
+<p>The real fix is to check <em>before</em> using the pointer. The flag is a safety net, not a licence.</p>
+
+<h3>3. The shift that depends on the CPU</h3>
+<p><code>1u &lt;&lt; 32</code> on a 32-bit type is UB. Many programmers expect 0 (so the mask would be <code>0xFFFFFFFF</code>). On x86 the <code>shl</code> instruction uses only the low 5 bits of the count, so it computes <code>1 &lt;&lt; 0 = 1</code>, and the result is <code>1 - 1 = 0</code>: an empty mask instead of a full one. Other CPUs mask the count differently, so the same source gives different answers on different targets. This is a frequent bug in register-field helpers; write <code>bits &gt;= 32 ? ~0u : (1u &lt;&lt; bits) - 1</code>, or use a 64-bit intermediate.</p>
+
+<h3>4. The loop that runs past INT_MAX</h3>
+<p>Starting at <code>INT_MAX - 2</code>, the loop should run 3 times: after that <code>i</code> would overflow, and if it wrapped negative, <code>i &gt; 0</code> would stop the loop. At <code>-O0</code> that's what happens. At <code>-O2</code>, GCC reasons that <code>i</code> starts positive and only increments, and since overflow can't happen, <code>i &gt; 0</code> is always true. It deletes the test, and the loop runs until <code>n &lt; 5</code> stops it: <strong>5 iterations</strong>, two of them with an <code>i</code> that can't exist.</p>
+<p><code>-fwrapv</code> tells GCC that signed overflow wraps, which brings back the "expected" answers (<code>1</code> and <code>3</code>). It's a valid choice for a project, but it hides bugs rather than fixing them, and it makes some loops slower.</p>
+
+<h2 id="catching-it-ubsan">Catching it: UBSan</h2>
+<p>The undefined behaviour sanitizer instruments the code and reports UB as it happens:</p>
+<pre><code class="language-bash">$ gcc -O2 -fsanitize=undefined ub.c -o ub_san &amp;&amp; ./ub_san
+ub.c:6:60: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+ub.c:19:66: runtime error: shift exponent 32 is too large for 32-bit type 'unsigned int'
+ub.c:25:42: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+will_overflow(INT_MAX) = 1
+mask(32)               = 0x0
+count_up(INT_MAX - 2)  = 3</code></pre>
+<p>All three runtime UBs found, with file and line. (The NULL case isn't reported because <code>get_irq</code> was never called with NULL; a sanitizer only sees what actually runs, so it needs tests that reach the bad paths.)</p>
+<p>For firmware that can't run a sanitizer runtime, <code>-fsanitize=undefined -fsanitize-trap=undefined</code> turns every check into a trap instruction, with no library needed. Run your logic in host-side unit tests with full UBSan and AddressSanitizer as well.</p>
+
+<h2 id="ub-traps-common-in-embedded-and-kernel-code">UB traps common in embedded and kernel code</h2>
+<table>
+<thead><tr><th>Pattern</th><th>Why it's UB</th><th>Safe version</th></tr></thead>
+<tbody>
+<tr><td><code>*(uint32_t *)&amp;buf[1]</code></td><td>Misaligned access, and breaks strict aliasing</td><td><code>memcpy(&amp;v, &amp;buf[1], 4)</code>: compiles to a single load where allowed</td></tr>
+<tr><td><code>float f; *(uint32_t *)&amp;f</code></td><td>Strict aliasing: accessing an object through an incompatible type</td><td><code>memcpy</code>, or a union (allowed in C)</td></tr>
+<tr><td><code>uint16_t a = 0xFFFF; a * a</code></td><td>Both promote to <code>int</code>, and 65535² overflows a 32-bit <code>int</code></td><td><code>(uint32_t)a * a</code></td></tr>
+<tr><td><code>1 &lt;&lt; 31</code></td><td>Shifts into the sign bit of an <code>int</code></td><td><code>1u &lt;&lt; 31</code>, or <code>BIT(31)</code> defined as unsigned</td></tr>
+<tr><td>Reading an uninitialized local</td><td>Value is indeterminate</td><td>Initialize; enable <code>-Wall -Wextra</code></td></tr>
+<tr><td><code>buf[len]</code> with <code>len == sizeof buf</code></td><td>Out-of-bounds; the compiler may assume the index is in range</td><td>Check bounds before indexing</td></tr>
+<tr><td>Data race on a plain variable shared with an ISR or thread</td><td>Concurrent unsynchronized access is UB in C11</td><td><code>_Atomic</code>, or <code>volatile</code> plus disabling interrupts (see <a href="c-volatile-memory-mapped-io.html">volatile</a>)</td></tr>
+</tbody>
+</table>
+<p>The integer-promotion row surprises people most: <code>uint16_t</code> and <code>uint8_t</code> are promoted to <em>signed</em> <code>int</code> before arithmetic, so multiplying two small unsigned values can be signed overflow. See <a href="c-bit-manipulation-registers.html">bit manipulation</a> for the register-access side of this.</p>
+
+<h2 id="a-defensive-build">A defensive build</h2>
+<pre><code class="language-bash"># development and CI
+CFLAGS="-O2 -g -Wall -Wextra -Wshadow -Wconversion -fsanitize=undefined,address"
+# firmware without a runtime: trap on UB instead
+CFLAGS_FW="-O2 -fsanitize=undefined -fsanitize-trap=undefined"
+# behaviour the Linux kernel opts into (choose deliberately)
+CFLAGS_KERNEL_LIKE="-fno-strict-aliasing -fno-delete-null-pointer-checks -fwrapv"</code></pre>
+<p>Linux enables all three of those last flags (it uses <code>-fno-strict-overflow</code>, which today means the same as <code>-fwrapv</code>), trading a little speed for predictability in a huge, old codebase. A new project is usually better served by fixing the code and keeping the sanitizers on in tests.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Undefined behavior isn't "whatever the CPU does": it's a promise to the compiler that the situation never happens, and the optimizer builds on that promise. Measured here, GCC deleted a NULL check, folded an overflow test to <code>0</code> and let a loop run past <code>INT_MAX</code>. Write checks that never perform the bad operation, use <code>memcpy</code> for type punning and unaligned data, and run UBSan in your tests.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="c-struct-padding-alignment-endianness.html"><small>Previous in C for embedded</small><span>Struct Padding, Alignment and Endianness in C</span></a><a class="pn next" href="lock-free-spsc-ring-buffer.html"><small>Next in C for embedded</small><span>A Lock-Free Ring Buffer in C: One Producer, One Consumer</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

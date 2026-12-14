@@ -1,0 +1,156 @@
+<!--meta
+title: Fixed-Point Arithmetic: Q15 and Q16.16 for Microcontrollers
+description: How to do fractional math with plain integers on MCUs without an FPU: Q format, converting, multiplying with rounding, saturation, Q16.16 multiply and divide, and a measured 8-tap FIR filter within 0.8 LSB of double precision. With the Cortex-M4 code it compiles to.
+topic: firmware
+date: 2026-12-14
+read: 12 min read
+order: 90
+lede: Your sensor gives you 0.7, your filter coefficient is -0.3, and your Cortex-M0 has no floating-point unit. Every float multiply becomes a library call. Fixed-point math does the same job with ordinary integer instructions, once you learn where the binary point lives and the three ways it can go wrong.
+-->
+<h2>The idea: integers with an invisible scale</h2>
+<p>A fixed-point number is an integer with an <strong>agreed scale factor</strong>. In <strong>Q15</strong>, a 16-bit signed integer represents its value divided by 2<sup>15</sup> = 32768:</p>
+<ul>
+<li><code>16384</code> means 16384 / 32768 = <strong>0.5</strong></li>
+<li><code>-32768</code> means <strong>-1.0</strong></li>
+<li><code>32767</code> means <strong>0.999969…</strong> (Q15 can't represent +1.0 exactly)</li>
+</ul>
+<p>The CPU never knows about the scale. It just adds and multiplies integers; you keep track of where the binary point is. The name <strong>Qm.n</strong> says how many bits sit on each side of it: Q15 is Q0.15 (only a sign bit and 15 fraction bits), Q16.16 has 16 integer bits and 16 fraction bits in an <code>int32_t</code>.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Q15 layout: one sign bit and fifteen fraction bits, range -1 to just under 1, resolution 1/32768; Q16.16 layout: sixteen integer bits and sixteen fraction bits, range about ±32768, resolution 1/65536">
+<text class="h" x="20" y="24">Q15 in an int16_t</text>
+<g transform="translate(20,34)">
+<rect class="cu" x="0" y="0" width="40" height="40" rx="4"/><text class="m s" x="14" y="26">S</text>
+<rect class="sg" x="44" y="0" width="420" height="40" rx="4"/><text class="m s" x="56" y="26">.  15 fraction bits</text>
+<text class="s" x="480" y="18">range [-1, 1)</text><text class="s" x="480" y="36">step 1/32768 ≈ 3.05e-5</text>
+</g>
+<text class="h" x="20" y="118">Q16.16 in an int32_t</text>
+<g transform="translate(20,128)">
+<rect class="b" x="0" y="0" width="230" height="40" rx="4"/><text class="m s" x="12" y="26">S + 15 integer bits</text>
+<rect class="sg" x="234" y="0" width="230" height="40" rx="4"/><text class="m s" x="246" y="26">.  16 fraction bits</text>
+<text class="s" x="480" y="18">range ≈ ±32768</text><text class="s" x="480" y="36">step 1/65536 ≈ 1.53e-5</text>
+</g>
+<text class="s" x="20" y="206">Value = integer ÷ 2^(fraction bits). The binary point is a convention, not hardware.</text>
+</svg><figcaption>Choose the format by the range you need (integer bits) and the precision you need (fraction bits). Both come out of the same word.</figcaption></figure>
+
+<h2>Converting</h2>
+```c
+typedef int16_t q15_t;
+typedef int32_t q16_t;
+
+static q15_t q15_from(float f) { return (q15_t)lrintf(f * 32768.0f); }  /* round, don't truncate */
+static float q15_to(q15_t q)   { return q / 32768.0f; }
+#define Q16(x) ((q16_t)lrint((x) * 65536.0))                            /* for constants */
+```
+<p>On the target you usually convert only constants, at compile time, and sensor data arrives already as integers: a 12-bit ADC value shifted left by 3 is a Q15 number.</p>
+
+<h2>Add and subtract: same scale, watch the range</h2>
+<p>Two Q15 numbers have the same scale, so plain integer addition works. The danger is <strong>overflow</strong>: 0.7 + 0.7 = 1.4 doesn't fit in [-1, 1). Integer overflow wraps around, which in signal processing means a full-scale positive value suddenly becomes negative, an audible click or a control-loop kick. The fix is <strong>saturation</strong>: clamp to the largest value instead.</p>
+```c
+static q15_t q15_add_sat(q15_t a, q15_t b)
+{
+    int32_t s = (int32_t)a + b;                         /* compute in a wider type */
+    return s > INT16_MAX ? INT16_MAX : s < INT16_MIN ? INT16_MIN : (q15_t)s;
+}
+```
+
+<h2>Multiply: the scale doubles</h2>
+<p>Multiplying two Q15 numbers multiplies the scales too: the 32-bit product is in <strong>Q30</strong>. Shift right by 15 to get back to Q15.</p>
+```c
+static q15_t q15_mul_trunc(q15_t a, q15_t b) { return (q15_t)(((int32_t)a * b) >> 15); }
+
+static q15_t q15_mul(q15_t a, q15_t b)                 /* rounded and saturated */
+{
+    int32_t p = ((int32_t)a * b + (1 << 14)) >> 15;    /* add half an LSB, then shift */
+    if (p > INT16_MAX) p = INT16_MAX;                  /* only -1 * -1 overflows */
+    return (q15_t)p;
+}
+```
+<p>Two refinements, both measurable:</p>
+<ul>
+<li><strong>Rounding</strong>: a plain shift always rounds toward minus infinity, giving an error of up to almost 1 LSB with a bias. Adding half an LSB (<code>1 &lt;&lt; 14</code>) before shifting rounds to nearest: error at most 0.5 LSB, no bias.</li>
+<li><strong>The one overflow</strong>: -1 × -1 = +1, which Q15 can't hold. It's the only product that overflows, so it needs one clamp.</li>
+</ul>
+
+<h2>Measured</h2>
+```c
+/* fixq.c: Q15 and Q16.16 arithmetic vs float.  gcc -O2 fixq.c -o fixq -lm  (excerpt of main) */
+q15_t a = q15_from(0.7f), b = q15_from(-0.3f);
+printf("0.7 as Q15 = %d (0x%04x)  back = %.6f\n", a, (uint16_t)a, q15_to(a));
+printf("0.7 * -0.3: float %.6f  trunc %.6f  rounded %.6f\n", 0.7f * -0.3f,
+       q15_to(q15_mul_trunc(a, b)), q15_to(q15_mul(a, b)));
+printf("-1 * -1   : naive %d  saturated %d\n", q15_mul_trunc(INT16_MIN, INT16_MIN), q15_mul(INT16_MIN, INT16_MIN));
+printf("0.7 + 0.7 : wrapped %.6f  saturated %.6f\n", q15_to((q15_t)(a + a)), q15_to(q15_add_sat(a, a)));
+/* ...then a sweep over ~47 million input pairs comparing each multiply with the exact product */
+```
+<p>Real output:</p>
+```bash
+$ ./fixq
+0.7 as Q15 = 22938 (0x599a)  back = 0.700012
+0.7 * -0.3: float -0.210000  trunc -0.210022  rounded -0.209991
+-1 * -1   : naive -32768  saturated 32767
+0.7 + 0.7 : wrapped -0.599976  saturated 0.999969
+max |error| Q15 mul: truncating 3.05e-05 (1.00 LSB), rounding 1.53e-05 (0.50 LSB)
+Q16.16: 3.75*1.25 = 4.687500  3.75/1.25 = 3.000000  resolution 0.0000153
+8-tap FIR, 1000 samples: worst error vs double = 2.4e-05 (0.80 LSB)
+```
+<p>Every rule above shows up in the numbers:</p>
+<ul>
+<li>0.7 isn't exactly representable; the nearest Q15 value is off by 0.000012, less than half an LSB.</li>
+<li>Rounding halved the worst-case multiply error, from just under 1 LSB to 0.5 LSB.</li>
+<li>Without saturation, -1 × -1 came out as <strong>-1</strong>, and 0.7 + 0.7 as <strong>-0.6</strong>: wrong sign, not just wrong value.</li>
+</ul>
+
+<h2>Q16.16: when you need integer range</h2>
+<p>Q15 is ideal for audio and filter coefficients, which live in [-1, 1). For values like a temperature in °C, a PID gain of 3.75, or a position in millimetres, Q16.16 gives range and precision together. Multiply and divide need a 64-bit intermediate:</p>
+```c
+static q16_t q16_mul(q16_t a, q16_t b) { return (q16_t)(((int64_t)a * b + (1 << 15)) >> 16); }
+static q16_t q16_div(q16_t a, q16_t b) { return (q16_t)(((int64_t)a << 16) / b); }
+```
+<p>The output above shows both exact: 3.75 × 1.25 = 4.6875 and 3.75 ÷ 1.25 = 3. Division by a variable stays expensive on small cores (Cortex-M0 has no divide instruction), so precompute reciprocals where you can.</p>
+
+<h2>A filter: accumulate wide, round once</h2>
+<p>An FIR filter is a sum of products. The key technique is to <strong>keep the sum in the wide Q30 format</strong> and round only once at the end, instead of rounding each product:</p>
+```c
+q15_t h = q15_from(0.125f), x[8];                      /* 8-tap moving average */
+int32_t acc = 0;
+for (int k = 0; k < 8; k++)
+    acc += (int32_t)x[k] * h;                          /* Q15 x Q15 = Q30, summed in 32 bits */
+q15_t y = (q15_t)((acc + (1 << 14)) >> 15);            /* one rounding at the end */
+```
+<p>Over 1000 samples of a 0.9-amplitude sine, the worst error against a double-precision filter was <strong>0.8 LSB</strong>, about 0.000024. Eight taps of Q30 can't overflow 32 bits here because the coefficients sum to 1; for long filters with large gains, DSPs and Cortex-M4 provide 64-bit accumulators (<code>SMLALD</code>) and "guard bits" for exactly this.</p>
+
+<h2>What it compiles to on a Cortex-M</h2>
+<p>The rounded, saturated Q15 multiply, compiled with <code>clang --target=thumbv7em-none-eabi -mcpu=cortex-m4 -O2</code>:</p>
+```asm
+q15_mul:
+    mov.w   r2, #16384          @ the rounding constant, 1 << 14
+    smlabb  r0, r1, r0, r2      @ r0 = (int16)r1 * (int16)r0 + r2, one instruction
+    asrs    r1, r0, #15         @ back to Q15
+    movw    r2, #32767
+    cmp     r1, r2              @ saturate the -1 * -1 case
+    it      lt
+    asrlt   r2, r0, #15
+    sxth    r0, r2
+    bx      lr
+```
+<p>The multiply-and-round is a single <code>SMLABB</code>, a 16×16 multiply-accumulate that takes one cycle on the M4. The same code built for a core without an FPU, or with <code>-mfloat-abi=soft</code>, turns a plain <code>float</code> multiply into a call:</p>
+```asm
+f_mul:
+    push    {r7, lr}
+    mov     r7, sp
+    bl      __aeabi_fmul        @ software floating point: tens of cycles
+    pop     {r7, pc}
+```
+<p>Cortex-M4F/M7 parts do have a single-precision FPU, and on those, plain <code>float</code> is often simpler and fast enough. Fixed point still wins when you have no FPU (M0, M0+, M3, many M23/M33 parts), when you need bit-exact results across platforms, or when SIMD instructions like <code>SMLAD</code> can do two Q15 multiplies per cycle (the basis of CMSIS-DSP's <code>arm_fir_q15</code>).</p>
+
+<h2>Rules of thumb</h2>
+<ul>
+<li><strong>Pick the format from the range</strong>, then check the precision is enough.</li>
+<li><strong>Widen before multiplying</strong>: cast to <code>int32_t</code> (or <code>int64_t</code> for Q16.16) before the <code>*</code>, not after.</li>
+<li><strong>Round once, late</strong>, and saturate wherever a result can leave the range.</li>
+<li><strong>Right shifts of negative numbers</strong> are implementation-defined in C (even C23, which requires two's complement, leaves this to the compiler); GCC, Clang and Arm's compilers all do arithmetic shifts, but document the assumption (see <a href="c-undefined-behavior-embedded.html">undefined behavior</a>).</li>
+<li><strong>Test against float on the host</strong>, like the sweep above, before trusting it on the target.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Fixed point is integer math with a scale you track yourself: Q15 for values in [-1, 1), Q16.16 when you need range too. Add with saturation, multiply in a wider type, round by adding half an LSB before shifting, and accumulate wide. Measured here, rounding cut the multiply error from 1 to 0.5 LSB, and an 8-tap filter stayed within 0.8 LSB of double precision, using a single-cycle <code>SMLABB</code> per tap on a Cortex-M4.</p></div>

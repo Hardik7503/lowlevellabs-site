@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+<defs>
+  <pattern id="g" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#18283d" stroke-width="1"/></pattern>
+  <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08a4b"/></marker>
+  <marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43c2b8"/></marker>
+  <marker id="am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9aa8ba"/></marker>
+  <style>
+    .t1{font:600 60px 'IBM Plex Sans Condensed';fill:#e9eef5;letter-spacing:-0.5px}
+    .t2{font:500 30px 'IBM Plex Sans Condensed';fill:#9aa8ba}
+    .chip{font:500 18px 'IBM Plex Mono';fill:#f08a4b}
+    .brand{font:600 22px 'IBM Plex Sans Condensed';fill:#e9eef5}
+    .l{font:500 17px 'IBM Plex Sans';fill:#e9eef5}
+    .s{font:400 14px 'IBM Plex Sans';fill:#9aa8ba}
+    .m{font:500 15px 'IBM Plex Mono';fill:#e9eef5}
+    .ms{font:400 13px 'IBM Plex Mono';fill:#9aa8ba}
+    .box{fill:#15253a;stroke:#34465d;stroke-width:1.5}
+    .cu{fill:#3a2416;stroke:#f08a4b;stroke-width:2}
+    .te{fill:#123331;stroke:#43c2b8;stroke-width:2}
+    .amb{fill:#352711;stroke:#f2b65a;stroke-width:2}
+    .lc{fill:none;stroke:#f08a4b;stroke-width:2.5}
+    .lt{fill:none;stroke:#43c2b8;stroke-width:2.5}
+    .lm{fill:none;stroke:#9aa8ba;stroke-width:1.8}
+    .dash{stroke-dasharray:7 6}
+    .tc{fill:#f08a4b} .tt{fill:#43c2b8} .ta{fill:#f2b65a}
+  </style>
+</defs>
+<rect width="1200" height="630" fill="#0f1b2d"/>
+<rect width="1200" height="630" fill="url(#g)"/>
+<rect x="0" y="0" width="1200" height="6" fill="#f08a4b"/>
+<text class="chip" x="64" y="88">FW  /  Embedded firmware</text>
+<text class="t1" x="64" y="168">Fixed-Point</text>
+<text class="t1" x="64" y="236">Arithmetic</text>
+<text class="t2" x="64" y="292">Q15 and Q16.16 for microcontrollers</text>
+<g transform="translate(64,548)">
+  <svg x="-6" y="-4" width="30" height="40" viewBox="20 10 60 80"><g transform="rotate(12 50 50)" fill="#f08a4b"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg>
+  <text class="brand" x="32" y="26">LowLevel <tspan fill="#f08a4b">Labs</tspan></text>
+  <text class="s" x="190" y="25">lowlevellabs.in</text>
+</g>
+<g transform="translate(600,46)">
+<text class="l" x="0" y="20">Q15 in an int16_t</text>
+<rect class="cu" x="0" y="34" width="50" height="44" rx="5"/><text class="m" x="18" y="62">S</text>
+<rect class="te" x="56" y="34" width="484" height="44" rx="5"/><text class="m" x="70" y="62">. 15 fraction bits    value = n / 32768</text>
+<rect class="box" x="0" y="110" width="540" height="96" rx="7"/>
+<text class="m" x="14" y="138">p = ((int32_t)a * b + (1 &lt;&lt; 14)) &gt;&gt; 15;</text>
+<text class="ms" x="14" y="164">multiply in Q30, round half an LSB, back to Q15</text>
+<text class="ms" x="14" y="188">Cortex-M4:  smlabb r0, r1, r0, r2   (1 cycle)</text>
+<rect class="box" x="0" y="236" width="540" height="114" rx="7"/><text class="m" x="14" y="262">measured</text><text class="ms" x="14" y="286">multiply error  truncate 1.00 LSB, round 0.50 LSB</text><text class="ms" x="14" y="308">-1 * -1         naive -32768, saturated 32767</text><text class="ms" x="14" y="330">8-tap FIR       0.80 LSB vs double</text>
+</g>
+</svg>

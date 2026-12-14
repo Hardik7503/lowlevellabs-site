@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GCC Inline Assembly: Constraints, Clobbers and Volatile | LowLevel Labs</title>
+<meta name="description" content="How to put assembly inside C with GCC&#x27;s extended asm: outputs, inputs and constraints, &quot;+r&quot; and &quot;=&amp;r&quot;, clobbers, volatile and the memory clobber, with working x86-64 examples (cpuid, rdtsc, add-with-carry) and Arm64 system-register access, plus the real compiler output.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/gcc-inline-assembly.html">
+<meta property="og:title" content="GCC Inline Assembly: Constraints, Clobbers and Volatile"><meta property="og:description" content="How to put assembly inside C with GCC&#x27;s extended asm: outputs, inputs and constraints, &quot;+r&quot; and &quot;=&amp;r&quot;, clobbers, volatile and the memory clobber, with working x86-64 examples (cpuid, rdtsc, add-with-carry) and Arm64 system-register access, plus the real compiler output.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/gcc-inline-assembly.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/gcc-inline-assembly.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/gcc-inline-assembly.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "GCC Inline Assembly: Constraints, Clobbers and Volatile", "description": "How to put assembly inside C with GCC's extended asm: outputs, inputs and constraints, \"+r\" and \"=&r\", clobbers, volatile and the memory clobber, with working x86-64 examples (cpuid, rdtsc, add-with-carry) and Arm64 system-register access, plus the real compiler output.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/asm.html">Assembly</a></div>
+<h1>GCC Inline Assembly: Constraints, Clobbers and Volatile</h1>
+<p class="lede">Sometimes C can't say what you need: read a CPU's cycle counter, mask interrupts, touch a system register. Inline assembly lets you drop in exactly those instructions. The hard part isn't the assembly. It's telling the compiler precisely what your instructions read, write and destroy, because it trusts you completely.</p>
+<div class="byline"><span>13 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/gcc-inline-assembly.png" width="1600" height="840" alt="Cover diagram: GCC Inline Assembly: Constraints, Clobbers and Volatile" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#why-the-compiler-needs-a-contract">Why the compiler needs a contract</a></li><li><a href="#constraints-telling-it-where-operands-live">Constraints: telling it where operands live</a></li><li><a href="#three-x86-64-examples">Three x86-64 examples</a></li><li><a href="#volatile-and-the-memory-clobber">volatile and the &quot;memory&quot; clobber</a></li><li><a href="#arm64-system-registers-and-interrupt-masking">Arm64: system registers and interrupt masking</a></li><li><a href="#common-mistakes">Common mistakes</a></li></ol></aside>
+<article class="prose">
+<h2 id="why-the-compiler-needs-a-contract">Why the compiler needs a contract</h2>
+<p>The compiler never looks inside your assembly. It treats the <code>asm</code> statement as a black box and decides register allocation, instruction order and what to keep in registers based only on what you <em>declare</em>. Declare too little and the optimizer will happily keep a stale value in a register you overwrote, or move your code somewhere it no longer works. That's why GCC's <strong>extended asm</strong> has four parts:</p>
+<pre><code class="language-c">__asm__ [volatile] ( "instructions"
+                     : outputs        /* what the asm writes      */
+                     : inputs         /* what the asm reads       */
+                     : clobbers );    /* what else it destroys    */</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Extended asm contract: the compiler places inputs in registers, runs the opaque asm text, takes outputs from registers, and assumes clobbered registers and memory changed">
+<g transform="translate(20,30)">
+<rect class="b" x="0" y="20" width="170" height="110" rx="8"/><text class="h" x="14" y="44">C variables</text><text class="m s" x="14" y="70">leaf, a, b</text><text class="s" x="14" y="96">compiler picks</text><text class="s" x="14" y="114">registers</text>
+<rect class="cu" x="220" y="0" width="220" height="150" rx="8"/><text class="h" x="234" y="26">asm black box</text><text class="m s" x="234" y="54">"addl %[b], %[a]</text><text class="m s" x="234" y="74"> setc %[c]"</text><text class="s" x="234" y="104">never inspected by</text><text class="s" x="234" y="122">the optimizer</text>
+<rect class="sg" x="490" y="20" width="170" height="110" rx="8"/><text class="h" x="504" y="44">outputs</text><text class="m s" x="504" y="70">a, carry</text><text class="s" x="504" y="96">read back from</text><text class="s" x="504" y="114">registers</text>
+<path class="ln" d="M170 75h48M440 75h48"/>
+<rect class="wn" x="220" y="160" width="220" height="34" rx="6"/><text class="s" x="232" y="182">clobbers: "cc", "memory"</text>
+</g>
+</svg><figcaption>The compiler sees only the operand lists. Everything it may assume about your asm comes from what you declared.</figcaption></figure>
+
+<h2 id="constraints-telling-it-where-operands-live">Constraints: telling it where operands live</h2>
+<p>Each operand is a <strong>constraint string</strong> plus a C expression in parentheses. The common ones:</p>
+<table>
+<thead><tr><th>Constraint</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>"r"</code></td><td>any general-purpose register</td></tr>
+<tr><td><code>"m"</code></td><td>a memory operand</td></tr>
+<tr><td><code>"i"</code> / <code>"n"</code></td><td>an immediate constant known at compile time</td></tr>
+<tr><td><code>"=r"</code></td><td>output only: the old value is not read</td></tr>
+<tr><td><code>"+r"</code></td><td>read <em>and</em> written: input and output in the same register</td></tr>
+<tr><td><code>"=&amp;r"</code></td><td>early-clobber output: written before all inputs are read, so it must not share a register with any input</td></tr>
+<tr><td><code>"a"</code>, <code>"b"</code>, <code>"c"</code>, <code>"d"</code></td><td>x86 only: exactly <code>eax</code>, <code>ebx</code>, <code>ecx</code>, <code>edx</code></td></tr>
+<tr><td><code>"q"</code></td><td>x86: a register with a byte form (needed for <code>setc</code>)</td></tr>
+<tr><td><code>"0"</code>, <code>"1"</code> …</td><td>same location as output number 0, 1 …</td></tr>
+</tbody>
+</table>
+<p>In the template, refer to operands by number (<code>%0</code>, <code>%1</code>) or, much more readably, by name: declare <code>[a] "+r"(a)</code> and write <code>%[a]</code>.</p>
+
+<h2 id="three-x86-64-examples">Three x86-64 examples</h2>
+<pre><code class="language-c">/* inl.c: GCC extended inline assembly on x86-64.  gcc -O2 inl.c -o inl */
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+
+static inline uint64_t rdtsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));      /* outputs in eax, edx */
+    return ((uint64_t)hi &lt;&lt; 32) | lo;
+}
+
+static inline void cpuid(uint32_t leaf, uint32_t r[4])
+{
+    __asm__ volatile("cpuid"
+                     : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(leaf), "c"(0));
+}
+
+static inline int add_carry(uint32_t a, uint32_t b, uint32_t *sum)
+{
+    uint8_t carry;
+    __asm__("addl %[b], %[a]\n\t"
+            "setc %[c]"
+            : [a] "+r"(a), [c] "=qm"(carry)              /* a is read AND written */
+            : [b] "r"(b)
+            : "cc");                                      /* flags are clobbered */
+    *sum = a;
+    return carry;
+}
+
+int main(void)
+{
+    uint32_t r[4]; char vendor[13];
+    cpuid(0, r);
+    memcpy(vendor, &amp;r[1], 4); memcpy(vendor + 4, &amp;r[3], 4); memcpy(vendor + 8, &amp;r[2], 4); vendor[12] = 0;
+    printf("cpuid vendor : %s, max leaf %u\n", vendor, r[0]);
+
+    uint32_t s; int c = add_carry(0xFFFFFFF0u, 0x20, &amp;s);
+    printf("add_carry    : sum=0x%08x carry=%d\n", s, c);
+
+    uint64_t t0 = rdtsc(), t1 = rdtsc();
+    printf("rdtsc        : back-to-back delta = %llu ticks\n", (unsigned long long)(t1 - t0));
+    return 0;
+}</code></pre>
+<p>Real output (Intel Xeon, virtual machine):</p>
+<pre><code class="language-bash">$ gcc -O2 -Wall inl.c -o inl &amp;&amp; ./inl
+cpuid vendor : GenuineIntel, max leaf 36
+add_carry    : sum=0x00000010 carry=1
+rdtsc        : back-to-back delta = 34 ticks</code></pre>
+<p>What each one teaches:</p>
+<ul>
+<li><strong><code>rdtsc</code></strong> always writes <code>edx:eax</code>, so the outputs use the fixed-register constraints <code>"=a"</code> and <code>"=d"</code>. It's <code>volatile</code> because it has no inputs: without it, GCC could decide two calls return the same value and merge them, and the delta would always be 0.</li>
+<li><strong><code>cpuid</code></strong> reads <code>eax</code> and <code>ecx</code> and writes all four. Forgetting <code>"=b"</code> would be a real bug: <code>ebx</code> is callee-saved, and the compiler might be keeping something there.</li>
+<li><strong><code>add_carry</code></strong> reads and writes <code>a</code> (<code>"+r"</code>) and changes the flags, so it lists <code>"cc"</code>. It has no side effects beyond its outputs, so it is <em>not</em> volatile: if the result were unused, GCC could delete it, which is exactly what you want.</li>
+</ul>
+<p>The compiler's view of <code>add_carry</code>: it chose the registers itself and inlined the code straight into <code>main</code>.</p>
+<pre><code class="language-asm">mov    $0x20,%ecx        # b, loaded into a register the compiler picked
+add    %ecx,%edx         # your "addl %[b], %[a]"
+setb   %cl               # your "setc" (setb is the same opcode)
+movzbl %cl,%ecx          # compiler widens carry for the return value</code></pre>
+<h2 id="volatile-and-the-memory-clobber">volatile and the "memory" clobber</h2>
+<p>These two are the most misunderstood parts, and they solve different problems:</p>
+<table>
+<thead><tr><th></th><th><code>volatile</code></th><th><code>"memory"</code> clobber</th></tr></thead>
+<tbody>
+<tr><td>Promises</td><td>The asm has side effects: never delete it, never merge two copies</td><td>The asm may read or write any memory</td></tr>
+<tr><td>Effect</td><td>Kept even if outputs are unused</td><td>Values cached in registers are written to memory before, and reloaded after</td></tr>
+<tr><td>Doesn't do</td><td>Stop the compiler moving other code around it</td><td>Order anything in hardware: it's a compiler barrier only</td></tr>
+</tbody>
+</table>
+<p>The classic compiler barrier is just an empty asm with a memory clobber:</p>
+<pre><code class="language-c">#define barrier() __asm__ volatile("" ::: "memory")   /* Linux's barrier() */</code></pre>
+<p>It emits no instruction at all. It only stops the compiler from moving memory accesses across it, which is enough on a single core but not between cores: for that you also need a CPU barrier (see <a href="memory-ordering-barriers-atomics.html">memory ordering</a>).</p>
+
+<h2 id="arm64-system-registers-and-interrupt-masking">Arm64: system registers and interrupt masking</h2>
+<p>On Arm, inline assembly is mostly about instructions C can't express: <code>mrs</code>/<code>msr</code> for system registers, <code>isb</code>, <code>dmb</code>, <code>wfi</code>. A common embedded pattern, timing a register write with interrupts masked:</p>
+<pre><code class="language-c">#include &lt;stdint.h&gt;
+
+static inline uint64_t read_cntvct(void)
+{
+    uint64_t v;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+    return v;
+}
+static inline void irq_disable(void) { __asm__ volatile("msr daifset, #2" ::: "memory"); }
+static inline void irq_enable(void)  { __asm__ volatile("msr daifclr, #2" ::: "memory"); }
+
+uint64_t timed(volatile uint32_t *reg)
+{
+    irq_disable();
+    uint64_t t0 = read_cntvct();
+    *reg = 1;
+    uint64_t t1 = read_cntvct();
+    irq_enable();
+    return t1 - t0;
+}</code></pre>
+<p>Compiled with <code>clang --target=aarch64-linux-gnu -O2</code>; the <code>//APP</code> markers show where your asm starts and ends:</p>
+<pre><code class="language-asm">timed:
+    //APP
+    msr   DAIFSet, #2          // mask IRQs
+    //NO_APP
+    mov   w8, #1               // &lt;-- the compiler hoisted this above the timer read
+    //APP
+    isb
+    mrs   x9, CNTVCT_EL0       // t0
+    //NO_APP
+    str   w8, [x0]             // *reg = 1 stays between the reads
+    //APP
+    isb
+    mrs   x8, CNTVCT_EL0       // t1
+    //NO_APP
+    sub   x0, x8, x9
+    //APP
+    msr   DAIFClr, #2
+    //NO_APP
+    ret</code></pre>
+<p>Look at <code>mov w8, #1</code>. The compiler moved it <em>before</em> the first timer read. It was allowed to: that instruction touches no memory, and the <code>"memory"</code> clobber only pins memory accesses. The store itself stayed between the two reads, which is what matters. This is the contract working exactly as written, and a reminder that it's all the compiler respects.</p>
+<p>The <code>isb</code> before <code>mrs cntvct_el0</code> matters too: without it, the CPU may read the counter early, out of order with the surrounding instructions.</p>
+
+<h2 id="common-mistakes">Common mistakes</h2>
+<ul>
+<li><strong>Missing outputs or clobbers</strong>: writing a register you didn't declare. Works at <code>-O0</code>, breaks at <code>-O2</code>.</li>
+<li><strong>Missing early-clobber</strong>: if your asm writes an output before reading all inputs, use <code>"=&amp;r"</code>, or GCC may give the output and an input the same register.</li>
+<li><strong>Using <code>volatile</code> as ordering</strong>: <code>volatile</code> keeps the asm from being deleted, but GCC's manual warns that even volatile asm can be moved relative to other code. Use operands or a memory clobber to express real dependencies.</li>
+<li><strong>Writing a whole function in inline asm</strong>: put it in a <code>.S</code> file instead, where you control the calling convention (see <a href="calling-conventions-aarch64-x86-64.html">calling conventions</a>).</li>
+<li><strong>Reaching for asm first</strong>: check for a builtin. <code>__builtin_add_overflow</code>, <code>__builtin_ctz</code>, <code>__builtin_bswap32</code> and the <code>&lt;arm_acle.h&gt;</code> and <code>&lt;immintrin.h&gt;</code> intrinsics let the optimizer see what you're doing.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Extended asm is a contract: outputs, inputs and clobbers are all the compiler knows about your instructions. Use exact constraints (<code>"+r"</code>, <code>"=&amp;r"</code>, fixed registers where the instruction demands them), list <code>"cc"</code> and <code>"memory"</code> when you change flags or memory, and add <code>volatile</code> only for side effects. Then read the generated code: here the compiler legally moved a register load across a timer read while keeping the store in place.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="calling-conventions-aarch64-x86-64.html"><small>Previous in Assembly</small><span>Calling Conventions and Stack Frames: AArch64 vs x86-64</span></a><a class="pn next" href="simd-sse-neon-vectorization.html"><small>Next in Assembly</small><span>SIMD with SSE, AVX and NEON: One Instruction, Many Numbers</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
