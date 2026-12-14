@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rate-Monotonic Scheduling: Will Every Task Meet Its Deadline? | LowLevel Labs</title>
+<meta name="description" content="How to prove a set of periodic RTOS tasks always meets its deadlines: rate-monotonic priority assignment, the Liu and Layland utilization bound, exact response-time analysis worked step by step, why a task set at 97% load can fail under RM but pass under EDF, and the real-world terms (blocking, jitter, ISRs) you must add. With a runnable Python analyzer and simulator.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rate-monotonic-scheduling-analysis.html">
+<meta property="og:title" content="Rate-Monotonic Scheduling: Will Every Task Meet Its Deadline?"><meta property="og:description" content="How to prove a set of periodic RTOS tasks always meets its deadlines: rate-monotonic priority assignment, the Liu and Layland utilization bound, exact response-time analysis worked step by step, why a task set at 97% load can fail under RM but pass under EDF, and the real-world terms (blocking, jitter, ISRs) you must add. With a runnable Python analyzer and simulator.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rate-monotonic-scheduling-analysis.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rate-monotonic-scheduling-analysis.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rate-monotonic-scheduling-analysis.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Rate-Monotonic Scheduling: Will Every Task Meet Its Deadline?", "description": "How to prove a set of periodic RTOS tasks always meets its deadlines: rate-monotonic priority assignment, the Liu and Layland utilization bound, exact response-time analysis worked step by step, why a task set at 97% load can fail under RM but pass under EDF, and the real-world terms (blocking, jitter, ISRs) you must add. With a runnable Python analyzer and simulator.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>Rate-Monotonic Scheduling: Will Every Task Meet Its Deadline?</h1>
+<p class="lede">A motor loop every 1 ms, a sensor every 5 ms, telemetry every 100 ms. Each fits easily on its own, but will they all make their deadlines together, in the worst case, forever? Testing can't prove that. Rate-monotonic analysis can, with a little arithmetic you can do on paper.</p>
+<div class="byline"><span>13 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rate-monotonic-scheduling-analysis.png" width="1600" height="840" alt="Cover diagram: Rate-Monotonic Scheduling: Will Every Task Meet Its Deadline?" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-model">The model</a></li><li><a href="#rate-monotonic-priorities">Rate-monotonic priorities</a></li><li><a href="#test-1-the-utilization-bound">Test 1: the utilization bound</a></li><li><a href="#test-2-response-time-analysis">Test 2: response-time analysis</a></li><li><a href="#check-it-with-code">Check it with code</a></li><li><a href="#rm-vs-edf">RM vs EDF</a></li><li><a href="#what-the-textbook-model-leaves-out">What the textbook model leaves out</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-model">The model</h2>
+<p>Classic real-time analysis describes each periodic task with a few numbers:</p>
+<table>
+<thead><tr><th>Symbol</th><th>Meaning</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td><strong>C</strong></td><td>Worst-case execution time of one job</td><td>0.2 ms</td></tr>
+<tr><td><strong>T</strong></td><td>Period: a new job is released every T</td><td>1 ms</td></tr>
+<tr><td><strong>D</strong></td><td>Deadline, relative to the release. Here D = T: finish before the next job arrives</td><td>1 ms</td></tr>
+<tr><td><strong>U = C/T</strong></td><td>Utilization: fraction of the CPU the task needs</td><td>0.2</td></tr>
+</tbody>
+</table>
+<p>The scheduler is a preemptive fixed-priority one, which is what FreeRTOS, Zephyr, VxWorks and Linux <code>SCHED_FIFO</code> all provide (see <a href="rtos-context-switch-cortex-m.html">context switching</a>). The question is: <em>which priorities should the tasks get, and can we prove no deadline is ever missed?</em></p>
+
+<h2 id="rate-monotonic-priorities">Rate-monotonic priorities</h2>
+<p>The answer to the first part is simple: <strong>the shorter the period, the higher the priority</strong>. That's rate-monotonic (RM) assignment. Liu and Layland proved in 1973 that it's optimal among fixed-priority schemes for this model: if any fixed priority order can schedule a task set, RM can.</p>
+<p>It's worth noticing what this ignores: how "important" a task is. A 100 ms safety monitor gets a lower priority than a 1 ms motor loop. Importance is handled by making sure <em>everything</em> meets its deadline, not by ranking.</p>
+
+<h2 id="test-1-the-utilization-bound">Test 1: the utilization bound</h2>
+<p>Liu and Layland's bound: n tasks are guaranteed schedulable under RM if</p>
+<pre><code class="language-text">U = C1/T1 + C2/T2 + ... + Cn/Tn  &lt;=  n (2^(1/n) - 1)</code></pre>
+<p>The bound falls as n grows, towards ln 2 ≈ 0.693:</p>
+<table>
+<thead><tr><th>n</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>10</th><th>∞</th></tr></thead>
+<tbody><tr><td>bound</td><td>1.000</td><td>0.828</td><td>0.780</td><td>0.757</td><td>0.743</td><td>0.718</td><td>0.693</td></tr></tbody>
+</table>
+<p>This test is <strong>sufficient but not necessary</strong>. Passing proves the set is safe. Failing proves nothing: many sets above the bound are fine. For those you need the exact test.</p>
+
+<h2 id="test-2-response-time-analysis">Test 2: response-time analysis</h2>
+<p>The exact test computes each task's <strong>worst-case response time</strong> R: the longest time from release to completion. The worst case happens when the task is released at the same moment as every higher-priority task (the "critical instant"). Task i then needs its own C<sub>i</sub>, plus every higher-priority job that arrives while it's still waiting:</p>
+<pre><code class="language-text">R = Ci + sum over higher-priority tasks j of  ceil(R / Tj) * Cj</code></pre>
+<p>R appears on both sides, so you iterate: start with R = C<sub>i</sub> plus all higher-priority C, recompute until the value stops changing (success if R ≤ D<sub>i</sub>) or exceeds the deadline (failure).</p>
+<h3>Worked example: set A</h3>
+<p>Three tasks: T1 (C=1, T=4), T2 (C=2, T=6), T3 (C=3, T=12). U = 0.25 + 0.333 + 0.25 = <strong>0.833</strong>, above the 3-task bound of 0.780, so test 1 can't decide. Response time of T3, the lowest priority:</p>
+<pre><code class="language-text">R0 = 3 + 1 + 2                      = 6
+R1 = 3 + ceil(6/4)*1  + ceil(6/6)*2 = 3 + 2 + 2 = 7
+R2 = 3 + ceil(7/4)*1  + ceil(7/6)*2 = 3 + 2 + 4 = 9
+R3 = 3 + ceil(9/4)*1  + ceil(9/6)*2 = 3 + 3 + 4 = 10
+R4 = 3 + ceil(10/4)*1 + ceil(10/6)*2 = 3 + 3 + 4 = 10   converged: R = 10 &lt;= 12, schedulable</code></pre>
+<p>So set A is safe at 83% load, even though the simple bound couldn't say so.</p>
+
+<h3>A set that fails: set B</h3>
+<p>Two tasks: T1 (C=2, T=5), T2 (C=4, T=7). U = 0.4 + 0.571 = <strong>0.971</strong>, under 100%. For T2:</p>
+<pre><code class="language-text">R0 = 4 + 2                = 6
+R1 = 4 + ceil(6/5)*2  = 8   &gt; 7: deadline missed</code></pre>
+<p>The CPU isn't overloaded, yet T2 misses. The diagram shows why, and what a different scheduler does with the same tasks:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Timelines for tasks T1 (C=2, T=5) and T2 (C=4, T=7) from 0 to 14. Under rate-monotonic, T1 always preempts T2 and T2's first job has 1 unit left at its deadline at time 7. Under EDF, T2 runs first when its deadline is earlier and all deadlines are met.">
+<text class="s" x="86" y="30">0</text>
+<text class="s" x="126" y="30">1</text>
+<text class="s" x="166" y="30">2</text>
+<text class="s" x="206" y="30">3</text>
+<text class="s" x="246" y="30">4</text>
+<text class="s" x="286" y="30">5</text>
+<text class="s" x="326" y="30">6</text>
+<text class="s" x="366" y="30">7</text>
+<text class="s" x="406" y="30">8</text>
+<text class="s" x="446" y="30">9</text>
+<text class="s" x="486" y="30">10</text>
+<text class="s" x="526" y="30">11</text>
+<text class="s" x="566" y="30">12</text>
+<text class="s" x="606" y="30">13</text>
+<text class="s" x="646" y="30">14</text>
+<text class="h" x="20" y="66">RM</text>
+<rect class="sg" x="90" y="40" width="38" height="38" rx="3"/><text class="m s" x="104" y="65">T1</text>
+<rect class="sg" x="130" y="40" width="38" height="38" rx="3"/><text class="m s" x="144" y="65">T1</text>
+<rect class="cu" x="170" y="40" width="38" height="38" rx="3"/><text class="m s" x="184" y="65">T2</text>
+<rect class="cu" x="210" y="40" width="38" height="38" rx="3"/><text class="m s" x="224" y="65">T2</text>
+<rect class="cu" x="250" y="40" width="38" height="38" rx="3"/><text class="m s" x="264" y="65">T2</text>
+<rect class="sg" x="290" y="40" width="38" height="38" rx="3"/><text class="m s" x="304" y="65">T1</text>
+<rect class="sg" x="330" y="40" width="38" height="38" rx="3"/><text class="m s" x="344" y="65">T1</text>
+<rect class="cu" x="370" y="40" width="38" height="38" rx="3"/><text class="m s" x="384" y="65">T2</text>
+<rect class="cu" x="410" y="40" width="38" height="38" rx="3"/><text class="m s" x="424" y="65">T2</text>
+<rect class="cu" x="450" y="40" width="38" height="38" rx="3"/><text class="m s" x="464" y="65">T2</text>
+<rect class="sg" x="490" y="40" width="38" height="38" rx="3"/><text class="m s" x="504" y="65">T1</text>
+<rect class="sg" x="530" y="40" width="38" height="38" rx="3"/><text class="m s" x="544" y="65">T1</text>
+<rect class="cu" x="570" y="40" width="38" height="38" rx="3"/><text class="m s" x="584" y="65">T2</text>
+<rect class="b" x="610" y="40" width="38" height="38" rx="3"/>
+
+<text class="h" x="20" y="156">EDF</text>
+<rect class="sg" x="90" y="130" width="38" height="38" rx="3"/><text class="m s" x="104" y="155">T1</text>
+<rect class="sg" x="130" y="130" width="38" height="38" rx="3"/><text class="m s" x="144" y="155">T1</text>
+<rect class="cu" x="170" y="130" width="38" height="38" rx="3"/><text class="m s" x="184" y="155">T2</text>
+<rect class="cu" x="210" y="130" width="38" height="38" rx="3"/><text class="m s" x="224" y="155">T2</text>
+<rect class="cu" x="250" y="130" width="38" height="38" rx="3"/><text class="m s" x="264" y="155">T2</text>
+<rect class="cu" x="290" y="130" width="38" height="38" rx="3"/><text class="m s" x="304" y="155">T2</text>
+<rect class="sg" x="330" y="130" width="38" height="38" rx="3"/><text class="m s" x="344" y="155">T1</text>
+<rect class="sg" x="370" y="130" width="38" height="38" rx="3"/><text class="m s" x="384" y="155">T1</text>
+<rect class="cu" x="410" y="130" width="38" height="38" rx="3"/><text class="m s" x="424" y="155">T2</text>
+<rect class="cu" x="450" y="130" width="38" height="38" rx="3"/><text class="m s" x="464" y="155">T2</text>
+<rect class="cu" x="490" y="130" width="38" height="38" rx="3"/><text class="m s" x="504" y="155">T2</text>
+<rect class="cu" x="530" y="130" width="38" height="38" rx="3"/><text class="m s" x="544" y="155">T2</text>
+<rect class="sg" x="570" y="130" width="38" height="38" rx="3"/><text class="m s" x="584" y="155">T1</text>
+<rect class="sg" x="610" y="130" width="38" height="38" rx="3"/><text class="m s" x="624" y="155">T1</text>
+
+<path class="lc" d="M370 36v136"/><text class="s" x="376" y="100">T2 deadline (t = 7)</text>
+<rect class="wn" x="250" y="84" width="112" height="24" rx="4"/><text class="s" x="256" y="101">T2 misses: 1 left</text>
+<text class="s" x="20" y="236">T1: C=2, T=5 (higher RM priority).  T2: C=4, T=7.  U = 2/5 + 4/7 = 0.971.</text>
+<text class="s" x="20" y="258">RM: T1 preempts T2 at t=5, T2 finishes only 3 of 4 units by t=7.  EDF: at t=5 T2's deadline (7) is</text>
+<text class="s" x="20" y="278">earlier than T1's (10), so T2 keeps running and finishes at t=6. Same tasks, schedulable.</text>
+</svg><figcaption>Generated from the simulator below. Rate-monotonic misses a deadline that EDF meets, even though total utilization is under 100%.</figcaption></figure>
+
+<h2 id="check-it-with-code">Check it with code</h2>
+<p>A small analyzer that runs both tests and also simulates the schedule tick by tick, under RM and under earliest-deadline-first (EDF), over one hyperperiod (the least common multiple of the periods, after which the pattern repeats):</p>
+<pre><code class="language-python">"""rma.py: rate-monotonic schedulability: utilization bound, response-time analysis, and a simulator."""
+from math import ceil
+
+def bound(n):
+    return n * (2 ** (1 / n) - 1)
+
+def rta(tasks):                       # tasks sorted by period (RM priority), each (C, T), D = T
+    out = []
+    for i, (C, T) in enumerate(tasks):
+        R = C + sum(c for c, _ in tasks[:i])
+        while True:
+            nR = C + sum(ceil(R / t) * c for c, t in tasks[:i])
+            if nR == R or nR &gt; T:
+                break
+            R = nR
+        out.append(nR)
+    return out
+
+def simulate(tasks, policy, horizon):
+    rem = [0] * len(tasks); dl = [0] * len(tasks); line = []; misses = []
+    for t in range(horizon):
+        for i, (C, T) in enumerate(tasks):
+            if t % T == 0:
+                if rem[i] &gt; 0: misses.append((i + 1, t))
+                rem[i] = C; dl[i] = t + T
+        ready = [i for i in range(len(tasks)) if rem[i] &gt; 0]
+        if ready:
+            i = min(ready) if policy == "RM" else min(ready, key=lambda k: (dl[k], k))
+            rem[i] -= 1; line.append(str(i + 1))
+        else:
+            line.append(".")
+    return "".join(line), misses
+
+for name, ts in [("set A", [(1, 4), (2, 6), (3, 12)]), ("set B", [(2, 5), (4, 7)])]:
+    U = sum(c / t for c, t in ts)
+    print(f"{name}: tasks (C,T) {ts}  U = {U:.3f}  RM bound n={len(ts)}: {bound(len(ts)):.3f}  -&gt; bound test {'PASS' if U &lt;= bound(len(ts)) else 'inconclusive'}")
+    for i, ((c, t), r) in enumerate(zip(ts, rta(ts))):
+        print(f"   task {i+1}: C={c} T={t}  worst response R={r}  {'meets' if r &lt;= t else 'MISSES'} deadline")
+    H = 1
+    for _, t in ts:
+        from math import lcm; H = lcm(H, t)
+    for pol in ("RM", "EDF"):
+        line, miss = simulate(ts, pol, H)
+        print(f"   {pol:3s} timeline 0..{H}: {line}   misses: {miss or 'none'}")
+print("bounds:", [(n, round(bound(n), 3)) for n in (1, 2, 3, 4, 5, 10)], "limit ln2 =", 0.693)</code></pre>
+<p>Real output (Python 3):</p>
+<pre><code class="language-text">set A: tasks (C,T) [(1, 4), (2, 6), (3, 12)]  U = 0.833  RM bound n=3: 0.780  -&gt; bound test inconclusive
+   task 1: C=1 T=4  worst response R=1  meets deadline
+   task 2: C=2 T=6  worst response R=3  meets deadline
+   task 3: C=3 T=12  worst response R=10  meets deadline
+   RM  timeline 0..12: 1223132213..   misses: none
+   EDF timeline 0..12: 1223132213..   misses: none
+set B: tasks (C,T) [(2, 5), (4, 7)]  U = 0.971  RM bound n=2: 0.828  -&gt; bound test inconclusive
+   task 1: C=2 T=5  worst response R=2  meets deadline
+   task 2: C=4 T=7  worst response R=8  MISSES deadline
+   RM  timeline 0..35: 1122211222112.21122211222112221122.   misses: [(2, 7)]
+   EDF timeline 0..35: 1122221122221121122211222211221122.   misses: none
+bounds: [(1, 1.0), (2, 0.828), (3, 0.78), (4, 0.757), (5, 0.743), (10, 0.718)] limit ln2 = 0.693</code></pre>
+<p>The analysis and the simulation agree: set A's task 3 finishes at exactly t=10 in the timeline (<code>1223132213</code> has its last <code>3</code> in slot 9), and set B misses at t=7 under RM. EDF meets every deadline for both.</p>
+
+<h2 id="rm-vs-edf">RM vs EDF</h2>
+<p>EDF gives the CPU to whichever ready job has the <strong>nearest absolute deadline</strong>. For this model it can schedule anything up to <strong>U ≤ 1</strong>, the theoretical limit, which is why set B works. So why do most RTOSes use fixed priorities?</p>
+<ul>
+<li><strong>Overload behaviour</strong>: under RM, when the system is overloaded, the lowest-priority tasks miss first and the important high-rate loops keep running. EDF overload can cascade, with many tasks missing together.</li>
+<li><strong>Simplicity</strong>: fixed priorities are cheap to implement and easy to reason about with a debugger. EDF needs deadline tracking in the scheduler.</li>
+<li><strong>Availability</strong>: FreeRTOS, Zephyr's default and VxWorks use fixed priorities. Linux does offer EDF as <code>SCHED_DEADLINE</code> (see <a href="linux-scheduler-eevdf-realtime.html">Linux scheduling</a>), and Zephyr has an optional deadline scheduler.</li>
+</ul>
+<p>A practical trick from the bound table: if every period divides the next one (<strong>harmonic</strong> periods, like 1, 2, 4, 8 ms or 1, 5, 10, 100 ms), RM can schedule up to 100% utilization. Choosing harmonic rates at design time makes the analysis much easier.</p>
+
+<h2 id="what-the-textbook-model-leaves-out">What the textbook model leaves out</h2>
+<p>Real systems add terms to the response-time equation. Each one makes R larger:</p>
+<table>
+<thead><tr><th>Effect</th><th>How to account for it</th></tr></thead>
+<tbody>
+<tr><td>Interrupt handlers</td><td>Treat each ISR as a highest-priority task with its own C and minimum inter-arrival time</td></tr>
+<tr><td>Blocking on shared resources</td><td>Add B<sub>i</sub>, the longest time a lower-priority task can hold a lock task i needs. Bounded only with priority inheritance or ceiling protocols (see <a href="rtos-priority-inversion.html">priority inversion</a>)</td></tr>
+<tr><td>Release jitter</td><td>A task released late by up to J has its interference window widened by J</td></tr>
+<tr><td>Scheduler and context-switch overhead</td><td>Add the switch cost to each C, twice for preemptions</td></tr>
+<tr><td>Caches and pipelines</td><td>Measure C as a true worst case, with cold caches; average execution time is not enough (see <a href="branch-prediction-speculative-execution.html">branch prediction</a>)</td></tr>
+</tbody>
+</table>
+<p>The hardest number to get right is usually C. Measure it with a cycle counter (<code>DWT-&gt;CYCCNT</code> on Cortex-M) over many runs and worst-case inputs, then add a margin. Analysis with optimistic C values proves nothing.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Give shorter-period tasks higher priority (rate-monotonic), then check: total utilization under n(2<sup>1/n</sup> − 1) proves schedulability, and response-time analysis gives the exact answer. Here, a 3-task set at 83% load passed with a worst response of 10 against a deadline of 12, while a 2-task set at 97% missed under RM but met every deadline under EDF. Add interrupts, blocking and overheads to the equation, and measure worst-case execution times rather than averages.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-priority-inversion.html"><small>Previous in RTOS & VxWorks</small><span>Priority Inversion and How RTOSes Prevent It</span></a><a class="pn next" href="vxworks-architecture-tasks.html"><small>Next in RTOS & VxWorks</small><span>VxWorks Architecture: Tasks, RTPs, BSPs and VxBus</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

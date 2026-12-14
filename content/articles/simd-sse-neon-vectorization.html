@@ -1,0 +1,177 @@
+<!--meta
+title: SIMD with SSE, AVX and NEON: One Instruction, Many Numbers
+description: How SIMD registers process 4, 8 or more values per instruction, writing the same loop with SSE intrinsics and Arm NEON intrinsics, letting the compiler auto-vectorize, why aliasing and the loop tail matter, and real measurements: scalar 0.29 ns, SSE 0.08 ns, AVX2+FMA 0.049 ns per element.
+topic: asm
+date: 2026-12-14
+read: 13 min read
+featured: 1
+order: 30
+lede: A scalar add handles one number per instruction. A SIMD add handles four, eight or sixteen at once, using the same clock cycle. For the loops that do most of the work in audio, image, crypto and DSP code, that's the difference between keeping up and falling behind. Here's how it works on x86 and Arm, measured.
+-->
+<h2>Single instruction, multiple data</h2>
+<p>A normal (scalar) instruction works on one value: <code>addss</code> adds one float. A SIMD instruction works on a <strong>vector register</strong> holding several values side by side, called <strong>lanes</strong>, and applies the same operation to every lane at once.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Scalar add processes one pair of floats; a 128-bit SIMD add processes four pairs in one instruction, lane by lane">
+<text class="h" x="20" y="24">Scalar: 1 result per instruction</text>
+<g transform="translate(20,36)">
+<rect class="b" x="0" y="0" width="80" height="34" rx="4"/><text class="m s" x="14" y="22">x0</text>
+<text class="s" x="92" y="22">+</text>
+<rect class="b" x="110" y="0" width="80" height="34" rx="4"/><text class="m s" x="124" y="22">y0</text>
+<text class="s" x="202" y="22">=</text>
+<rect class="sg" x="220" y="0" width="80" height="34" rx="4"/><text class="m s" x="230" y="22">x0+y0</text>
+<text class="m s" x="340" y="22">addss</text>
+</g>
+<text class="h" x="20" y="112">SIMD, 128-bit: 4 results per instruction</text>
+<g transform="translate(20,124)">
+<rect class="b" x="0" y="0" width="200" height="34" rx="4"/><text class="m s" x="10" y="22">x0 | x1 | x2 | x3</text>
+<rect class="b" x="0" y="44" width="200" height="34" rx="4"/><text class="m s" x="10" y="66">y0 | y1 | y2 | y3</text>
+<path class="ln" d="M200 39h60"/>
+<rect class="sg" x="270" y="20" width="300" height="34" rx="4"/><text class="m s" x="280" y="42">x0+y0 | x1+y1 | x2+y2 | x3+y3</text>
+<text class="m s" x="590" y="42">addps</text>
+</g>
+<text class="s" x="20" y="236">SSE/NEON registers are 128 bits = 4 floats. AVX2: 256 bits = 8 floats. AVX-512: 16. Arm SVE: 128 to 2048.</text>
+</svg><figcaption>Every lane gets the same operation in the same instruction. The speed-up comes from doing more work per instruction, not from a faster clock.</figcaption></figure>
+
+<table>
+<thead><tr><th>Extension</th><th>Register width</th><th>float lanes</th><th>Registers</th></tr></thead>
+<tbody>
+<tr><td>x86 SSE / SSE2</td><td>128 bits</td><td>4</td><td><code>xmm0</code>–<code>xmm15</code></td></tr>
+<tr><td>x86 AVX / AVX2 (+FMA)</td><td>256 bits</td><td>8</td><td><code>ymm0</code>–<code>ymm15</code></td></tr>
+<tr><td>x86 AVX-512</td><td>512 bits</td><td>16</td><td><code>zmm0</code>–<code>zmm31</code>, plus mask registers</td></tr>
+<tr><td>Arm NEON (Advanced SIMD)</td><td>128 bits</td><td>4</td><td><code>v0</code>–<code>v31</code> (AArch64)</td></tr>
+<tr><td>Arm SVE / SVE2</td><td>128 to 2048, chosen by the chip</td><td>vector-length agnostic</td><td><code>z0</code>–<code>z31</code>, predicates <code>p0</code>–<code>p15</code></td></tr>
+<tr><td>Cortex-M (Helium / MVE)</td><td>128 bits</td><td>4</td><td>shares the FPU register file</td></tr>
+</tbody>
+</table>
+<p>SSE2 is part of the base x86-64 ABI, so every 64-bit x86 CPU has it. NEON is mandatory on AArch64. Wider extensions must be checked or enabled explicitly.</p>
+
+<h2>The test loop: saxpy</h2>
+<p>We'll use <code>y = a·x + y</code> over float arrays, the "saxpy" kernel from BLAS. It's simple, and each element is independent of the others, which is exactly what SIMD needs.</p>
+```c
+__attribute__((noipa, optimize("no-tree-vectorize")))
+void saxpy_scalar(float a, const float *x, float *y, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] = a * x[i] + y[i];
+}
+```
+<p>The attribute forces a true scalar version for comparison. Without it, GCC at <code>-O3</code> vectorizes this loop on its own.</p>
+
+<h2>Hand-written with SSE intrinsics</h2>
+<p>Intrinsics are C functions that map one-to-one onto SIMD instructions. The compiler still does register allocation and scheduling, so you get control without writing assembly.</p>
+```c
+#include <immintrin.h>
+
+void saxpy_sse(float a, const float *x, float *y, int n)
+{
+    __m128 va = _mm_set1_ps(a);                    /* [a a a a] */
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m128 vx = _mm_loadu_ps(x + i);           /* 4 floats at once */
+        __m128 vy = _mm_loadu_ps(y + i);
+        vy = _mm_add_ps(_mm_mul_ps(va, vx), vy);
+        _mm_storeu_ps(y + i, vy);
+    }
+    for (; i < n; i++)                             /* leftover tail */
+        y[i] = a * x[i] + y[i];
+}
+```
+<p>Two details every SIMD loop has:</p>
+<ul>
+<li><strong>Broadcast</strong>: the scalar <code>a</code> is copied into every lane with <code>_mm_set1_ps</code>.</li>
+<li><strong>The tail</strong>: if <code>n</code> isn't a multiple of 4, the last 1–3 elements are done one at a time. Forgetting the tail is the most common SIMD bug; reading past the end to avoid it is the second.</li>
+</ul>
+<p><code>loadu</code> means unaligned load. On current CPUs it's as fast as an aligned load when the data happens to be aligned, so it's the safe default.</p>
+
+<h2>The same loop with NEON</h2>
+<p>On Arm the shape is identical; only the names change. NEON also has a fused multiply-add, which does <code>a·x + y</code> in one instruction with one rounding:</p>
+```c
+#include <arm_neon.h>
+
+void saxpy_neon(float a, const float *x, float *y, int n)
+{
+    float32x4_t va = vdupq_n_f32(a);               /* [a a a a] */
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t vx = vld1q_f32(x + i);
+        float32x4_t vy = vld1q_f32(y + i);
+        vy = vfmaq_f32(vy, va, vx);                /* vy + va * vx, fused */
+        vst1q_f32(y + i, vy);
+    }
+    for (; i < n; i++)
+        y[i] = a * x[i] + y[i];
+}
+```
+<p>The core of what <code>clang --target=aarch64-linux-gnu -O2</code> produced for it:</p>
+```asm
+.loop:                           // a stays in lane 0 of v0
+    ldr   q1, [x11], #16         // load 4 floats of x, post-increment
+    ldr   q2, [x12]              // load 4 floats of y
+    fmla  v2.4s, v1.4s, v0.s[0]  // y += x * a[lane 0], 4 lanes, fused
+    str   q2, [x12], #16         // store 4 floats of y
+```
+<p>Clang noticed that <code>fmla</code> can take one lane of a register as the multiplier (<code>v0.s[0]</code>), so the broadcast from <code>vdupq_n_f32</code> isn't needed in the loop at all. (This was compiled, not run: the test machine is x86.)</p>
+
+<h2>Letting the compiler do it</h2>
+<p>Modern compilers auto-vectorize simple loops. You can ask GCC to report what it did. Here is the plain saxpy loop, without any hints:</p>
+```bash
+$ gcc -O3 -march=x86-64-v3 -fopt-info-vec-optimized -c simd_norestrict.c
+simd_norestrict.c:32:23: optimized: loop vectorized using 32 byte vectors
+simd_norestrict.c:32:23: optimized:  loop versioned for vectorization because of possible aliasing
+simd_norestrict.c:32:23: optimized: loop vectorized using 16 byte vectors
+```
+<p>"Versioned because of possible aliasing" is important. GCC can't prove <code>x</code> and <code>y</code> don't overlap, and if they did, processing 8 elements at once could change the result. So it emits a vector loop and a fallback, plus a runtime overlap check to choose between them (the 16-byte loop handles part of the remainder). Adding <code>restrict</code> promises there's no overlap; with it, the "versioned" line disappears from the report:</p>
+```c
+void saxpy_auto(float a, const float *restrict x, float *restrict y, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] = a * x[i] + y[i];
+}
+```
+<p>With <code>-march=x86-64-v3</code> (AVX2 and FMA), the inner loop becomes a single fused instruction on 8 floats:</p>
+```asm
+vfmadd213ps (%rcx,%rax,1),%ymm2,%ymm1     # 8 lanes: ymm1 = ymm1*ymm2 + y[i..i+7]
+```
+
+<h2>Measured</h2>
+<p>4096-element arrays (they fit in L1 cache), 200,000 repetitions, Intel Xeon at 2.3 GHz in a virtual machine, GCC 13 <code>-O3</code>:</p>
+```bash
+== -O3 (SSE2 baseline)
+scalar             241.2 ms  0.294 ns/element  y[100]=10.9825
+SSE intrinsics      67.1 ms  0.082 ns/element  y[100]=10.9825
+auto-vectorized     76.6 ms  0.093 ns/element  y[100]=10.9825
+== -O3 -march=x86-64-v3 (AVX2+FMA)
+scalar             239.4 ms  0.292 ns/element  y[100]=10.9825
+SSE intrinsics      65.1 ms  0.079 ns/element  y[100]=10.9825
+auto-vectorized     40.5 ms  0.049 ns/element  y[100]=10.9825
+```
+<ul>
+<li><strong>SSE, 4 lanes: 3.6× faster</strong> than scalar. Close to the ideal 4×.</li>
+<li><strong>AVX2 + FMA, 8 lanes: 6× faster</strong>, from one compiler flag and no code changes.</li>
+<li>The hand-written SSE didn't get faster with <code>-march</code>, because it's locked to 128-bit instructions. Intrinsics fix the width; auto-vectorized code can grow with the target.</li>
+</ul>
+<p>Small arrays were chosen on purpose. Once data no longer fits in cache, saxpy becomes limited by memory bandwidth, and wider vectors help much less.</p>
+
+<h2>What stops vectorization</h2>
+<table>
+<thead><tr><th>Obstacle</th><th>Why</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>Possible aliasing</td><td>Overlapping arrays change results</td><td><code>restrict</code>, or let the compiler version the loop</td></tr>
+<tr><td>Loop-carried dependency</td><td><code>y[i] = y[i-1] * k</code> needs the previous lane</td><td>Rework the algorithm (prefix-sum tricks), or accept scalar</td></tr>
+<tr><td>Float reductions</td><td>Reordering a sum changes rounding, which C forbids</td><td><code>-ffast-math</code> / <code>-fassociative-math</code>, or several accumulators by hand</td></tr>
+<tr><td>Branches in the loop</td><td>Lanes would take different paths</td><td>Write it as a select; compilers then use compare and blend/mask</td></tr>
+<tr><td>Function calls</td><td>Opaque to the vectorizer</td><td>Inline them, or use <code>#pragma omp declare simd</code></td></tr>
+<tr><td>Array of structs</td><td>Fields of one kind aren't contiguous</td><td>Struct of arrays: <code>float x[N], y[N]</code> instead of <code>struct {float x, y;} p[N]</code></td></tr>
+</tbody>
+</table>
+
+<h2>Practical notes</h2>
+<ul>
+<li><strong>Check, don't assume</strong>: <code>-fopt-info-vec-missed</code> (GCC) or <code>-Rpass-missed=loop-vectorize</code> (Clang) say why a loop wasn't vectorized.</li>
+<li><strong>Runtime dispatch</strong>: a binary built for <code>-march=x86-64-v3</code> crashes with an illegal instruction on a CPU without AVX2. Libraries detect features at runtime (<code>__builtin_cpu_supports("avx2")</code>, <code>getauxval(AT_HWCAP)</code> on Arm) and pick a version.</li>
+<li><strong>In the Linux kernel</strong>, SIMD registers aren't saved on kernel entry, so kernel code must wrap SIMD use in <code>kernel_fpu_begin()</code>/<code>kernel_fpu_end()</code> on x86 or <code>kernel_neon_begin()</code>/<code>kernel_neon_end()</code> on Arm64. Crypto and RAID code do exactly this.</li>
+<li><strong>On microcontrollers</strong>, Cortex-M4/M7 have small "SIMD" instructions on 32-bit registers (two 16-bit or four 8-bit values, like <code>SMLAD</code>), used heavily by CMSIS-DSP. Cortex-M55/M85 add Helium for real 128-bit vectors.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>SIMD packs several values into one wide register and processes them with one instruction. Measured on the same loop: scalar 0.29 ns per element, 4-lane SSE 0.08 ns, 8-lane AVX2 with FMA 0.049 ns. Write the loop so it can vectorize (independent elements, <code>restrict</code>, struct of arrays), confirm with the compiler's vectorization report, and reach for intrinsics like <code>_mm_add_ps</code> or <code>vfmaq_f32</code> when the compiler can't.</p></div>

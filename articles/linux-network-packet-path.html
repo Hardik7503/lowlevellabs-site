@@ -138,7 +138,7 @@
 
 <div class="key"><strong>Key takeaway</strong>
 <p>The NIC DMAs frames into a ring and raises one interrupt; NAPI then polls the ring in softirq context with interrupts off, wrapping each frame in an sk_buff and merging flows with GRO. The packet climbs through IP (netfilter, routing) and TCP/UDP by moving pointers, not copying, lands on the socket's receive queue, and is copied exactly once when the application calls <code>recv()</code>.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="interrupt-context-vs-process-context.html"><small>Previous in Linux device drivers</small><span>Linux Kernel Contexts: Process, Softirq, and Hard IRQ</span></a><a class="pn next" href="linux-kernel-locking-spinlock-mutex.html"><small>Next in Linux device drivers</small><span>Spinlocks vs Mutexes in the Linux Kernel</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="interrupt-context-vs-process-context.html"><small>Previous in Linux device drivers</small><span>Linux Kernel Contexts: Process, Softirq, and Hard IRQ</span></a><a class="pn next" href="linux-workqueues-tasklets-softirqs.html"><small>Next in Linux device drivers</small><span>Softirqs, Tasklets and Workqueues: Deferring Work in Linux Drivers</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Branch Prediction: Why Sorted Data Runs 11x Faster | LowLevel Labs</title>
+<meta name="description" content="How CPUs guess the direction of a branch before they know it, what a misprediction costs in a deep pipeline, why the same loop runs 11 times faster on sorted data, and how cmov and SIMD remove the branch altogether. With real measurements and the generated x86 code.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/branch-prediction-speculative-execution.html">
+<meta property="og:title" content="Branch Prediction: Why Sorted Data Runs 11x Faster"><meta property="og:description" content="How CPUs guess the direction of a branch before they know it, what a misprediction costs in a deep pipeline, why the same loop runs 11 times faster on sorted data, and how cmov and SIMD remove the branch altogether. With real measurements and the generated x86 code.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/branch-prediction-speculative-execution.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/branch-prediction-speculative-execution.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/branch-prediction-speculative-execution.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Branch Prediction: Why Sorted Data Runs 11x Faster", "description": "How CPUs guess the direction of a branch before they know it, what a misprediction costs in a deep pipeline, why the same loop runs 11 times faster on sorted data, and how cmov and SIMD remove the branch altogether. With real measurements and the generated x86 code.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/cpu.html">CPU internals</a></div>
+<h1>Branch Prediction: Why Sorted Data Runs 11x Faster</h1>
+<p class="lede">The same loop, over the same numbers, took 404 ms on random data and 35 ms once the data was sorted. Nothing about the work changed: only how predictable one if statement was. That gap is branch prediction, and it shapes how fast code really is.</p>
+<div class="byline"><span>12 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/branch-prediction-speculative-execution.png" width="1600" height="840" alt="Cover diagram: Branch Prediction: Why Sorted Data Runs 11x Faster" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#why-a-cpu-has-to-guess">Why a CPU has to guess</a></li><li><a href="#the-experiment">The experiment</a></li><li><a href="#how-the-predictor-guesses">How the predictor guesses</a></li><li><a href="#removing-the-branch">Removing the branch</a></li><li><a href="#helping-the-predictor">Helping the predictor</a></li><li><a href="#embedded-cores-are-different">Embedded cores are different</a></li><li><a href="#speculation-and-security">Speculation and security</a></li></ol></aside>
+<article class="prose">
+<h2 id="why-a-cpu-has-to-guess">Why a CPU has to guess</h2>
+<p>A modern core is a long pipeline: it fetches an instruction, decodes it, executes it, and writes the result, with many instructions in flight at once (see <a href="cpu-pipeline-hazards.html">pipeline hazards</a>). A conditional branch is a problem for that pipeline. Whether <code>if (x &gt;= 128)</code> is taken is only known when the compare executes, many stages after the fetch unit needed to know <em>which instruction to fetch next</em>.</p>
+<p>Stopping fetch until every branch resolves would waste most of the pipeline. So the CPU does something bolder: it <strong>predicts</strong> the direction and target, keeps fetching and executing down the predicted path, and checks later.</p>
+<ul>
+<li><strong>Right guess</strong>: the work was useful. The branch cost almost nothing.</li>
+<li><strong>Wrong guess</strong>: everything fetched after the branch is thrown away, and fetch restarts at the correct address. That flush is the <strong>misprediction penalty</strong>, typically around 15 to 20 cycles on a modern big core.</li>
+</ul>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 280" role="img" aria-label="Pipeline with a predicted branch: instructions after the branch are executed speculatively; if the prediction was wrong they are flushed and fetch restarts at the correct target">
+<text class="h" x="20" y="24">Correct prediction: no bubble</text>
+<g transform="translate(20,36)">
+<rect class="b" x="0" y="0" width="110" height="40" rx="6"/><text class="m s" x="12" y="25">cmp; jle</text>
+<rect class="sg" x="120" y="0" width="110" height="40" rx="6"/><text class="s" x="132" y="25">add (guessed)</text>
+<rect class="sg" x="240" y="0" width="110" height="40" rx="6"/><text class="s" x="252" y="25">next (guessed)</text>
+<rect class="sg" x="360" y="0" width="110" height="40" rx="6"/><text class="s" x="372" y="25">next …</text>
+<text class="s" x="490" y="25">guess confirmed: keep it all</text>
+</g>
+<text class="h" x="20" y="130">Misprediction: flush and refetch</text>
+<g transform="translate(20,142)">
+<rect class="b" x="0" y="0" width="110" height="40" rx="6"/><text class="m s" x="12" y="25">cmp; jle</text>
+<rect class="wn" x="120" y="0" width="110" height="40" rx="6"/><text class="s" x="132" y="25">add (wrong)</text>
+<rect class="wn" x="240" y="0" width="110" height="40" rx="6"/><text class="s" x="252" y="25">next (wrong)</text>
+<rect class="wn" x="360" y="0" width="110" height="40" rx="6"/><text class="s" x="372" y="25">next (wrong)</text>
+<path class="lc" d="M415 40v28H55V44"/>
+<text class="s" x="120" y="90">compare resolves: discard, restart at the real target</text>
+<rect class="cu" x="490" y="0" width="150" height="40" rx="6"/><text class="s" x="502" y="25">≈15–20 cycles lost</text>
+</g>
+<text class="s" x="20" y="268">The CPU never waits for a branch. It bets, and pays only when it loses.</text>
+</svg><figcaption>A branch predictor lets the pipeline run ahead. Correct guesses are free; wrong ones throw away the speculative work.</figcaption></figure>
+
+<h2 id="the-experiment">The experiment</h2>
+<p>One function, one branch. It sums the values that are at least 128, from a million random values between 0 and 255. The same function is run 100 times on the array in random order, then 100 times after sorting it:</p>
+<pre><code class="language-c">/* branch.c: same work, sorted vs random data.
+   gcc -O2 -fno-tree-vectorize -fno-if-conversion -fno-if-conversion2 branch.c -o br_jmp */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;time.h&gt;
+#define N (1 &lt;&lt; 20)
+
+static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+__attribute__((noipa)) long sum_big(const int *d, int n)
+{
+    long s = 0;
+    for (int i = 0; i &lt; n; i++)
+        if (d[i] &gt;= 128)          /* the branch under test */
+            s += d[i];
+    return s;
+}
+
+int main(void)
+{
+    int *d = malloc(N * sizeof *d);
+    srand(1);
+    for (int i = 0; i &lt; N; i++) d[i] = rand() % 256;
+    for (int pass = 0; pass &lt; 2; pass++) {
+        double t = now(); long s = 0;
+        for (int r = 0; r &lt; 100; r++) s += sum_big(d, N);
+        t = now() - t;
+        printf("%-8s sum=%ld  %.1f ms  (%.2f ns/element)\n", pass ? "sorted" : "random", s, t * 1e3, t * 1e9 / (100.0 * N));
+        qsort(d, N, sizeof *d, cmp);
+    }
+    return 0;
+}</code></pre>
+<p>The extra flags matter, and the reason is itself a lesson. GCC is good at removing this kind of branch: left alone it either turns the <code>if</code> into a conditional move or vectorizes the loop, and the effect disappears. The flags keep a real jump so we can measure it. <code>noipa</code> stops GCC from noticing that the 100 calls are identical and calling the function once.</p>
+<p>The loop GCC generated, with the branch as a <code>jle</code>:</p>
+<pre><code class="language-asm">.L3:
+    movslq (%rdi),%rax       # load d[i]
+    cmp    $0x7f,%eax        # d[i] &gt; 127 ?
+    jle    .L4               # the branch: skip the add if not
+    add    %rax,%rdx         # s += d[i]
+.L4:
+    add    $0x4,%rdi
+    cmp    %rcx,%rdi
+    jne    .L3               # loop branch: almost always taken</code></pre>
+<p>Real output (Intel Xeon at 2.3 GHz, a 2-vCPU virtual machine, GCC 13):</p>
+<pre><code class="language-bash">$ ./br_jmp
+random   sum=10053477200  404.5 ms  (3.86 ns/element)
+sorted   sum=10053477200  35.1 ms  (0.33 ns/element)</code></pre>
+<p>Same sum, same instruction count, <strong>11.5 times faster</strong> once sorted. With random data, <code>d[i] &gt;= 128</code> is a coin toss, so the predictor is wrong about half the time. Sorted, the branch is "not taken" for the first half of the array and "taken" for the second: the predictor is wrong roughly once per pass.</p>
+<p>A rough estimate of the penalty: random data costs 3.5 ns more per element, and about half the elements mispredict, so each miss costs about 7 ns, or around 16 cycles at 2.3 GHz. That's only an estimate (turbo clocks and the VM blur it), but it lands right in the expected range.</p>
+
+<h2 id="how-the-predictor-guesses">How the predictor guesses</h2>
+<p>Prediction happens in the fetch stage, before the instruction is even decoded. Several structures cooperate:</p>
+<table>
+<thead><tr><th>Structure</th><th>Predicts</th><th>How</th></tr></thead>
+<tbody>
+<tr><td>Branch target buffer (BTB)</td><td>"is there a branch here, and where does it go?"</td><td>A cache keyed by the branch's address, holding its last target</td></tr>
+<tr><td>Direction predictor</td><td>taken or not taken</td><td>Counters indexed by the branch address mixed with recent branch history</td></tr>
+<tr><td>Return stack buffer</td><td>where <code>ret</code> goes</td><td>A small hardware stack pushed on <code>call</code>, popped on <code>ret</code></td></tr>
+<tr><td>Indirect predictor</td><td>target of <code>jmp *%rax</code> / <code>br x8</code></td><td>History-based target tables (switch statements, virtual calls, function pointers)</td></tr>
+</tbody>
+</table>
+<p>The simplest direction predictor is a <strong>2-bit saturating counter</strong> per branch. Taken branches count up, not-taken branches count down, and the top bit is the guess. Two bits instead of one means a single surprise doesn't flip the prediction: a loop branch that exits once per loop still mispredicts only once.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Two-bit saturating counter: states strongly not taken, weakly not taken, weakly taken, strongly taken; taken moves right, not taken moves left">
+<g transform="translate(20,40)">
+<rect class="b" x="0" y="0" width="140" height="56" rx="28"/><text class="s" x="16" y="24">00 strongly</text><text class="s" x="16" y="42">not taken</text>
+<rect class="b" x="170" y="0" width="140" height="56" rx="28"/><text class="s" x="186" y="24">01 weakly</text><text class="s" x="186" y="42">not taken</text>
+<rect class="sg" x="340" y="0" width="140" height="56" rx="28"/><text class="s" x="356" y="24">10 weakly</text><text class="s" x="356" y="42">taken</text>
+<rect class="sg" x="510" y="0" width="140" height="56" rx="28"/><text class="s" x="526" y="24">11 strongly</text><text class="s" x="526" y="42">taken</text>
+<path class="ln" d="M140 18h28M310 18h28M480 18h28"/>
+<path class="lc" d="M510 40h-28M340 40h-28M170 40h-28"/>
+<text class="s tc" x="324" y="-12">taken →</text>
+<text class="s tc" x="324" y="80">← not taken</text>
+</g>
+<text class="s" x="20" y="170">Predict "taken" in the two right states. One odd outcome only moves it one step, so the guess survives.</text>
+</svg><figcaption>A 2-bit saturating counter. Real predictors (TAGE-style on recent cores) combine many such tables indexed by long branch histories.</figcaption></figure>
+<p>Modern cores go much further. They index tables by the <strong>pattern of recent branch outcomes</strong>, so a branch that alternates taken/not-taken, or depends on the branch just before it, can still be predicted almost perfectly. What no predictor can learn is genuinely random data, which is exactly what our first run gave it.</p>
+
+<h2 id="removing-the-branch">Removing the branch</h2>
+<p>If a branch is unpredictable, the best branch is no branch. Without the extra flags, GCC at <code>-O2</code> already does this, using a <strong>conditional move</strong>:</p>
+<pre><code class="language-asm">.L3:
+    movslq (%rdi),%rax
+    mov    %rax,%rcx
+    add    %rdx,%rax          # compute s + d[i] unconditionally
+    cmp    $0x7f,%ecx
+    cmovg  %rax,%rdx          # keep it only if d[i] &gt; 127: no jump
+    add    $0x4,%rdi
+    cmp    %rsi,%rdi
+    jne    .L3</code></pre>
+<p>And at <code>-O3</code> it vectorizes the loop, comparing and masking several elements per instruction with SSE. All three versions, measured:</p>
+<pre><code class="language-bash">== branch (jle)  (gcc -O2 -fno-tree-vectorize -fno-if-conversion -fno-if-conversion2)
+random   sum=10053477200  404.5 ms  (3.86 ns/element)
+sorted   sum=10053477200  35.1 ms  (0.33 ns/element)
+== cmov  (gcc -O2 -fno-tree-vectorize)
+random   sum=10053477200  78.6 ms  (0.75 ns/element)
+sorted   sum=10053477200  82.7 ms  (0.79 ns/element)
+== -O3 vectorized
+random   sum=10053477200  35.9 ms  (0.34 ns/element)
+sorted   sum=10053477200  33.9 ms  (0.32 ns/element)</code></pre>
+<p>Two lessons in those numbers:</p>
+<ul>
+<li><strong>Branch-free code doesn't care about the data.</strong> The <code>cmov</code> version takes the same time sorted or not.</li>
+<li><strong>Branch-free isn't always faster.</strong> On sorted data the well-predicted branch (0.33 ns) beats <code>cmov</code> (0.79 ns), because <code>cmov</code> always does the add and creates a dependency chain through <code>s</code>. That's why compilers use heuristics, and why <code>__builtin_expect</code> and profile-guided optimization exist.</li>
+</ul>
+<p>You can write branch-free code by hand too, with arithmetic and masks:</p>
+<pre><code class="language-c">/* (d &gt;= 128) is 0 or 1; negate it to get 0 or all-ones, then mask */
+s += d[i] &amp; -(d[i] &gt;= 128);</code></pre>
+<h2 id="helping-the-predictor">Helping the predictor</h2>
+<ul>
+<li><strong>Make data predictable</strong>: sort or partition it first, process similar items together, keep rare cases out of hot loops.</li>
+<li><strong>Tell the compiler which way is likely</strong>: <code>__builtin_expect</code>, used in the kernel as <code>likely()</code> and <code>unlikely()</code>, or C++20's <code>[[likely]]</code>. This mostly changes code layout so the common path falls through; it doesn't program the hardware predictor.</li>
+<li><strong>Use profile-guided optimization</strong> (<code>-fprofile-generate</code>, run, <code>-fprofile-use</code>) so the compiler knows real branch behaviour.</li>
+<li><strong>Measure, don't guess</strong>: on real hardware, <code>perf stat -e branches,branch-misses ./prog</code> reports the miss rate directly. A miss rate of a few percent on a hot branch is worth a look.</li>
+</ul>
+
+<h2 id="embedded-cores-are-different">Embedded cores are different</h2>
+<p>Small cores have short pipelines and simple predictors, so the numbers shrink but don't vanish:</p>
+<ul>
+<li><strong>Cortex-M0/M0+</strong>: no predictor, a 2 or 3-stage pipeline. A taken branch costs a couple of cycles to refill. Code that needs exact timing can rely on that.</li>
+<li><strong>Cortex-M7</strong>: a 6-stage dual-issue pipeline with a branch target cache, so mispredictions cost a few cycles and loop timing can vary with history.</li>
+<li><strong>Cortex-A and x86 application cores</strong>: deep out-of-order pipelines with large history-based predictors, where the effects in this article are full size.</li>
+</ul>
+<p>For hard real-time code this is one reason worst-case execution time is measured with caches and predictors in their worst state, not their average.</p>
+
+<h2 id="speculation-and-security">Speculation and security</h2>
+<p>Mispredicted instructions are thrown away architecturally: registers and memory roll back. But they still ran, and they can leave traces in the <a href="cpu-caches-lines-sets-ways.html">caches</a>. In 2018 the <strong>Spectre</strong> attacks showed that an attacker who trains the predictor can make a victim speculatively read a secret and touch a cache line that depends on it, then recover the secret by timing cache accesses.</p>
+<p>The defences are why branch prediction shows up in kernel code: array-index masking (<code>array_index_nospec()</code> in Linux), retpolines and indirect-branch restrictions (IBRS, eIBRS), and barriers such as <code>lfence</code> on x86 or <code>csdb</code>/<code>sb</code> on Arm. They also explain part of the extra cost of <a href="system-calls-arm64-x86-64.html">system calls</a> on mitigated systems.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The CPU predicts every branch so the pipeline never waits, and pays a flush of roughly 15 to 20 cycles when it guesses wrong. Measured here, one unpredictable <code>if</code> made a loop 11.5 times slower on random data than on sorted data. Make hot branches predictable, or remove them with <code>cmov</code>, masks or SIMD, and check what the compiler actually generated before trusting a benchmark.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="cpu-pipeline-hazards.html"><small>Previous in CPU internals</small><span>Inside a CPU Pipeline: Hazards, Forwarding and Branch Prediction</span></a><a class="pn next" href="virtual-memory-mmu-tlb.html"><small>Next in CPU internals</small><span>Virtual Memory: MMU Page Walks and the TLB</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

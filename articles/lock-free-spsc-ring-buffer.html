@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Lock-Free Ring Buffer in C: One Producer, One Consumer | LowLevel Labs</title>
+<meta name="description" content="How a single-producer single-consumer ring buffer passes data between a thread and another thread, or an ISR and main loop, with no locks: power-of-two indexing, free-running counters, acquire/release ordering, cache-line padding, and a measured 9x speed-up over a mutex with 50 million items.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/lock-free-spsc-ring-buffer.html">
+<meta property="og:title" content="A Lock-Free Ring Buffer in C: One Producer, One Consumer"><meta property="og:description" content="How a single-producer single-consumer ring buffer passes data between a thread and another thread, or an ISR and main loop, with no locks: power-of-two indexing, free-running counters, acquire/release ordering, cache-line padding, and a measured 9x speed-up over a mutex with 50 million items.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/lock-free-spsc-ring-buffer.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/lock-free-spsc-ring-buffer.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/lock-free-spsc-ring-buffer.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "A Lock-Free Ring Buffer in C: One Producer, One Consumer", "description": "How a single-producer single-consumer ring buffer passes data between a thread and another thread, or an ISR and main loop, with no locks: power-of-two indexing, free-running counters, acquire/release ordering, cache-line padding, and a measured 9x speed-up over a mutex with 50 million items.", "datePublished": "2026-12-14", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>A Lock-Free Ring Buffer in C: One Producer, One Consumer</h1>
+<p class="lede">A UART interrupt receives bytes; the main loop parses them. A capture thread reads samples; a worker processes them. One side only writes, the other only reads. For that common shape there's a queue that needs no lock at all, just two counters and the right memory ordering. Here it is, tested with 50 million items.</p>
+<div class="byline"><span>12 min read</span><span>14 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/lock-free-spsc-ring-buffer.png" width="1600" height="840" alt="Cover diagram: A Lock-Free Ring Buffer in C: One Producer, One Consumer" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-shape-of-the-problem">The shape of the problem</a></li><li><a href="#two-design-tricks">Two design tricks</a></li><li><a href="#the-code">The code</a></li><li><a href="#why-acquire-and-release-are-the-whole-trick">Why acquire and release are the whole trick</a></li><li><a href="#why-the-padding">Why the padding</a></li><li><a href="#using-it-between-an-isr-and-the-main-loop">Using it between an ISR and the main loop</a></li><li><a href="#limits">Limits</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-shape-of-the-problem">The shape of the problem</h2>
+<p>A <strong>ring buffer</strong> (circular buffer) is a fixed array used as a queue. The producer writes at the <strong>head</strong>, the consumer reads at the <strong>tail</strong>, and both wrap around at the end of the array. With exactly <strong>one producer and one consumer</strong> (SPSC), a lock isn't needed:</p>
+<ul>
+<li>Only the producer ever writes <code>head</code>. Only the consumer ever writes <code>tail</code>.</li>
+<li>Each side only <em>reads</em> the other side's counter, to see how much room or data there is.</li>
+<li>A slot is never written and read at the same time: the producer writes only empty slots, the consumer reads only full ones.</li>
+</ul>
+<p>So there's never a write-write conflict. What remains is a question of <strong>ordering</strong>, covered below.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Ring buffer of 8 slots: tail points at the oldest item, head at the next free slot; the producer advances head, the consumer advances tail; count is head minus tail">
+<g transform="translate(40,40)">
+<rect class="b" x="0" y="0" width="70" height="56" rx="4"/><text class="m s" x="24" y="34">·</text>
+<rect class="b" x="74" y="0" width="70" height="56" rx="4"/><text class="m s" x="98" y="34">·</text>
+<rect class="sg" x="148" y="0" width="70" height="56" rx="4"/><text class="m s" x="168" y="34">A</text>
+<rect class="sg" x="222" y="0" width="70" height="56" rx="4"/><text class="m s" x="242" y="34">B</text>
+<rect class="sg" x="296" y="0" width="70" height="56" rx="4"/><text class="m s" x="316" y="34">C</text>
+<rect class="sg" x="370" y="0" width="70" height="56" rx="4"/><text class="m s" x="390" y="34">D</text>
+<rect class="b" x="444" y="0" width="70" height="56" rx="4"/><text class="m s" x="468" y="34">·</text>
+<rect class="b" x="518" y="0" width="70" height="56" rx="4"/><text class="m s" x="542" y="34">·</text>
+<text class="m s" x="0" y="80">[0]</text><text class="m s" x="518" y="80">[7]</text>
+<path class="ln" d="M183 120V60"/><text class="h" x="140" y="140">tail = 2</text><text class="s" x="130" y="160">consumer reads here</text>
+<path class="ln" d="M479 120V60"/><text class="h" x="436" y="140">head = 6</text><text class="s" x="410" y="160">producer writes here</text>
+<path class="lc" d="M588 28h30v-46H-20v46h18"/><text class="s" x="230" y="-24">wraps around: index = counter &amp; (SIZE − 1)</text>
+</g>
+<text class="s" x="40" y="236">Items in buffer = head − tail = 4.   Empty: head == tail.   Full: head − tail == SIZE.</text>
+</svg><figcaption>Head and tail count forever and are masked into the array. Their difference is always the number of stored items, even after the counters wrap past 2³².</figcaption></figure>
+
+<h2 id="two-design-tricks">Two design tricks</h2>
+<p><strong>Power-of-two size.</strong> With <code>SIZE</code> = 1024, the slot index is <code>counter &amp; (SIZE − 1)</code>, a single AND instead of a division.</p>
+<p><strong>Free-running counters.</strong> <code>head</code> and <code>tail</code> are never reset to 0; they just keep incrementing as 32-bit unsigned integers. Unsigned subtraction wraps correctly, so <code>head − tail</code> is the item count even after the counters overflow. This also solves the classic ambiguity of ring buffers: with indexes that wrap at <code>SIZE</code>, "full" and "empty" both look like <code>head == tail</code>, forcing you to waste a slot. With free-running counters, empty is <code>head − tail == 0</code> and full is <code>head − tail == SIZE</code>, and every slot is usable.</p>
+
+<h2 id="the-code">The code</h2>
+<pre><code class="language-c">/* spsc.c: single-producer single-consumer ring buffer, lock-free vs mutex.
+   gcc -O2 -pthread spsc.c -o spsc */
+#include &lt;pthread.h&gt;
+#include &lt;stdatomic.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;time.h&gt;
+
+#define SIZE 1024                       /* power of two */
+#define ITEMS 50000000u
+
+struct ring {
+    _Alignas(64) _Atomic uint32_t head;  /* written only by the producer */
+    _Alignas(64) _Atomic uint32_t tail;  /* written only by the consumer */
+    _Alignas(64) uint32_t buf[SIZE];
+};
+
+static int ring_push(struct ring *r, uint32_t v)
+{
+    uint32_t h = atomic_load_explicit(&amp;r-&gt;head, memory_order_relaxed);
+    uint32_t t = atomic_load_explicit(&amp;r-&gt;tail, memory_order_acquire);
+    if (h - t == SIZE) return 0;                        /* full */
+    r-&gt;buf[h &amp; (SIZE - 1)] = v;                         /* 1. write the data */
+    atomic_store_explicit(&amp;r-&gt;head, h + 1, memory_order_release); /* 2. publish it */
+    return 1;
+}
+
+static int ring_pop(struct ring *r, uint32_t *v)
+{
+    uint32_t t = atomic_load_explicit(&amp;r-&gt;tail, memory_order_relaxed);
+    uint32_t h = atomic_load_explicit(&amp;r-&gt;head, memory_order_acquire);
+    if (h == t) return 0;                               /* empty */
+    *v = r-&gt;buf[t &amp; (SIZE - 1)];                        /* 1. read the data */
+    atomic_store_explicit(&amp;r-&gt;tail, t + 1, memory_order_release); /* 2. free the slot */
+    return 1;
+}</code></pre>
+<p>The test harness pushes the numbers 1 to 50 million from a producer thread, pops them in the main thread, checks that every value arrives in order, and sums them. Then it repeats the run with every push and pop wrapped in one <code>pthread_mutex</code>:</p>
+<pre><code class="language-c">static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+static int locked_push(struct ring *r, uint32_t v) { pthread_mutex_lock(&amp;m); int ok = ring_push(r, v); pthread_mutex_unlock(&amp;m); return ok; }
+static int locked_pop(struct ring *r, uint32_t *v) { pthread_mutex_lock(&amp;m); int ok = ring_pop(r, v); pthread_mutex_unlock(&amp;m); return ok; }
+
+static struct ring R;
+static int use_lock;
+
+static void *producer(void *arg)
+{
+    for (uint32_t i = 1; i &lt;= ITEMS; i++)
+        while (!(use_lock ? locked_push(&amp;R, i) : ring_push(&amp;R, i)))
+            ;                                           /* spin while full */
+    return NULL;
+}
+
+int main(void)
+{
+    for (use_lock = 0; use_lock &lt;= 1; use_lock++) {
+        atomic_store(&amp;R.head, 0); atomic_store(&amp;R.tail, 0);
+        struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &amp;a);
+        pthread_t p; pthread_create(&amp;p, NULL, producer, NULL);
+        uint64_t sum = 0; uint32_t v, expect = 1, errors = 0;
+        for (uint32_t n = 0; n &lt; ITEMS; n++) {
+            while (!(use_lock ? locked_pop(&amp;R, &amp;v) : ring_pop(&amp;R, &amp;v)))
+                ;
+            if (v != expect++) errors++;
+            sum += v;
+        }
+        pthread_join(p, NULL); clock_gettime(CLOCK_MONOTONIC, &amp;b);
+        double s = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+        printf("%-10s %u items in %.2f s = %5.1f M items/s, sum=%llu, out-of-order=%u\n",
+               use_lock ? "mutex" : "lock-free", ITEMS, s, ITEMS / s / 1e6, (unsigned long long)sum, errors);
+    }
+    printf("expected sum = %llu\n", (unsigned long long)ITEMS * (ITEMS + 1) / 2);
+    return 0;
+}</code></pre>
+<p>Real output on a 2-vCPU virtual machine (Intel Xeon, GCC 13 <code>-O2</code>):</p>
+<pre><code class="language-bash">$ ./spsc
+lock-free  50000000 items in 0.87 s =  57.7 M items/s, sum=1250000025000000, out-of-order=0
+mutex      50000000 items in 7.73 s =   6.5 M items/s, sum=1250000025000000, out-of-order=0
+expected sum = 1250000025000000</code></pre>
+<p>Both versions are correct: the right sum and zero out-of-order items. The lock-free one is <strong>about 9 times faster</strong> (a second run gave 62.3 M items/s). ThreadSanitizer, which detects data races at runtime, reported none for either version:</p>
+<pre><code class="language-bash">$ gcc -O1 -g -fsanitize=thread -pthread spsc.c -o spsc_tsan &amp;&amp; ./spsc_tsan   # ITEMS reduced to 200,000
+lock-free  200000 items in 0.17 s =   1.2 M items/s, sum=20000100000, out-of-order=0
+mutex      200000 items in 0.60 s =   0.3 M items/s, sum=20000100000, out-of-order=0</code></pre>
+<h2 id="why-acquire-and-release-are-the-whole-trick">Why acquire and release are the whole trick</h2>
+<p>Look at the order of operations in <code>ring_push</code>: write the data, <em>then</em> advance <code>head</code>. The consumer reads <code>head</code>, <em>then</em> reads the data. If either side's two steps were reordered, by the compiler or by the CPU, the consumer could see the new <code>head</code> and read a slot that hasn't been written yet.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Release store of head by the producer pairs with acquire load of head by the consumer; the data write before the release is guaranteed visible after the acquire">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="16">Producer</text>
+<rect class="b" x="0" y="30" width="260" height="44" rx="6"/><text class="m s" x="12" y="57">buf[h &amp; mask] = v</text>
+<rect class="sg" x="0" y="96" width="260" height="44" rx="6"/><text class="m s" x="12" y="123">store head = h+1  (release)</text>
+<path class="ln" d="M130 74v20"/>
+<text class="h" x="400" y="16">Consumer</text>
+<rect class="sg" x="400" y="96" width="260" height="44" rx="6"/><text class="m s" x="412" y="123">load head  (acquire)</text>
+<rect class="b" x="400" y="162" width="260" height="44" rx="6"/><text class="m s" x="412" y="189">v = buf[t &amp; mask]</text>
+<path class="ln" d="M530 140v20"/>
+<path class="lc" d="M260 118h138"/><text class="s" x="270" y="108">synchronizes-with</text>
+<text class="s" x="0" y="176">nothing before the release</text><text class="s" x="0" y="194">may move after it</text>
+</g>
+</svg><figcaption>The release store publishes everything written before it; the acquire load that sees that value is guaranteed to see those writes too. The same pairing protects <code>tail</code> in the other direction, so a slot isn't overwritten while it's still being read.</figcaption></figure>
+<ul>
+<li><strong>Release</strong> on the store of <code>head</code>: all earlier writes (the data) become visible before the new <code>head</code> does.</li>
+<li><strong>Acquire</strong> on the load of <code>head</code>: no later read (the data) can happen before it.</li>
+<li><strong>Relaxed</strong> for each side's own counter: only its owner writes it, so no ordering is needed to read it.</li>
+</ul>
+<p>On x86, acquire and release cost nothing extra: ordinary loads and stores already behave that way, so the code compiles to plain <code>mov</code> instructions. On Arm they become <code>ldar</code>/<code>stlr</code>, and dropping them produces a buffer that works on your x86 laptop and corrupts data on the Arm board. The full story is in <a href="memory-ordering-barriers-atomics.html">memory ordering and barriers</a>.</p>
+
+<h2 id="why-the-padding">Why the padding</h2>
+<p><code>_Alignas(64)</code> puts <code>head</code>, <code>tail</code> and the buffer on separate 64-byte cache lines. Without it, <code>head</code> and <code>tail</code> would share a line, and every write by one core would invalidate the other core's copy, even though they write different variables. This is <strong>false sharing</strong> (see <a href="cache-coherence-mesi.html">cache coherence</a>), and it can easily halve the throughput of a structure like this.</p>
+
+<h2 id="using-it-between-an-isr-and-the-main-loop">Using it between an ISR and the main loop</h2>
+<p>On a single-core microcontroller the same structure is the standard UART receive buffer: the ISR is the producer, the main loop is the consumer.</p>
+<pre><code class="language-c">static struct { volatile uint16_t head, tail; uint8_t buf[256]; } rx;   /* SIZE 256 */
+
+void USART1_IRQHandler(void)                 /* producer */
+{
+    uint8_t c = USART1-&gt;RDR;                 /* reading RDR clears the interrupt */
+    uint16_t h = rx.head;
+    if ((uint16_t)(h - rx.tail) != 256) {    /* drop the byte if full */
+        rx.buf[h &amp; 255] = c;
+        __DMB();                             /* data before index (needed on multi-master/cached systems) */
+        rx.head = h + 1;
+    }
+}
+
+int uart_getc(void)                          /* consumer, main loop */
+{
+    uint16_t t = rx.tail;
+    if (t == rx.head) return -1;             /* empty */
+    uint8_t c = rx.buf[t &amp; 255];
+    rx.tail = t + 1;
+    return c;
+}</code></pre>
+<p>Here <code>volatile</code> stops the compiler from caching the indexes in registers, and the counters are 16-bit so each update is a single store the ISR can't tear. On a single core, an ISR sees memory in program order, so the barrier is about stopping compiler reordering; it becomes essential with DMA or a second core. C11 <code>_Atomic</code> with acquire/release, as in the threaded version, is the portable way to say all of this.</p>
+
+<h2 id="limits">Limits</h2>
+<ul>
+<li><strong>Exactly one producer and one consumer.</strong> Two producers would race on <code>head</code>. Multi-producer queues need compare-and-swap loops and are much harder to get right; use a proven implementation.</li>
+<li><strong>Spinning burns CPU.</strong> The test spins while full or empty. Real code sleeps when empty, for example with a <a href="futex-how-mutexes-work.html">futex</a>, an eventfd, or an RTOS semaphore given from the ISR.</li>
+<li><strong>The Linux kernel</strong> has the same design built in: <code>kfifo</code>, lock-free for one reader and one writer.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>With one producer and one consumer, a ring buffer needs no lock: each side owns one counter, free-running counters make full and empty unambiguous, and a release store paired with an acquire load guarantees the data is visible before the index. Measured with 50 million items, it ran about 9 times faster than the same buffer behind a mutex, with every item delivered in order.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="c-undefined-behavior-embedded.html"><small>Previous in C for embedded</small><span>Undefined Behavior in C: When the Optimizer Deletes Your Check</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
