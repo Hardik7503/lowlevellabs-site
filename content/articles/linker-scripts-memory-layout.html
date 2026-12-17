@@ -1,0 +1,206 @@
+<!--meta
+title: Linker Scripts Explained: Placing Firmware in Flash and RAM
+description: How a linker script turns object files into a firmware image for a microcontroller: MEMORY regions, SECTIONS, the vector table, .text and .rodata in flash, .data with separate load and run addresses, .bss, stack symbols, KEEP and --gc-sections, and an ASSERT that fails the build when RAM runs out. Built for a Cortex-M4 with Clang and LLD, with the real section table, symbols and map file.
+topic: firmware
+date: 2026-12-17
+read: 13 min read
+featured: 1
+order: 25
+lede: On a PC, the operating system decides where your program lives in memory. On a microcontroller, nobody does, except you. The linker script is the file that says: vector table at the start of flash, code after it, variables in RAM, initial values copied from flash at reset. Get it wrong and the chip won't even reach main.
+-->
+<h2>What the linker does</h2>
+<p>The compiler turns each <code>.c</code> file into an object file with <strong>sections</strong>, but no final addresses: <code>.text</code> (code), <code>.rodata</code> (constants), <code>.data</code> (initialized variables), <code>.bss</code> (zero-initialized variables). The linker gathers all those sections, decides where each one goes in the target's memory, and fixes every address. The <strong>linker script</strong> tells it how. (For the section types themselves, see <a href="elf-sections-segments-symbols.html">ELF sections and symbols</a>.)</p>
+<p>A microcontroller makes this concrete. Take a Cortex-M4 with 512 KB of flash at <code>0x08000000</code> and 128 KB of RAM at <code>0x20000000</code>, a typical STM32 layout:</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 320" role="img" aria-label="Memory map: flash holds the vector table, .text and .rodata, and the load copy of .data; RAM holds .data, .bss, free space and the stack at the top. At reset, startup code copies .data from flash to RAM and zeroes .bss.">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="14">FLASH 0x08000000 (512 KB)</text>
+<rect class="cu" x="0" y="26" width="270" height="40" rx="4"/><text class="m s" x="12" y="51">.isr_vector   0x08000000</text>
+<rect class="b" x="0" y="70" width="270" height="56" rx="4"/><text class="m s" x="12" y="96">.text  .rodata</text><text class="s" x="12" y="116">code and constants</text>
+<rect class="sg" x="0" y="130" width="270" height="40" rx="4"/><text class="m s" x="12" y="155">.data load copy (LMA)</text>
+<rect class="ink" x="0" y="174" width="270" height="60" rx="4"/><text class="s" x="12" y="208">free flash</text>
+<text class="h" x="370" y="14">RAM 0x20000000 (128 KB)</text>
+<rect class="sg" x="370" y="26" width="270" height="40" rx="4"/><text class="m s" x="382" y="51">.data (VMA)  0x20000000</text>
+<rect class="b" x="370" y="70" width="270" height="40" rx="4"/><text class="m s" x="382" y="95">.bss  (zeroed)</text>
+<rect class="ink" x="370" y="114" width="270" height="70" rx="4"/><text class="s" x="382" y="152">heap / free</text>
+<rect class="wn" x="370" y="188" width="270" height="46" rx="4"/><text class="m s" x="382" y="208">stack, grows down</text><text class="m s" x="382" y="226">_estack 0x20020000</text>
+<path class="ln" d="M270 150h98V46"/><text class="s" x="282" y="142">copy at reset</text>
+<text class="s" x="0" y="268">LMA = where a section is stored. VMA = where the code expects it at run time.</text>
+<text class="s" x="0" y="288">For .data they differ: stored in flash, used in RAM.</text>
+</g>
+</svg><figcaption>Initialized variables need two homes: their starting values must survive power-off (flash), but the program writes them (RAM).</figcaption></figure>
+
+<h2>The linker script</h2>
+```c
+/* stm32.ld: minimal linker script for a Cortex-M4 with 512 KB flash and 128 KB RAM */
+ENTRY(Reset_Handler)
+
+MEMORY
+{
+  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 512K
+  RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
+}
+
+_estack = ORIGIN(RAM) + LENGTH(RAM);      /* initial stack pointer: top of RAM */
+_min_stack = 4K;                          /* fail the link if less is left */
+
+SECTIONS
+{
+  .isr_vector : { KEEP(*(.isr_vector)) } > FLASH       /* must be first in flash */
+
+  .text : {
+    *(.text*)
+    *(.rodata*)
+    . = ALIGN(4);
+  } > FLASH
+
+  .data : {                                /* runs from RAM ... */
+    _sdata = .;
+    *(.data*)
+    . = ALIGN(4);
+    _edata = .;
+  } > RAM AT > FLASH                       /* ... but is stored in flash */
+  _sidata = LOADADDR(.data);
+
+  .bss (NOLOAD) : {
+    _sbss = .;
+    *(.bss*) *(COMMON)
+    . = ALIGN(4);
+    _ebss = .;
+  } > RAM
+
+  ASSERT(_ebss + _min_stack <= _estack, "not enough RAM left for the stack")
+}
+```
+<p>Piece by piece:</p>
+<ul>
+<li><strong><code>MEMORY</code></strong> names the physical regions, with their start addresses, sizes and permissions. The linker errors out if anything overflows a region.</li>
+<li><strong><code>SECTIONS</code></strong> lists output sections in order. <code>*(.text*)</code> means "the <code>.text</code> sections, and any section whose name starts with <code>.text</code>, from every input file".</li>
+<li><strong><code>&gt; FLASH</code></strong> sets where the section lives (its VMA). <strong><code>&gt; RAM AT &gt; FLASH</code></strong> says: addresses are in RAM, but store the bytes in flash (its LMA).</li>
+<li><strong><code>.</code></strong> is the location counter, the current address. <code>_sdata = .;</code> defines a symbol at that address, so C code can find section boundaries.</li>
+<li><strong><code>KEEP</code></strong> protects the vector table from <code>--gc-sections</code>, which deletes unreferenced sections. Nothing in the code calls the vector table, so without <code>KEEP</code> it would vanish and the chip wouldn't boot.</li>
+<li><strong><code>NOLOAD</code></strong> on <code>.bss</code>: there's nothing to store, only space to reserve.</li>
+<li><strong><code>ASSERT</code></strong> turns a runtime disaster (stack crashing into data) into a build error.</li>
+</ul>
+
+<h2>Startup code uses those symbols</h2>
+<p>Nothing copies <code>.data</code> or clears <code>.bss</code> automatically. On reset, the Cortex-M core loads the stack pointer from word 0 of the vector table and jumps to the address in word 1. That reset handler has to set up C's world before calling <code>main</code> (the full sequence is in <a href="cortex-m-reset-to-main.html">from reset to main</a>):</p>
+```c
+/* startup.c: vector table and reset handler. */
+#include <stdint.h>
+extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;
+int main(void);
+
+void Reset_Handler(void)
+{
+    uint32_t *src = &_sidata, *dst = &_sdata;
+    while (dst < &_edata) *dst++ = *src++;        /* copy .data from flash to RAM */
+    for (dst = &_sbss; dst < &_ebss; ) *dst++ = 0;  /* zero .bss */
+    main();
+    for (;;) ;
+}
+void Default_Handler(void) { for (;;) ; }
+
+__attribute__((section(".isr_vector"), used))
+const void *const vectors[16] = {
+    &_estack,                 /* 0: initial SP */
+    Reset_Handler,            /* 1: reset */
+    Default_Handler,          /* 2: NMI */
+    Default_Handler,          /* 3: HardFault */
+};
+```
+<p>Note the <code>extern uint32_t _sdata</code> trick: linker symbols have an address but no storage, so C code uses <code>&amp;_sdata</code>, never <code>_sdata</code>.</p>
+<p>And one variable of each kind to place:</p>
+```c
+#include <stdint.h>
+const char banner[] = "LowLevelLabs";    /* .rodata  -> flash */
+uint32_t boot_count = 42;                 /* .data    -> flash copy + RAM */
+uint32_t samples[256];                    /* .bss     -> RAM only, zeroed */
+int main(void) { samples[0] = boot_count + banner[0]; return 0; }
+```
+
+<h2>Building and inspecting the image</h2>
+```bash
+F="--target=thumbv7em-none-eabi -mcpu=cortex-m4 -mthumb -O2 -ffreestanding -ffunction-sections -fdata-sections"
+clang $F -c startup.c && clang $F -c main.c
+ld.lld -T stm32.ld --gc-sections -Map=fw.map startup.o main.o -o fw.elf
+```
+<p>(Built with Clang and LLD; GNU <code>arm-none-eabi-gcc</code> accepts the same script. It was compiled and linked, not run: there was no board or emulator in the build environment.) The section table, in decimal:</p>
+```bash
+$ llvm-size -A fw.elf
+section             size        addr
+.isr_vector           64   134217728
+.text                176   134217808
+.data                  4   536870912
+.bss                1024   536870916
+
+$ llvm-size fw.elf
+   text	   data	    bss	    dec	    hex	filename
+    256	      4	   1024	   1284	    504	fw.elf
+```
+<p>134217728 is <code>0x08000000</code> and 536870912 is <code>0x20000000</code>: exactly where the script put them. The Berkeley-style summary is the one to watch in CI: flash use is <code>text + data</code> (260 bytes), RAM use is <code>data + bss</code> (1028 bytes, plus the stack).</p>
+<p>The symbols show every boundary the startup code relies on:</p>
+```bash
+$ llvm-nm -n fw.elf
+08000000 R vectors
+08000050 T Reset_Handler
+08000100 A _sidata
+20000000 D _sdata
+20000000 D boot_count
+20000004 D _edata
+20000004 B _sbss
+20000004 B samples
+20000404 B _ebss
+20020000 A _estack
+```
+<p><code>boot_count</code> runs at <code>0x20000000</code>, but its initial value 42 is stored at <code>_sidata</code> = <code>0x08000100</code>. <code>samples</code> takes the 1024 bytes up to <code>_ebss</code>. <code>banner</code> isn't listed: <code>main</code> only reads <code>banner[0]</code>, which the compiler could fold into a constant, so nothing referenced the string and <code>--gc-sections</code> dropped it. The program headers show the LMA/VMA split explicitly:</p>
+```bash
+$ llvm-readelf -lW fw.elf
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x010000 0x08000000 0x08000000 0x00050 0x00050 R   0x10000
+  LOAD           0x010050 0x08000050 0x08000050 0x000b0 0x000b0 R E 0x10000
+  LOAD           0x020000 0x20000000 0x08000100 0x00004 0x00004 RW  0x10000
+  LOAD           0x020004 0x20000004 0x20000004 0x00000 0x00400 RW  0x10000
+```
+<p>Third line: <code>.data</code>, virtual address in RAM, physical (load) address in flash. Fourth line: <code>.bss</code>, with a file size of zero and a memory size of 1 KB. When you convert to a raw <code>.bin</code> for flashing, only the physical addresses in flash matter.</p>
+<p>And the first 16 bytes of flash, which the CPU reads at reset:</p>
+```bash
+$ llvm-objdump -s -j .isr_vector fw.elf
+ 8000000 00000220 51000008 e1000008 e1000008  ... Q...........
+```
+<p>Read as little-endian words: initial SP <code>0x20020000</code> (top of RAM), reset vector <code>0x08000051</code>. That odd last bit is the Thumb bit: Cortex-M only runs Thumb code, and a vector with bit 0 clear causes a fault at the very first instruction.</p>
+
+<h2>Failing the build on purpose</h2>
+<p>Shrink RAM to 4 KB and the <code>ASSERT</code> fires, because 1 KB of <code>.bss</code> plus a 4 KB minimum stack no longer fits:</p>
+```bash
+$ ld.lld -T small.ld --gc-sections startup.o main.o -o small.elf
+ld.lld: error: not enough RAM left for the stack
+```
+<p>(LLD actually printed the line three times.) Without the assertion, the link would succeed and the stack would silently grow down into <code>samples</code>. See <a href="stack-overflow-detection.html">stack overflow detection</a> for catching that at run time too.</p>
+
+<h2>The map file</h2>
+<p><code>-Map=fw.map</code> writes a full report of where every input section landed. It's the first thing to open when flash fills up or a variable ends up in the wrong place:</p>
+```text
+     VMA      LMA     Size Align Out     In      Symbol
+ 8000000  8000000       40     4 .isr_vector
+ 8000050  8000050       b0     4 .text
+20000000  8000100        4     4         main.o:(.data.boot_count)
+20000004 20000004      400     4         main.o:(.bss.samples)
+```
+<p>(An excerpt of LLD's map format; GNU ld's map looks different but carries the same information.)</p>
+
+<h2>Common real-world additions</h2>
+<table>
+<thead><tr><th>Need</th><th>Linker script feature</th></tr></thead>
+<tbody>
+<tr><td>Fast code in RAM (flash wait states, or code that runs while erasing flash)</td><td>A <code>.ramfunc</code> section placed <code>&gt; RAM AT &gt; FLASH</code>, copied like <code>.data</code>, plus <code>__attribute__((section(".ramfunc")))</code></td></tr>
+<tr><td>Tightly coupled memory (Cortex-M7 DTCM/ITCM)</td><td>Extra <code>MEMORY</code> regions and sections for hot data or ISRs</td></tr>
+<tr><td>A bootloader and an application in one chip</td><td>Two scripts with different flash origins; the app's vector table at an offset, and <code>VTOR</code> pointed at it</td></tr>
+<tr><td>Data that survives a reset</td><td>A <code>NOLOAD</code> section that startup code doesn't zero</td></tr>
+<tr><td>C++ constructors, <code>__attribute__((constructor))</code></td><td><code>.init_array</code> with <code>__init_array_start</code>/<code>_end</code>, walked by startup code</td></tr>
+<tr><td>Heap for <code>malloc</code> (newlib)</td><td><code>_end</code> / <code>end</code> symbol after <code>.bss</code>, used by <code>_sbrk</code></td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The linker script maps sections to memory: vector table and code in flash, <code>.bss</code> in RAM, and <code>.data</code> with a RAM run address but a flash load address. It exports boundary symbols that the reset handler uses to copy <code>.data</code> and zero <code>.bss</code>. In the real build, <code>boot_count</code> ran at <code>0x20000000</code> with its value stored at <code>0x08000100</code>, the vector table began with SP <code>0x20020000</code> and reset vector <code>0x08000051</code>, and an <code>ASSERT</code> failed the link when the stack no longer fit.</p></div>

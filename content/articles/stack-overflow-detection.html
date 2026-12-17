@@ -1,0 +1,188 @@
+<!--meta
+title: Stack Overflows: Canaries, Guard Pages, Painting and the MPU
+description: How to detect and prevent stack overflows in C, RTOS tasks and threads: stack canaries (-fstack-protector), guard pages, stack painting to measure the high-water mark (as FreeRTOS does), static stack analysis with -fstack-usage, FreeRTOS overflow hooks, MPU guard regions and the Armv8-M stack limit registers. With real measurements: 544 bytes per frame, predicted and measured.
+topic: rtos
+date: 2026-12-17
+read: 13 min read
+order: 60
+lede: Every RTOS task gets a fixed-size stack, often just a few hundred bytes. Overrun it and the task silently overwrites whatever lies below: another task's stack, a queue, the heap. The crash comes later, somewhere unrelated. Here are the four ways to catch an overflow, each demonstrated, from cheap checks to hardware that stops it cold.
+-->
+<h2>Why stack overflows are so nasty</h2>
+<p>The stack holds return addresses, saved registers and local variables, and grows downward with each nested call. On Linux, the main thread's stack can grow to megabytes and is protected by an unmapped guard page. On a microcontroller, each RTOS task has a stack carved out of RAM, sized by a guess at design time, with <strong>nothing underneath it</strong> but other data.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Two task stacks side by side in RAM; task A's stack grows down past its limit into task B's stack, corrupting saved registers; detection options: canary at a function's frame, painted pattern at the stack bottom, guard region or MPU below the stack.">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="14">RAM (addresses decrease downward)</text>
+<rect class="b" x="0" y="28" width="300" height="56" rx="4"/><text class="s" x="14" y="52">task A stack: frames</text><text class="s" x="14" y="72">grow down ↓</text>
+<rect class="wn" x="0" y="88" width="300" height="40" rx="4"/><text class="s" x="14" y="113">overflow: past A's limit</text>
+<rect class="cu" x="0" y="132" width="300" height="56" rx="4"/><text class="s" x="14" y="156">task B stack / TCB / queue</text><text class="s" x="14" y="176">silently overwritten</text>
+<text class="h" x="350" y="14">ways to catch it</text>
+<rect class="sg" x="350" y="28" width="290" height="40" rx="4"/><text class="s" x="364" y="53">1. canary in each frame (compiler)</text>
+<rect class="sg" x="350" y="74" width="290" height="40" rx="4"/><text class="s" x="364" y="99">2. painted pattern at the bottom</text>
+<rect class="sg" x="350" y="120" width="290" height="40" rx="4"/><text class="s" x="364" y="145">3. guard page / MPU region below</text>
+<rect class="sg" x="350" y="166" width="290" height="40" rx="4"/><text class="s" x="364" y="191">4. size it right: static analysis</text>
+<text class="s" x="0" y="236">1 and 2 detect after the fact. 3 stops the first bad write. 4 prevents it at design time.</text>
+</g>
+</svg><figcaption>Without protection, an overflow corrupts a neighbour and the symptoms show up there, far from the cause.</figcaption></figure>
+
+<h2>1. Stack canaries: catch a smashed frame</h2>
+<p>With <code>-fstack-protector-strong</code>, the compiler puts a random value, the <strong>canary</strong>, between a function's local arrays and its saved return address, and checks it before returning. A buffer overflow that runs past the array must trample the canary first.</p>
+```c
+/* canary.c: a stack buffer overflow caught by -fstack-protector-strong */
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) void parse(const char *msg)
+{
+    char field[16];
+    strcpy(field, msg);                 /* no length check */
+    printf("field = %.16s\n", field);
+}
+int main(int argc, char **argv) { parse(argc > 1 ? argv[1] : "short"); return 0; }
+```
+```bash
+$ gcc -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=0 canary.c -o canary
+$ ./canary OK
+field = OK
+$ ./canary AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+*** stack smashing detected ***: terminated
+Aborted
+```
+<p>(<code>_FORTIFY_SOURCE=0</code> turns off a different check that would otherwise catch this <code>strcpy</code> earlier.) The two instructions the compiler added to <code>parse</code>, on x86-64 Linux where the canary lives in thread-local storage:</p>
+```asm
+    mov    %fs:0x28,%rax       # on entry: copy the canary into the frame
+    ...
+    sub    %fs:0x28,%rax       # on exit: compare; non-zero -> __stack_chk_fail()
+```
+<p>Canaries catch overflows of a local buffer <em>within</em> a frame. They don't catch a stack that simply grows too deep. On a microcontroller, the canary is a global, <code>__stack_chk_guard</code>, which your startup code should set to a random value, and you provide <code>__stack_chk_fail()</code> (log and reset).</p>
+
+<h2>2. Guard pages: stop the first write past the end</h2>
+<p>With an MMU, the OS leaves an <strong>unmapped page</strong> below each stack. Grow into it and the first access faults. This test gives a thread a 64 KB stack and recurses with 256-byte local arrays until it hits the guard:</p>
+```c
+/* guard.c: thread with a small stack; recursion runs into the guard page */
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+static volatile size_t depth;
+static void on_segv(int s) { (void)s; char m[64]; int n = snprintf(m, sizeof m, "SIGSEGV at depth %zu\n", depth); if (write(1, m, n) < 0) {} _exit(1); }
+__attribute__((noinline)) static void recurse(void) { char pad[256]; memset(pad, (int)depth, sizeof pad); depth++; recurse(); __asm__ volatile("" :: "r"(pad) : "memory"); }
+static void *worker(void *a)
+{
+    static char altstack[16384];                              /* the handler needs its own stack, */
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
+    sigaltstack(&ss, NULL);                                   /* and it is per thread */
+    (void)a; recurse(); return NULL;
+}
+int main(void)
+{
+    struct sigaction sa = { .sa_handler = on_segv, .sa_flags = SA_ONSTACK }; sigaction(SIGSEGV, &sa, NULL);
+    pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 64 * 1024);                /* 64 KB stack */
+    size_t g; pthread_attr_getguardsize(&at, &g); printf("stack 64 KB, guard %zu bytes\n", g); fflush(stdout);
+    pthread_t t; pthread_create(&t, &at, worker, NULL); pthread_join(t, NULL);
+    return 0;
+}
+```
+```bash
+$ gcc -O1 -pthread guard.c -o guard && ./guard
+stack 64 KB, guard 4096 bytes
+SIGSEGV at depth 212
+```
+<p>212 frames of about 288 bytes each is roughly 61 KB: the stack filled up, the next frame touched the guard page, and the fault arrived at once. A detail that bit us while writing this: the signal handler itself needs stack space, so it must run on an <strong>alternate signal stack</strong>, and that's a per-thread setting. Set it only in <code>main</code> and the handler can't run in the worker; the process just dies with a plain segmentation fault.</p>
+<p>The kernel does the same for its own stacks: with <code>CONFIG_VMAP_STACK</code>, each thread's kernel stack is allocated with <code>vmalloc</code> and followed by a guard page. On the test machine, <code>/proc/vmallocinfo</code> showed 178 such areas of exactly 20,480 bytes: 16 KB of stack plus the 4 KB guard (see <a href="kmalloc-vmalloc-gfp-flags.html">kmalloc vs vmalloc</a>).</p>
+
+<h2>3. Stack painting: how much did it really use?</h2>
+<p>Guard pages tell you that you overflowed. To size stacks well, you want the <strong>high-water mark</strong>: the deepest the stack has ever gone. The trick is to fill the stack with a known pattern before the task starts, then later count how much of the pattern is still intact. FreeRTOS does exactly this with <code>0xA5</code> bytes, and <code>uxTaskGetStackHighWaterMark()</code> reports the result. The same technique with POSIX threads:</p>
+```c
+/* paint.c: measure a thread's peak stack use by painting its stack first,
+   the way FreeRTOS's uxTaskGetStackHighWaterMark() works. */
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define STACK_SIZE (64 * 1024)
+#define PAINT 0xA5
+
+__attribute__((noinline)) static int work(int n)        /* uses ~n * 512 bytes of stack */
+{
+    volatile char buf[512];
+    memset((char *)buf, n, sizeof buf);
+    return n ? buf[0] + work(n - 1) : 0;
+}
+static void *task(void *arg) { work((int)(intptr_t)arg); return NULL; }
+
+int main(void)
+{
+    for (int depth = 10; depth <= 80; depth *= 2) {
+        uint8_t *stack = aligned_alloc(4096, STACK_SIZE);
+        memset(stack, PAINT, STACK_SIZE);                   /* 1. paint the whole stack */
+        pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setstack(&at, stack, STACK_SIZE);
+        pthread_t t; pthread_create(&t, &at, task, (void *)(intptr_t)depth);
+        pthread_join(t, NULL);
+        size_t untouched = 0;                               /* 2. stacks grow down: count from the low end */
+        while (untouched < STACK_SIZE && stack[untouched] == PAINT) untouched++;
+        printf("depth %2d: peak use %6zu bytes, never touched %6zu of %d\n",
+               depth, STACK_SIZE - untouched, untouched, STACK_SIZE);
+        free(stack);
+    }
+    return 0;
+}
+```
+```bash
+$ gcc -O1 -pthread paint.c -o paint && ./paint
+depth 10: peak use  10400 bytes, never touched  55136 of 65536
+depth 20: peak use  15840 bytes, never touched  49696 of 65536
+depth 40: peak use  26720 bytes, never touched  38816 of 65536
+depth 80: peak use  48480 bytes, never touched  17056 of 65536
+```
+<p>Each extra 10 levels added exactly 5,440 bytes: <strong>544 bytes per frame</strong>. The fixed part, about 4.4 KB at depth 10, is the thread start-up code and C library. Painting only shows the deepest path that actually ran, so drive the worst-case paths (error handling, the deepest menu, the biggest message) before trusting the number.</p>
+
+<h2>4. Static analysis: know before you run</h2>
+<p>GCC can report each function's frame size at compile time:</p>
+```bash
+$ gcc -O2 -fstack-usage -c paint.c canary.c
+$ cat paint.su canary.su
+paint.c:12:38:work.isra	544	static
+paint.c:18:14:task	16	static
+paint.c:20:5:main	144	static
+canary.c:4:32:parse	48	static
+canary.c:10:5:main	16	static
+```
+<p>544 bytes for <code>work</code>: exactly what painting measured per level. "static" means the frame size is fixed; "dynamic" would mean <code>alloca</code> or variable-length arrays, which you want to avoid in tasks. Multiply frame sizes along the deepest call chain and you get a worst case for the task. Tools such as GCC's <code>-fcallgraph-info=su</code> with a script, or commercial analysers, walk the call graph for you. Recursion and function pointers break the analysis, which is one reason safety standards like MISRA C restrict them. Then add what interrupts cost you: on a Cortex-M running an RTOS, an interrupt pushes an 8-word (32-byte) exception frame, or 26 words with lazy FPU state, onto the task's stack, and the handler itself runs on the separate main stack. On many other cores, handlers run entirely on whatever stack was active.</p>
+
+<h2>On a microcontroller</h2>
+<h3>FreeRTOS overflow checking</h3>
+```c
+/* FreeRTOSConfig.h */
+#define configCHECK_FOR_STACK_OVERFLOW 2
+
+/* called by the kernel when a task's stack has overflowed */
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
+{
+    (void)task;
+    log_fault("stack overflow in %s", name);   /* your own logging */
+    NVIC_SystemReset();
+}
+```
+<p>Method 1 checks, at every context switch, whether the saved stack pointer is past the end. Method 2 also checks that the last 16 bytes of the painted pattern are intact. Both run only at context switches, so an overflow can do damage before it's noticed, and a bad enough overflow can corrupt the kernel's own data first. They're cheap early warnings, not protection. (Configuration shown from the FreeRTOS documentation; it wasn't built here.)</p>
+
+<h3>The MPU: real protection</h3>
+<p>A Cortex-M3/M4/M7 Memory Protection Unit can mark a small region at the bottom of each task's stack as no-access, and the RTOS reprograms it on every context switch. The first write into it raises a MemManage fault immediately, before anything is corrupted. FreeRTOS-MPU, Zephyr (<code>CONFIG_MPU_STACK_GUARD</code>) and other RTOSes support this.</p>
+
+<h3>Armv8-M: a stack limit register</h3>
+<p>Cortex-M23/M33/M55/M85 add <strong><code>MSPLIM</code> and <code>PSPLIM</code></strong>: set them to the bottom of the current stack and any push below the limit faults immediately, with no MPU region used up. RTOSes for these cores set <code>PSPLIM</code> on every context switch. It's the cheapest and most precise protection available. (See <a href="rtos-context-switch-cortex-m.html">context switching on Cortex-M</a> for where PSP is saved and restored.)</p>
+
+<h2>A sizing checklist</h2>
+<ul>
+<li>Start with <code>-fstack-usage</code> numbers along each task's deepest path, plus interrupt frames.</li>
+<li>Run worst-case scenarios on target, then read each task's painted high-water mark.</li>
+<li>Keep a margin, often 25 to 50 percent above the measured peak, and re-measure after changes.</li>
+<li>Avoid large local arrays, recursion and <code>printf</code>-family calls in small tasks; <code>printf</code> alone can use hundreds of bytes.</li>
+<li>Turn on the best hardware protection your core has: <code>PSPLIM</code>, then MPU guards, then the RTOS's software check.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Canaries catch a buffer overflow inside one frame; guard pages and MPU regions stop a stack the moment it grows too far; painting measures the real high-water mark; <code>-fstack-usage</code> predicts frame sizes at build time. Here the canary aborted a 32-byte write into a 16-byte buffer, a guard page faulted a 64 KB thread at depth 212, and painting measured exactly the 544 bytes per frame that the compiler predicted. On Cortex-M, prefer hardware: PSPLIM on Armv8-M, MPU guards elsewhere.</p></div>

@@ -149,7 +149,7 @@ Verification failure
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Secure boot is a chain: immutable ROM code checks the first loader against a public key whose hash is burned into fuses, and every stage verifies the signature of the next before running it, down to the kernel (signed FIT) and root filesystem (dm-verity). In the OpenSSL simulation, a one-byte change to the kernel failed verification, and a bootloader re-signed with another key was rejected because its key hash didn't match the fuse. Close the gaps (rollback, unsigned scripts, open JTAG) or the chain is only as strong as its weakest link.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="u-boot-bootloader-explained.html"><small>Previous in Boot & platform</small><span>U-Boot Explained: Commands, Environment and Booting Linux</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="u-boot-bootloader-explained.html"><small>Previous in Boot & platform</small><span>U-Boot Explained: Commands, Environment and Booting Linux</span></a><a class="pn next" href="ab-firmware-updates-rollback.html"><small>Next in Boot & platform</small><span>A/B Firmware Updates: Surviving Power Cuts and Bad Releases</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

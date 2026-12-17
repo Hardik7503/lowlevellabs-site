@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core Dumps and GDB: Debugging a Crash After It Happened | LowLevel Labs</title>
+<meta name="description" content="How to capture and read a core dump on Linux: ulimit -c, core_pattern, systemd-coredump and coredumpctl, then GDB on the core to get the backtrace, inspect frames and variables, and find the NULL pointer. Plus the lost-printf trap, debug symbols for release builds, and core dumps on embedded Linux. With a real crashing program and its real GDB session.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/core-dumps-gdb-postmortem.html">
+<meta property="og:title" content="Core Dumps and GDB: Debugging a Crash After It Happened"><meta property="og:description" content="How to capture and read a core dump on Linux: ulimit -c, core_pattern, systemd-coredump and coredumpctl, then GDB on the core to get the backtrace, inspect frames and variables, and find the NULL pointer. Plus the lost-printf trap, debug symbols for release builds, and core dumps on embedded Linux. With a real crashing program and its real GDB session.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/core-dumps-gdb-postmortem.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/core-dumps-gdb-postmortem.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/core-dumps-gdb-postmortem.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Core Dumps and GDB: Debugging a Crash After It Happened", "description": "How to capture and read a core dump on Linux: ulimit -c, core_pattern, systemd-coredump and coredumpctl, then GDB on the core to get the backtrace, inspect frames and variables, and find the NULL pointer. Plus the lost-printf trap, debug symbols for release builds, and core dumps on embedded Linux. With a real crashing program and its real GDB session.", "datePublished": "2026-12-17", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>Core Dumps and GDB: Debugging a Crash After It Happened</h1>
+<p class="lede">A device in the field crashes once a week. You can't attach a debugger and wait. But Linux can save the crashed process's entire memory and registers to a file, the core dump, and GDB can open it later as if the program had just stopped. Here's a crash, start to finish, including the clue that printf lost.</p>
+<div class="byline"><span>12 min read</span><span>17 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/core-dumps-gdb-postmortem.png" width="1600" height="840" alt="Cover diagram: Core Dumps and GDB: Debugging a Crash After It Happened" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-a-core-dump-is">What a core dump is</a></li><li><a href="#the-crashing-program">The crashing program</a></li><li><a href="#step-1-allow-the-core-to-be-written">Step 1: allow the core to be written</a></li><li><a href="#step-2-open-it-in-gdb">Step 2: open it in GDB</a></li><li><a href="#the-clue-printf-lost">The clue printf lost</a></li><li><a href="#release-builds-symbols-without-shipping-them">Release builds: symbols without shipping them</a></li><li><a href="#core-dumps-on-embedded-linux">Core dumps on embedded Linux</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-a-core-dump-is">What a core dump is</h2>
+<p>When a process dies from a signal such as <code>SIGSEGV</code>, <code>SIGABRT</code> or <code>SIGFPE</code>, the kernel can write out a <strong>core file</strong>: an ELF file holding the process's memory mappings (stack, heap, data), each thread's registers, and notes describing which files were mapped. It's a snapshot of the exact moment of death. With the matching executable and its debug symbols, GDB can rebuild the stack, show variables and walk the call chain, without the process running.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Crash flow: the program faults, the kernel delivers SIGSEGV, the default action terminates the process and writes a core file according to core_pattern and the size limit; later GDB loads the executable with symbols plus the core file to show the backtrace and variables.">
+<g transform="translate(20,20)">
+<rect class="wn" x="0" y="0" width="150" height="60" rx="8"/><text class="h" x="14" y="24">bad access</text><text class="m s" x="14" y="46">c-&gt;calib[0]</text>
+<rect class="cu" x="190" y="0" width="150" height="60" rx="8"/><text class="h" x="204" y="24">kernel</text><text class="s" x="204" y="46">SIGSEGV, default</text>
+<rect class="b" x="380" y="0" width="260" height="60" rx="8"/><text class="h" x="394" y="24">core file</text><text class="s" x="394" y="46">memory + registers + mappings</text>
+<path class="ln" d="M150 30h38M340 30h38"/>
+<text class="s" x="190" y="84">only if ulimit -c allows it, written where core_pattern says</text>
+<rect class="sg" x="0" y="120" width="300" height="70" rx="8"/><text class="h" x="14" y="144">later, anywhere</text><text class="m s" x="14" y="168">gdb ./sensor core</text>
+<rect class="sg" x="340" y="120" width="300" height="70" rx="8"/><text class="h" x="354" y="144">needs</text><text class="s" x="354" y="166">the same binary, with symbols</text><text class="s" x="354" y="182">(or a separate .debug file)</text>
+<path class="ln" d="M510 60v58"/>
+</g>
+</svg><figcaption>The core holds data, not code. GDB combines it with the executable to make sense of addresses.</figcaption></figure>
+
+<h2 id="the-crashing-program">The crashing program</h2>
+<pre><code class="language-c">/* sensor.c: crashes on a NULL pointer deep in a call chain. */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+struct channel { const char *name; int *calib; };
+struct sensor  { int id; struct channel ch[4]; };
+
+static int read_raw(int idx) { return 1000 + idx * 10; }
+
+static int apply_calib(const struct channel *c, int raw)
+{
+    return raw * c-&gt;calib[0] / 1000;          /* calib may be NULL */
+}
+
+static int sample(struct sensor *s, int idx)
+{
+    int raw = read_raw(idx);
+    return apply_calib(&amp;s-&gt;ch[idx], raw);
+}
+
+int main(void)
+{
+    static int gain = 1024;
+    struct sensor s = { .id = 7, .ch = { { "temp", &amp;gain }, { "hum", &amp;gain }, { "press", NULL }, { "light", &amp;gain } } };
+    for (int i = 0; i &lt; 4; i++)
+        printf("%s = %d\n", s.ch[i].name, sample(&amp;s, i));
+    return 0;
+}</code></pre>
+<h2 id="step-1-allow-the-core-to-be-written">Step 1: allow the core to be written</h2>
+<p>Two settings decide whether you get a core file:</p>
+<ul>
+<li><strong>The size limit</strong>, <code>ulimit -c</code>. It's often 0 by default, meaning "no core". Set it in the shell, or with <code>LimitCORE=infinity</code> in a systemd unit.</li>
+<li><strong>Where it goes</strong>, <code>/proc/sys/kernel/core_pattern</code>. A plain name like <code>core</code> writes into the crashed process's working directory. A value starting with <code>|</code> pipes the core to a program instead: on most desktop and server distributions that's <code>systemd-coredump</code> or Ubuntu's <code>apport</code>.</li>
+</ul>
+<pre><code class="language-bash">$ cat /proc/sys/kernel/core_pattern
+core
+$ gcc -O0 -g sensor.c -o sensor
+$ ulimit -c unlimited
+$ ./sensor
+Segmentation fault      (core dumped)
+$ file core
+core: ELF 64-bit LSB core file, x86-64, version 1 (SYSV), SVR4-style, from './sensor', ...</code></pre>
+<p>(Output from the test machine, a virtual machine whose <code>core_pattern</code> is the plain <code>core</code>; the shell's job number is removed.) With systemd-coredump, cores are stored compressed under <code>/var/lib/systemd/coredump/</code>, and <code>coredumpctl list</code> and <code>coredumpctl gdb &lt;pid&gt;</code> find and open them.</p>
+
+<h2 id="step-2-open-it-in-gdb">Step 2: open it in GDB</h2>
+<p>Run GDB with the executable and the core. It immediately says why the process died and where:</p>
+<pre><code class="language-bash">$ gdb -q ./sensor core
+Core was generated by `./sensor'.
+Program terminated with signal SIGSEGV, Segmentation fault.
+#0  apply_calib (c=0x7fff53c01e68, raw=1020) at sensor.c:12
+12	    return raw * c-&gt;calib[0] / 1000;          /* calib may be NULL */</code></pre>
+<p>The faulting line, with the function's arguments. Now the questions a debugger answers. How did we get here?</p>
+<pre><code class="language-bash">(gdb) bt
+#0  apply_calib (c=0x7fff53c01e68, raw=1020) at sensor.c:12
+#1  0x... in sample (s=0x7fff53c01e40, idx=2) at sensor.c:18
+#2  0x... in main () at sensor.c:26</code></pre>
+<p>What was the bad pointer?</p>
+<pre><code class="language-bash">(gdb) print *c
+$1 = {name = 0x55acec0c300d "press", calib = 0x0}
+(gdb) print c-&gt;calib
+$2 = (int *) 0x0</code></pre>
+<p>Which call, from which caller?</p>
+<pre><code class="language-bash">(gdb) frame 1
+#1  0x... in sample (s=0x7fff53c01e40, idx=2) at sensor.c:18
+18	    return apply_calib(&amp;s-&gt;ch[idx], raw);
+(gdb) print idx
+$3 = 2
+(gdb) info locals
+raw = 1020
+(gdb) frame 2
+#2  0x... in main () at sensor.c:26
+26	        printf("%s = %d\n", s.ch[i].name, sample(&amp;s, i));
+(gdb) print s.ch
+$5 = {{name = 0x55acec0c3004 "temp", calib = 0x55acec0c5010 &lt;gain&gt;}, {name = 0x55acec0c3009 "hum", calib = 0x55acec0c5010 &lt;gain&gt;},
+      {name = 0x55acec0c300d "press", calib = 0x0}, {name = 0x55acec0c3013 "light", calib = 0x55acec0c5010 &lt;gain&gt;}}</code></pre>
+<p>(A real session, run in batch mode; return addresses shortened to <code>0x...</code>.) The full story in five commands: channel 2, "press", has no calibration table, and <code>apply_calib</code> dereferenced it. Every channel's state is still in the core, so you can see at a glance that only that one is broken. GDB even resolves <code>0x55acec0c5010</code> back to the symbol <code>&lt;gain&gt;</code>.</p>
+
+<h2 id="the-clue-printf-lost">The clue printf lost</h2>
+<p>The program prints a line per channel, so two lines should have appeared before the crash. Run it with output going to a pipe, as it would under a service manager or a log collector:</p>
+<pre><code class="language-bash">$ ./sensor | cat
+$ stdbuf -oL ./sensor | cat
+temp = 1024
+hum = 1034</code></pre>
+<p>The first run printed <strong>nothing</strong>. When standard output isn't a terminal, the C library buffers it, typically 4 KB at a time, and the buffer died with the process. The "last log line before the crash" you're relying on may simply never have been written. <code>stdbuf -oL</code> forces line buffering, and the two lines reappear. For real logging, write to <code>stderr</code> (unbuffered), use <code>setvbuf(stdout, NULL, _IOLBF, 0)</code>, or log through syslog/journald. A core dump doesn't lose it: the unflushed buffer is part of the process's memory. From a core taken during the piped run:</p>
+<pre><code class="language-bash">$ ./sensor | cat
+$ strings core | grep -E "^(temp|hum) = "
+temp = 1024
+hum = 1034
+temp = 1024</code></pre>
+<p>Both "missing" lines are there, still waiting in the stdio buffer (<code>strings</code> also found a second copy of the first line elsewhere in the process's memory).</p>
+
+<h2 id="release-builds-symbols-without-shipping-them">Release builds: symbols without shipping them</h2>
+<p>The example used <code>-O0 -g</code>. In production you'll ship optimized, stripped binaries, but you can still debug their cores if you keep the symbols separately:</p>
+<pre><code class="language-bash">gcc -O2 -g app.c -o app
+objcopy --only-keep-debug app app.debug      # keep this file in your build archive
+strip --strip-debug app                       # ship this one
+objcopy --add-gnu-debuglink=app.debug app     # tell GDB where symbols live</code></pre>
+<p>Every build should also have a unique <strong>build ID</strong> (GCC adds one by default on most distributions; <code>readelf -n app</code> shows it), so you can match a field crash to the exact symbol file. With optimization, expect some variables to show as <code>&lt;optimized out&gt;</code> and inlined functions to appear as extra frames; the backtrace is still the most valuable part.</p>
+
+<h2 id="core-dumps-on-embedded-linux">Core dumps on embedded Linux</h2>
+<ul>
+<li><strong>Storage is limited</strong>: set <code>core_pattern</code> to a pipe to your own small handler that compresses the core, or keeps only the stack, and stores it on a data partition with a size cap. <code>%e</code>, <code>%p</code> and <code>%t</code> in the pattern add the program name, PID and time.</li>
+<li><strong>Debug on the host</strong>: copy the core back and use a cross GDB (<code>gdb-multiarch</code> or <code>aarch64-linux-gnu-gdb</code>), with <code>set sysroot</code> pointing at your target's root filesystem so the libraries match.</li>
+<li><strong>Kernel crashes</strong> don't produce a user core. For those, use <code>pstore</code>/ramoops to keep the panic log across a reboot, or kdump to capture a whole-kernel image.</li>
+<li><strong>Bare-metal MCUs</strong> have their own version: a HardFault handler that saves the stacked registers (PC, LR, xPSR) and a chunk of stack to a no-init RAM section or flash, then resets. That's a core dump in miniature.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A core dump is the dead process's memory and registers, saved by the kernel when <code>ulimit -c</code> allows it and placed according to <code>core_pattern</code>. Opened with <code>gdb ./prog core</code>, the real session went straight to <code>sensor.c:12</code>, showed <code>calib = 0x0</code> on channel 2 ("press"), and printed every channel's state. Keep debug symbols for every release build, and remember that buffered stdout can swallow the last lines before a crash.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rcu-read-copy-update.html"><small>Previous in Linux systems</small><span>RCU Explained: Read-Copy-Update Without the Mystery</span></a><a class="pn next" href="ftrace-trace-events.html"><small>Next in Linux systems</small><span>ftrace and Trace Events: Watching the Linux Kernel Work</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

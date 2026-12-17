@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+<defs>
+  <pattern id="g" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="#18283d" stroke-width="1"/></pattern>
+  <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08a4b"/></marker>
+  <marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43c2b8"/></marker>
+  <marker id="am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9aa8ba"/></marker>
+  <style>
+    .t1{font:600 60px 'IBM Plex Sans Condensed';fill:#e9eef5;letter-spacing:-0.5px}
+    .t2{font:500 30px 'IBM Plex Sans Condensed';fill:#9aa8ba}
+    .chip{font:500 18px 'IBM Plex Mono';fill:#f08a4b}
+    .brand{font:600 22px 'IBM Plex Sans Condensed';fill:#e9eef5}
+    .l{font:500 17px 'IBM Plex Sans';fill:#e9eef5}
+    .s{font:400 14px 'IBM Plex Sans';fill:#9aa8ba}
+    .m{font:500 15px 'IBM Plex Mono';fill:#e9eef5}
+    .ms{font:400 13px 'IBM Plex Mono';fill:#9aa8ba}
+    .box{fill:#15253a;stroke:#34465d;stroke-width:1.5}
+    .cu{fill:#3a2416;stroke:#f08a4b;stroke-width:2}
+    .te{fill:#123331;stroke:#43c2b8;stroke-width:2}
+    .amb{fill:#352711;stroke:#f2b65a;stroke-width:2}
+    .lc{fill:none;stroke:#f08a4b;stroke-width:2.5}
+    .lt{fill:none;stroke:#43c2b8;stroke-width:2.5}
+    .lm{fill:none;stroke:#9aa8ba;stroke-width:1.8}
+    .dash{stroke-dasharray:7 6}
+    .tc{fill:#f08a4b} .tt{fill:#43c2b8} .ta{fill:#f2b65a}
+  </style>
+</defs>
+<rect width="1200" height="630" fill="#0f1b2d"/>
+<rect width="1200" height="630" fill="url(#g)"/>
+<rect x="0" y="0" width="1200" height="6" fill="#f08a4b"/>
+<text class="chip" x="64" y="88">C  /  C for embedded</text>
+<text class="t1" x="64" y="168">CRC</text>
+<text class="t1" x="64" y="236">Explained</text>
+<text class="t2" x="64" y="292">Checksums that catch corrupted data</text>
+<g transform="translate(64,548)">
+  <svg x="-6" y="-4" width="30" height="40" viewBox="20 10 60 80"><g transform="rotate(12 50 50)" fill="#f08a4b"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg>
+  <text class="brand" x="32" y="26">LowLevel <tspan fill="#f08a4b">Labs</tspan></text>
+  <text class="s" x="190" y="25">lowlevellabs.in</text>
+</g>
+<g transform="translate(600,46)">
+<rect class="box" x="0" y="0" width="540" height="84" rx="7"/>
+<text class="m" x="14" y="30">crc = (crc &gt;&gt; 1) ^ (0xEDB88320 &amp; -(crc &amp; 1));</text>
+<text class="ms" x="14" y="60">shift; XOR the polynomial when a 1 falls out</text>
+<rect class="box" x="0" y="110" width="540" height="114" rx="7"/><text class="m" x="14" y="136">check values of "123456789"</text><text class="ms" x="14" y="160">CRC-32              0xCBF43926</text><text class="ms" x="14" y="182">CRC-16/CCITT-FALSE  0x29B1</text><text class="ms" x="14" y="204">CRC-32C             0xE3069283</text>
+<text class="ms" x="0" y="262">bitwise</text><rect class="cu" x="130" y="248" width="8" height="22" rx="3"/><text class="ms" x="146" y="264">111 MB/s</text>
+<text class="ms" x="0" y="298">table</text><rect class="amb" x="130" y="284" width="33" height="22" rx="3"/><text class="ms" x="171" y="300">457 MB/s</text>
+<text class="ms" x="0" y="334">SSE4.2</text><rect class="te" x="130" y="320" width="340" height="22" rx="3"/><text class="ms" x="478" y="336">4758</text>
+<text class="ms" x="0" y="372">800,000 corrupted frames: 0 undetected</text>
+</g>
+</svg>

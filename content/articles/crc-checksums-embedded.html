@@ -1,0 +1,153 @@
+<!--meta
+title: CRC Explained: Checksums That Catch Corrupted Data
+description: How cyclic redundancy checks work and why firmware uses them for flash images, serial frames and storage: polynomial division in plain terms, the bitwise and table-driven CRC-32, CRC-16/CCITT-FALSE, the parameters that make CRCs incompatible, check values, hardware CRC (SSE4.2 CRC-32C at 4.7 GB/s), and a test of 800,000 corrupted frames.
+topic: c
+date: 2026-12-17
+read: 12 min read
+order: 70
+lede: A firmware image arrives over a noisy UART. A sector of flash wears out. A CAN frame takes a hit from a motor's spark. Before trusting the data, you want a cheap way to know it's intact. A CRC does that in a few lines of C, and it's far better at catching real-world errors than adding up the bytes.
+-->
+<h2>Why not just add the bytes?</h2>
+<p>A simple checksum, summing all bytes, misses a lot. Swap two bytes and the sum is the same. Add 1 to one byte and subtract 1 from another, same sum. Real corruption often looks exactly like that: a burst of noise that flips several neighbouring bits.</p>
+<p>A <strong>cyclic redundancy check</strong> treats the whole message as one huge binary number and computes the <strong>remainder of dividing it by a fixed polynomial</strong>. Any small change to the message changes the remainder in a way that's very hard to cancel out by accident. The standard CRC-32 is guaranteed to detect:</p>
+<ul>
+<li>every single-bit error,</li>
+<li>for a 1 KB message, every error of up to three flipped bits (at that length, CRC-32's Hamming distance is 4),</li>
+<li>every burst of errors 32 bits long or shorter,</li>
+<li>and almost everything else: a random corruption goes unnoticed with odds of about 1 in 4.3 billion (2<sup>32</sup>).</li>
+</ul>
+<p>Some polynomials add other guarantees. CRC-16/CCITT's <code>0x1021</code>, for example, contains a factor of (x+1), so it catches every error that flips an odd number of bits.</p>
+
+<h2>The division, in plain terms</h2>
+<p>CRC arithmetic is binary division with <strong>XOR instead of subtraction</strong>, so there are no carries or borrows. The procedure looks like long division at school:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Bitwise CRC: shift the register one bit at a time; whenever the bit shifted out is 1, XOR the polynomial into the register; after the last bit, the register holds the remainder, which is the CRC.">
+<g transform="translate(20,24)">
+<rect class="b" x="0" y="0" width="190" height="60" rx="8"/><text class="h" x="14" y="24">message bits</text><text class="m s" x="14" y="46">1 0 1 1 0 1 0 0 …</text>
+<rect class="cu" x="240" y="0" width="190" height="60" rx="8"/><text class="h" x="254" y="24">CRC register</text><text class="s" x="254" y="46">32 bits, starts 0xFFFFFFFF</text>
+<rect class="sg" x="480" y="0" width="160" height="60" rx="8"/><text class="h" x="494" y="24">polynomial</text><text class="m s" x="494" y="46">0x04C11DB7</text>
+<path class="ln" d="M190 30h48"/>
+<text class="h" x="0" y="112">for every bit:</text>
+<rect class="b" x="0" y="124" width="200" height="50" rx="8"/><text class="s" x="14" y="154">shift the register by 1</text>
+<rect class="wn" x="240" y="124" width="200" height="50" rx="8"/><text class="s" x="254" y="146">bit that fell out = 1?</text><text class="s" x="254" y="164">then XOR the polynomial</text>
+<rect class="sg" x="480" y="124" width="160" height="50" rx="8"/><text class="s" x="494" y="154">next bit</text>
+<path class="ln" d="M200 149h38M440 149h38"/><path class="lc" d="M560 174v24H100v-22"/>
+<text class="s" x="0" y="230">After the last bit, the register is the remainder. Many CRCs then invert it: that's the CRC.</text>
+</g>
+</svg><figcaption>Each step costs a shift and at most one XOR. Hardware does this with a shift register and a few XOR gates, which is why CRCs are everywhere in communication chips.</figcaption></figure>
+
+<h2>CRC-32 in C, two ways</h2>
+<p>The CRC-32 used by Ethernet, zlib, PNG and ZIP processes bits least-significant first ("reflected"), so the code uses the bit-reversed polynomial <code>0xEDB88320</code> and shifts right:</p>
+```c
+/* CRC-32 (zlib, Ethernet): reflected, poly 0x04C11DB7 -> reversed 0xEDB88320 */
+uint32_t crc32_bitwise(const uint8_t *p, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFF;
+    while (n--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));   /* shift; XOR poly if bit 0 was set */
+    }
+    return ~crc;
+}
+```
+<p>The <code>0xEDB88320 &amp; -(crc &amp; 1)</code> trick avoids a branch: <code>-(crc &amp; 1)</code> is either 0 or all ones, so the polynomial is XORed in only when the low bit was 1.</p>
+<p>Eight iterations per byte is slow. Since the effect of a whole byte depends only on that byte's value XORed with the register's low byte, you can precompute all 256 outcomes into a table, 1 KB of constants, and process a byte per step:</p>
+```c
+static uint32_t table[256];
+void crc32_init(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & -(c & 1));
+        table[i] = c;                                     /* effect of one whole byte */
+    }
+}
+uint32_t crc32_table(const uint8_t *p, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFF;
+    while (n--) crc = (crc >> 8) ^ table[(crc ^ *p++) & 0xFF];
+    return ~crc;
+}
+```
+<p>On a microcontroller, the table can be a <code>const</code> array in flash. If 1 KB is too much, a 16-entry table processing 4 bits at a time is a common compromise.</p>
+
+<h2>A CRC is more than a polynomial</h2>
+<p>Two "CRC-16" implementations often disagree, because a CRC is defined by six parameters, not one:</p>
+<table>
+<thead><tr><th>Parameter</th><th>CRC-32 (zlib)</th><th>CRC-16/CCITT-FALSE</th><th>CRC-32C (Castagnoli)</th></tr></thead>
+<tbody>
+<tr><td>Width</td><td>32</td><td>16</td><td>32</td></tr>
+<tr><td>Polynomial</td><td><code>0x04C11DB7</code></td><td><code>0x1021</code></td><td><code>0x1EDC6F41</code></td></tr>
+<tr><td>Initial value</td><td><code>0xFFFFFFFF</code></td><td><code>0xFFFF</code></td><td><code>0xFFFFFFFF</code></td></tr>
+<tr><td>Reflect input / output</td><td>yes / yes</td><td>no / no</td><td>yes / yes</td></tr>
+<tr><td>Final XOR</td><td><code>0xFFFFFFFF</code></td><td><code>0x0000</code></td><td><code>0xFFFFFFFF</code></td></tr>
+<tr><td>Check value of <code>"123456789"</code></td><td><code>0xCBF43926</code></td><td><code>0x29B1</code></td><td><code>0xE3069283</code></td></tr>
+</tbody>
+</table>
+<p>The last row is the important one. The <strong>check value</strong>, the CRC of the ASCII string <code>"123456789"</code>, is the standard way to confirm two implementations match. Always test against it before comparing with a device or a protocol spec.</p>
+<p>CRC-16/CCITT-FALSE isn't reflected, so it shifts left and tests the top bit:</p>
+```c
+uint16_t crc16_ccitt(const uint8_t *p, size_t n)
+{
+    uint16_t crc = 0xFFFF;
+    while (n--) {
+        crc ^= (uint16_t)(*p++) << 8;
+        for (int k = 0; k < 8; k++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+```
+
+<h2>Hardware CRC</h2>
+<p>Many CPUs compute CRCs in an instruction. x86 has <code>crc32</code> since SSE4.2, and Armv8 has <code>CRC32</code>/<code>CRC32C</code> instructions. Note that x86's computes <strong>CRC-32C</strong>, not the zlib CRC-32: a different polynomial, chosen for better error detection, and used by iSCSI, ext4 metadata, Btrfs and SCTP.</p>
+```c
+#include <nmmintrin.h>
+/* CRC-32C with the x86 SSE4.2 crc32 instruction, 8 bytes at a time */
+uint32_t crc32c_hw(const uint8_t *p, size_t n)
+{
+    uint64_t crc = 0xFFFFFFFF;
+    for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); crc = _mm_crc32_u64(crc, v); }
+    while (n--) crc = _mm_crc32_u8((uint32_t)crc, *p++);
+    return ~(uint32_t)crc;
+}
+```
+<p>Most microcontrollers have a CRC peripheral too: STM32 parts include a CRC unit (CRC-32 by default, with a configurable polynomial on many families), and a DMA channel can feed it while the CPU does something else.</p>
+
+<h2>Measured</h2>
+<p>All three versions, plus the check values, built with <code>gcc -O2 -msse4.2</code> on an Intel Xeon (2-vCPU virtual machine), hashing 16 MB of random data:</p>
+```bash
+$ ./crc
+check values for "123456789":
+  CRC-32 bitwise      0xCBF43926
+  CRC-32 table        0xCBF43926
+  CRC-16/CCITT-FALSE  0x29B1
+  CRC-32C (SSE4.2)    0xE3069283
+throughput on 16 MB:
+  bitwise                 111 MB/s  (crc 0xD6084D04)
+  table (256 x 4 B)       457 MB/s  (crc 0xD6084D04)
+  SSE4.2 CRC-32C         4758 MB/s  (crc 0x4270A61F)
+undetected errors in 200000 corrupted 1 KB frames: 1-bit 0, 2-bit 0, 3-bit 0, 8-bit 0
+```
+<p>Python's standard library agrees independently, a good habit for cross-checking:</p>
+```bash
+$ python3 -c "import zlib,binascii; print(hex(zlib.crc32(b'123456789')), hex(binascii.crc_hqx(b'123456789',0xFFFF)))"
+0xcbf43926 0x29b1
+```
+<ul>
+<li>All four check values match the published ones.</li>
+<li>The table is about <strong>4 times faster</strong> than bit-by-bit; the hardware instruction is <strong>about 10 times faster</strong> than the table (it computes a different CRC, so its result differs).</li>
+<li>Of 800,000 corrupted frames (1, 2, 3 or 8 random bit flips each), <strong>none</strong> slipped through. For 1, 2 and 3-bit errors on a 1 KB frame that's guaranteed by CRC-32's design; for 8 flips it's the 1-in-4-billion odds at work.</li>
+</ul>
+
+<h2>Using CRCs well in firmware</h2>
+<ul>
+<li><strong>Image integrity</strong>: append a CRC-32 to the firmware image at build time and have the bootloader check it before jumping. It catches incomplete or corrupted writes. It does <em>not</em> stop deliberate tampering: anyone can compute a new CRC. For that you need a signature (see <a href="secure-boot-chain-of-trust.html">secure boot</a>).</li>
+<li><strong>Serial protocols</strong>: put a CRC-16 at the end of each frame. Modbus RTU uses CRC-16/MODBUS, and CAN controllers compute a 15-bit CRC in hardware (see <a href="can-bus-socketcan.html">CAN bus</a>).</li>
+<li><strong>Stored settings</strong>: CRC each configuration block in flash or EEPROM, and fall back to defaults if it doesn't match, for example after a power cut mid-write.</li>
+<li><strong>Match the other side exactly</strong>: width, polynomial, initial value, reflection and final XOR. The check value settles any argument in one line.</li>
+<li><strong>Byte order of the stored CRC</strong> is a separate choice from the algorithm. Document it.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A CRC is the remainder of dividing your data by a fixed polynomial, using XOR instead of subtraction. It reliably catches the bit flips and bursts that simple checksums miss. A 256-entry table makes it about 4 times faster than bit-by-bit, and hardware CRC-32C ran at 4.7 GB/s here. Always confirm an implementation with the check value of <code>"123456789"</code> (<code>0xCBF43926</code> for CRC-32), and use signatures, not CRCs, where an attacker is involved.</p></div>

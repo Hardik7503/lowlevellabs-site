@@ -364,6 +364,387 @@
           ]
         }
       ]
+    },
+    {
+      "id": "embedded-kernel-foundations",
+      "title": "Embedded and kernel foundations, step by step",
+      "description": "Ten-minute walkthroughs of the ideas underneath everyday low-level work: CPU pipelines, memory ordering, the boot chain, deferred work in drivers and real-time scheduling.",
+      "videos": [
+        {
+          "slug": "inside-a-cpu-pipeline",
+          "title": "Inside a CPU pipeline: hazards, branch prediction and speculation",
+          "description": "Why the same loop ran 11.5 times faster on sorted data: pipelines, data hazards and forwarding, control hazards, branch predictors and mispredict flushes, cmov and SIMD, out-of-order execution, and Spectre.",
+          "file": "assets/videos/inside-a-cpu-pipeline.mp4",
+          "poster": "assets/videos/inside-a-cpu-pipeline.jpg",
+          "seconds": 561,
+          "date": "2026-12-17",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "Same work, 11x slower"
+            ],
+            [
+              37,
+              "What a pipeline is"
+            ],
+            [
+              90,
+              "Data hazards and forwarding"
+            ],
+            [
+              133,
+              "Control hazards"
+            ],
+            [
+              176,
+              "Speculation and flushes"
+            ],
+            [
+              218,
+              "Inside the predictor"
+            ],
+            [
+              267,
+              "Explaining the 11x"
+            ],
+            [
+              322,
+              "cmov and SIMD"
+            ],
+            [
+              368,
+              "Helping the predictor"
+            ],
+            [
+              425,
+              "Out-of-order execution"
+            ],
+            [
+              476,
+              "Spectre"
+            ],
+            [
+              522,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "A pipeline overlaps fetch, decode, execute, memory and write-back, so one instruction can finish every cycle.",
+            "Forwarding fixes most data hazards; a load used immediately still costs a bubble.",
+            "Branches are predicted and executed speculatively; a wrong guess flushes about 15 to 20 cycles of work on a big core.",
+            "Measured: random data 3.86 ns per element vs sorted 0.33 ns, about 16 cycles per miss.",
+            "cmov and SIMD remove the branch; a well-predicted branch can still beat cmov.",
+            "Speculation leaves cache traces, which Spectre exploits; kernels mitigate with masking, retpolines and barriers."
+          ],
+          "related": [
+            "branch-prediction-speculative-execution",
+            "cpu-pipeline-hazards",
+            "simd-sse-neon-vectorization",
+            "cpu-caches-lines-sets-ways"
+          ]
+        },
+        {
+          "slug": "memory-ordering-explained",
+          "title": "Memory ordering: why your flag isn't enough",
+          "description": "A flag-and-data handoff that works on x86 and fails on Arm. Compiler and CPU reordering, store buffers, x86 TSO vs weak ordering, acquire and release, what they compile to, full fences for store-then-load, and the Linux kernel's barrier APIs.",
+          "file": "assets/videos/memory-ordering-explained.mp4",
+          "poster": "assets/videos/memory-ordering-explained.jpg",
+          "seconds": 575,
+          "date": "2026-12-17",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "A bug that only appears on Arm"
+            ],
+            [
+              39,
+              "Program order vs visible order"
+            ],
+            [
+              81,
+              "Compiler reordering"
+            ],
+            [
+              130,
+              "Store buffers and weak ordering"
+            ],
+            [
+              183,
+              "Acquire and release"
+            ],
+            [
+              244,
+              "The generated instructions"
+            ],
+            [
+              290,
+              "Store-load ordering and fences"
+            ],
+            [
+              340,
+              "Which ordering to use"
+            ],
+            [
+              385,
+              "Example: a lock-free ring buffer"
+            ],
+            [
+              426,
+              "Kernel APIs and device memory"
+            ],
+            [
+              489,
+              "Rules of thumb"
+            ],
+            [
+              533,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Both the compiler and the CPU may reorder accesses that look independent to one thread.",
+            "x86 only lets a load pass an earlier store; Arm and RISC-V allow almost any reordering.",
+            "Publish with a release store and consume with an acquire load; they synchronize.",
+            "On x86 these are plain movs; on Arm they become stlr and ldar.",
+            "Store-then-load across cores needs sequential consistency or a full fence (mfence, dmb).",
+            "Kernel code uses READ_ONCE, smp_store_release, smp_load_acquire, wmb and dma_wmb."
+          ],
+          "related": [
+            "memory-ordering-barriers-atomics",
+            "lock-free-spsc-ring-buffer",
+            "cache-coherence-mesi",
+            "rcu-read-copy-update"
+          ]
+        },
+        {
+          "slug": "booting-embedded-linux",
+          "title": "Booting embedded Linux: from power-on to a shell",
+          "description": "Every stage of an Arm board's boot: boot ROM, SPL or TF-A BL2 and DRAM training, TF-A BL31 and PSCI at EL3, U-Boot and the device tree, the arm64 boot protocol, kernel start-up and initcalls, PID 1, and where secure boot fits.",
+          "file": "assets/videos/booting-embedded-linux.mp4",
+          "poster": "assets/videos/booting-embedded-linux.jpg",
+          "seconds": 605,
+          "date": "2026-12-17",
+          "topic": "boot",
+          "chapters": [
+            [
+              0,
+              "Power-on to shell, overview"
+            ],
+            [
+              33,
+              "Reset and the boot ROM"
+            ],
+            [
+              94,
+              "First stage: DRAM init"
+            ],
+            [
+              150,
+              "Exception levels and TF-A"
+            ],
+            [
+              203,
+              "U-Boot"
+            ],
+            [
+              260,
+              "The device tree"
+            ],
+            [
+              311,
+              "The arm64 boot protocol"
+            ],
+            [
+              360,
+              "Kernel start-up"
+            ],
+            [
+              414,
+              "Reading dmesg"
+            ],
+            [
+              466,
+              "init and user space"
+            ],
+            [
+              521,
+              "Where secure boot fits"
+            ],
+            [
+              562,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The boot ROM loads a small first-stage loader into on-chip SRAM, because DRAM isn't working yet.",
+            "SPL or TF-A BL2 initializes and trains DRAM, then loads the later stages.",
+            "TF-A BL31 stays resident at EL3 and implements PSCI, used by Linux to start CPU cores.",
+            "U-Boot loads the kernel Image, the device tree and an optional initramfs, and jumps with the DTB address in x0.",
+            "The kernel enables the MMU, parses the device tree, runs initcalls and probes drivers, then starts PID 1.",
+            "With secure boot, each stage verifies the next, down to dm-verity on the root filesystem."
+          ],
+          "related": [
+            "u-boot-bootloader-explained",
+            "bootloader-to-kernel-handoff",
+            "secure-boot-chain-of-trust",
+            "ab-firmware-updates-rollback"
+          ]
+        },
+        {
+          "slug": "deferring-work-in-linux-drivers",
+          "title": "Deferring work in Linux drivers: softirqs, tasklets and workqueues",
+          "description": "Why interrupt handlers must be short, and every way Linux defers the rest: softirqs and ksoftirqd, deprecated tasklets and BH workqueues, workqueues and kworker threads, threaded IRQs with IRQF_ONESHOT, and NAPI networking, with real /proc/softirqs and kworker data.",
+          "file": "assets/videos/deferring-work-in-linux-drivers.mp4",
+          "poster": "assets/videos/deferring-work-in-linux-drivers.jpg",
+          "seconds": 563,
+          "date": "2026-12-17",
+          "topic": "drivers",
+          "chapters": [
+            [
+              0,
+              "Why handlers must be short"
+            ],
+            [
+              54,
+              "Top half and bottom half"
+            ],
+            [
+              93,
+              "Softirqs"
+            ],
+            [
+              130,
+              "raise, irq_exit, ksoftirqd"
+            ],
+            [
+              184,
+              "Tasklets and BH workqueues"
+            ],
+            [
+              231,
+              "Workqueues"
+            ],
+            [
+              273,
+              "Teardown, delays, own queues"
+            ],
+            [
+              322,
+              "Reading kworker names"
+            ],
+            [
+              367,
+              "Threaded IRQs"
+            ],
+            [
+              417,
+              "NAPI: interrupts plus polling"
+            ],
+            [
+              478,
+              "How to choose"
+            ],
+            [
+              522,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The hard IRQ handler runs with its line masked and must not sleep; it does the minimum.",
+            "Softirqs are ten fixed types in the core kernel, run at irq_exit or by ksoftirqd.",
+            "Tasklets are deprecated; Linux 6.9 added BH workqueues as their replacement.",
+            "Workqueues run in kworker threads in process context, so they can sleep: the default for drivers.",
+            "Threaded IRQs with IRQF_ONESHOT suit slow I2C and SPI devices.",
+            "NAPI combines an interrupt, a NET_RX softirq poll loop and a ksoftirqd fallback."
+          ],
+          "related": [
+            "linux-workqueues-tasklets-softirqs",
+            "interrupt-context-vs-process-context",
+            "linux-network-packet-path",
+            "ftrace-trace-events"
+          ]
+        },
+        {
+          "slug": "rtos-scheduling-and-priority-inversion",
+          "title": "RTOS scheduling and priority inversion",
+          "description": "Proving periodic tasks meet their deadlines: rate-monotonic priorities, the utilization bound, response-time analysis worked step by step, a simulator check, RM vs EDF, priority inversion and the Mars Pathfinder resets, priority inheritance and ceilings, and measuring timing on real hardware.",
+          "file": "assets/videos/rtos-scheduling-and-priority-inversion.mp4",
+          "poster": "assets/videos/rtos-scheduling-and-priority-inversion.jpg",
+          "seconds": 641,
+          "date": "2026-12-17",
+          "topic": "rtos",
+          "chapters": [
+            [
+              0,
+              "The question"
+            ],
+            [
+              35,
+              "The task model"
+            ],
+            [
+              76,
+              "Rate-monotonic assignment"
+            ],
+            [
+              121,
+              "The utilization bound"
+            ],
+            [
+              164,
+              "Response-time analysis"
+            ],
+            [
+              217,
+              "Simulating the schedule"
+            ],
+            [
+              260,
+              "RM vs EDF"
+            ],
+            [
+              318,
+              "Priority inversion"
+            ],
+            [
+              375,
+              "Mars Pathfinder"
+            ],
+            [
+              436,
+              "Priority inheritance and ceiling"
+            ],
+            [
+              485,
+              "Blocking, ISRs and real WCET"
+            ],
+            [
+              535,
+              "Measuring on real hardware"
+            ],
+            [
+              590,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Describe tasks by worst-case execution time C, period T and deadline D.",
+            "Rate-monotonic: shorter period, higher priority; optimal among fixed-priority schemes.",
+            "Under n(2^(1/n) - 1) total utilization a set is proven safe; above it, use response-time analysis.",
+            "A 3-task set at 83% load passed with R = 10 <= 12; a 2-task set at 97% missed under RM but not EDF.",
+            "Priority inversion let a medium task block a high one on Mars Pathfinder; priority inheritance fixed it.",
+            "Add blocking, interrupts and overheads to the analysis, and measure worst-case times with GPIOs or trace tools."
+          ],
+          "related": [
+            "rate-monotonic-scheduling-analysis",
+            "rtos-priority-inversion",
+            "rtos-context-switch-cortex-m",
+            "cortex-m-nvic-interrupt-priorities"
+          ]
+        }
+      ]
     }
   ]
 }

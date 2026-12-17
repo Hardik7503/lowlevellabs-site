@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ftrace and Trace Events: Watching the Linux Kernel Work | LowLevel Labs</title>
+<meta name="description" content="How to use the kernel&#x27;s built-in tracer through tracefs: enabling trace events, filters, trace_marker for user-space annotations, reading the trace format and flags, and tracing workqueues and the scheduler. A real trace of a program&#x27;s openat calls and 10 ms sleeps, wake-up latency read off the timestamps, plus function tracers, trace-cmd and what to do when a kernel restricts tracing.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/ftrace-trace-events.html">
+<meta property="og:title" content="ftrace and Trace Events: Watching the Linux Kernel Work"><meta property="og:description" content="How to use the kernel&#x27;s built-in tracer through tracefs: enabling trace events, filters, trace_marker for user-space annotations, reading the trace format and flags, and tracing workqueues and the scheduler. A real trace of a program&#x27;s openat calls and 10 ms sleeps, wake-up latency read off the timestamps, plus function tracers, trace-cmd and what to do when a kernel restricts tracing.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/ftrace-trace-events.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/ftrace-trace-events.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/ftrace-trace-events.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "ftrace and Trace Events: Watching the Linux Kernel Work", "description": "How to use the kernel's built-in tracer through tracefs: enabling trace events, filters, trace_marker for user-space annotations, reading the trace format and flags, and tracing workqueues and the scheduler. A real trace of a program's openat calls and 10 ms sleeps, wake-up latency read off the timestamps, plus function tracers, trace-cmd and what to do when a kernel restricts tracing.", "datePublished": "2026-12-17", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>ftrace and Trace Events: Watching the Linux Kernel Work</h1>
+<p class="lede">Why did that thread wake up 2 ms late? Which kernel worker keeps eating CPU? Which files does this daemon really open at boot? The Linux kernel can answer all of these about itself, with no extra tools and almost no overhead, through ftrace. You drive it by writing to a few files. Here's a real trace of a small program, read line by line.</p>
+<div class="byline"><span>13 min read</span><span>17 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/ftrace-trace-events.png" width="1600" height="840" alt="Cover diagram: ftrace and Trace Events: Watching the Linux Kernel Work" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-ftrace-is">What ftrace is</a></li><li><a href="#looking-around">Looking around</a></li><li><a href="#a-program-to-trace">A program to trace</a></li><li><a href="#enable-filter-run">Enable, filter, run</a></li><li><a href="#reading-the-trace">Reading the trace</a></li><li><a href="#measuring-latency-from-the-trace">Measuring latency from the trace</a></li><li><a href="#who-s-doing-the-work-workqueue-events">Who&#x27;s doing the work? Workqueue events</a></li><li><a href="#cleaning-up">Cleaning up</a></li><li><a href="#more-tools-on-the-same-machinery">More tools on the same machinery</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-ftrace-is">What ftrace is</h2>
+<p>ftrace is the tracing framework built into the Linux kernel. It's controlled through a pseudo-filesystem, <strong>tracefs</strong>, normally at <code>/sys/kernel/tracing</code>: you enable what you want by writing to files there, and read the results from a file called <code>trace</code>. Everything is recorded into per-CPU ring buffers in memory, cheaply enough to leave on while reproducing a problem.</p>
+<p>It has two families of tools:</p>
+<ul>
+<li><strong>Trace events</strong>: about a thousand fixed tracepoints placed by kernel developers at interesting moments (a context switch, a system call, an interrupt, a block I/O completion), each recording named fields. Stable, well-documented, and what you'll use most.</li>
+<li><strong>Function tracers</strong>: <code>function</code> records every kernel function call, and <code>function_graph</code> records entries and exits with durations, using instrumentation the compiler leaves at the start of each function.</li>
+</ul>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="ftrace architecture: tracepoints and function hooks in the kernel write into per-CPU ring buffers; user space controls them by writing files in /sys/kernel/tracing and reads the output from the trace file; trace_marker lets programs add their own lines.">
+<g transform="translate(20,20)">
+<rect class="b" x="0" y="0" width="300" height="110" rx="8"/><text class="h" x="14" y="24">kernel</text><text class="s" x="14" y="50">tracepoints: sched_switch,</text><text class="s" x="14" y="70">sys_enter_openat, irq_handler_entry …</text><text class="s" x="14" y="92">function hooks (if enabled)</text>
+<rect class="cu" x="340" y="0" width="300" height="110" rx="8"/><text class="h" x="354" y="24">per-CPU ring buffers</text><text class="s" x="354" y="50">timestamped binary records</text><text class="s" x="354" y="70">buffer_size_kb per CPU</text>
+<path class="ln" d="M300 55h38"/>
+<rect class="sg" x="0" y="150" width="300" height="70" rx="8"/><text class="h" x="14" y="174">you, as root</text><text class="m s" x="14" y="198">echo 1 &gt; events/…/enable</text>
+<rect class="sg" x="340" y="150" width="300" height="70" rx="8"/><text class="h" x="354" y="174">output</text><text class="m s" x="354" y="198">cat trace   (or trace_pipe)</text>
+<path class="ln" d="M150 150v-38"/><path class="ln" d="M490 110v38"/>
+</g>
+</svg><figcaption>No daemon and no special tools: the interface is files. Tools like trace-cmd and perf are conveniences on top of the same machinery.</figcaption></figure>
+
+<h2 id="looking-around">Looking around</h2>
+<pre><code class="language-bash">$ mount -t tracefs nodev /sys/kernel/tracing     # if not already mounted
+$ cd /sys/kernel/tracing
+$ cat available_tracers
+blk function nop
+$ ls events | head
+alarmtimer amd_cpu avc block bpf_test_run bpf_trace bridge btrfs capability cgroup ...
+$ ls events/sched | head -3
+enable
+filter
+sched_kthread_stop</code></pre>
+<p>Each event directory has an <code>enable</code> file, a <code>filter</code> file and a <code>format</code> file describing its fields. A note about this machine: it's a cloud virtual machine whose kernel (6.18) offers <code>function</code> but not <code>function_graph</code>, and refuses writes to <code>current_tracer</code> and <code>set_ftrace_filter</code> (<code>Operation not permitted</code>), as kernels running in lockdown or hardened modes often do. Trace events work fully, so this article uses them. On a development board with a normal kernel config, the function tracers described at the end are available too.</p>
+
+<h2 id="a-program-to-trace">A program to trace</h2>
+<p>This program opens a file, then wakes up every 10 ms three times. It also writes to <code>trace_marker</code>, a special file that inserts text into the kernel trace, so user-space steps line up with kernel events:</p>
+<pre><code class="language-c">/* periodic.c: open a config file, then wake every 10 ms three times,
+   writing markers into the trace so user-space steps line up with kernel events. */
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+static int marker_fd = -1;
+static void mark(const char *s) { if (marker_fd &gt;= 0 &amp;&amp; write(marker_fd, s, strlen(s)) &lt; 0) {} }
+
+int main(void)
+{
+    marker_fd = open("/sys/kernel/tracing/trace_marker", O_WRONLY);
+    mark("periodic: start");
+    int fd = open("/etc/hostname", O_RDONLY);
+    if (fd &gt;= 0) close(fd);
+    struct timespec ts = { 0, 10 * 1000 * 1000 };
+    for (int i = 0; i &lt; 3; i++) {
+        nanosleep(&amp;ts, NULL);
+        mark("periodic: tick");
+    }
+    return 0;
+}</code></pre>
+<h2 id="enable-filter-run">Enable, filter, run</h2>
+<pre><code class="language-bash">T=/sys/kernel/tracing
+echo 0 &gt; $T/tracing_on; echo &gt; $T/trace                    # stop and clear
+echo 'comm == "periodic"' &gt; $T/events/syscalls/sys_enter_openat/filter
+echo 'comm == "periodic"' &gt; $T/events/syscalls/sys_exit_openat/filter
+echo 1 &gt; $T/events/syscalls/sys_enter_openat/enable
+echo 1 &gt; $T/events/syscalls/sys_exit_openat/enable
+echo 'next_comm == "periodic" || prev_comm == "periodic"' &gt; $T/events/sched/sched_switch/filter
+echo 'comm == "periodic"' &gt; $T/events/sched/sched_wakeup/filter
+echo 1 &gt; $T/events/sched/sched_switch/enable
+echo 1 &gt; $T/events/sched/sched_wakeup/enable
+echo 1 &gt; $T/tracing_on; ./periodic; echo 0 &gt; $T/tracing_on
+cat $T/trace</code></pre>
+<p><strong>Filters</strong> are evaluated in the kernel, before anything is written to the buffer, so a busy system doesn't flood the trace with other processes. They can test any field listed in the event's <code>format</code> file.</p>
+
+<h2 id="reading-the-trace">Reading the trace</h2>
+<p>The real result (spacing compressed):</p>
+<pre><code class="language-text"> periodic-6311 [000] ..... 809.469946: sys_openat(dfd: 0xffffff9c, filename: 0x7f0ed1bd338f, flags: 0x80000, mode: 0)
+ periodic-6311 [000] ..... 809.469949: sys_openat -&gt; 0x3
+ periodic-6311 [000] ..... 809.469959: sys_openat(dfd: 0xffffff9c, filename: 0x7f0ed1b9b140, flags: 0x80000, mode: 0)
+ periodic-6311 [000] ..... 809.469961: sys_openat -&gt; 0x3
+ periodic-6311 [000] ..... 809.470098: sys_openat(dfd: 0xffffff9c, filename: 0x55d1f418a008, flags: 1, mode: 0)
+ periodic-6311 [000] ..... 809.470107: sys_openat -&gt; 0x3
+ periodic-6311 [000] ...1. 809.470109: tracing_mark_write: periodic: start
+ periodic-6311 [000] ..... 809.470110: sys_openat(dfd: 0xffffff9c, filename: 0x55d1f418a039, flags: 0, mode: 0)
+ periodic-6311 [000] ..... 809.470112: sys_openat -&gt; 0x4
+ periodic-6311 [000] d..2. 809.470123: sched_switch: prev_comm=periodic prev_pid=6311 prev_prio=120 prev_state=S ==&gt; next_comm=swapper/0 next_pid=0 next_prio=120
+ &lt;idle&gt;-0 [000] dNh4. 809.480189: sched_wakeup: comm=periodic pid=6311 prio=120 target_cpu=000
+ &lt;idle&gt;-0 [000] d..2. 809.480202: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==&gt; next_comm=periodic next_pid=6311 next_prio=120
+ periodic-6311 [000] ...1. 809.480214: tracing_mark_write: periodic: tick
+ periodic-6311 [000] d..2. 809.480219: sched_switch: prev_comm=periodic prev_pid=6311 prev_prio=120 prev_state=S ==&gt; next_comm=swapper/0 next_pid=0 next_prio=120
+ &lt;idle&gt;-0 [000] dNh4. 809.490323: sched_wakeup: comm=periodic pid=6311 prio=120 target_cpu=000
+ &lt;idle&gt;-0 [000] d..2. 809.490338: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==&gt; next_comm=periodic next_pid=6311 next_prio=120
+ periodic-6311 [000] ...1. 809.490352: tracing_mark_write: periodic: tick
+ periodic-6311 [000] d..2. 809.490359: sched_switch: prev_comm=periodic prev_pid=6311 prev_prio=120 prev_state=S ==&gt; next_comm=swapper/0 next_pid=0 next_prio=120
+ &lt;idle&gt;-0 [000] dNh4. 809.500469: sched_wakeup: comm=periodic pid=6311 prio=120 target_cpu=000
+ &lt;idle&gt;-0 [000] d..2. 809.500489: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==&gt; next_comm=periodic next_pid=6311 next_prio=120
+ periodic-6311 [000] ...1. 809.500500: tracing_mark_write: periodic: tick
+ periodic-6311 [000] d..2. 809.500657: sched_switch: prev_comm=periodic prev_pid=6311 prev_prio=120 prev_state=Z ==&gt; next_comm=swapper/0 next_pid=0 next_prio=120</code></pre>
+<p>Each line is <strong>task-PID</strong>, <strong>[CPU]</strong>, a set of <strong>flags</strong>, a <strong>timestamp</strong> in seconds, then the event and its fields. The flags column is worth learning:</p>
+<table>
+<thead><tr><th>Position</th><th>Meaning</th><th>Seen here</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>d</code>: interrupts disabled</td><td>every <code>sched_switch</code>: the scheduler runs with interrupts off</td></tr>
+<tr><td>2</td><td><code>N</code>: a reschedule is needed</td><td>the wake-ups set it: the woken task should run</td></tr>
+<tr><td>3</td><td><code>h</code>: hard IRQ, <code>s</code>: softirq</td><td>the wake-ups happen inside the timer interrupt</td></tr>
+<tr><td>4</td><td>preemption-disable depth</td><td>2 or 4 inside the scheduler</td></tr>
+</tbody>
+</table>
+<p>Now the story the trace tells:</p>
+<ul>
+<li><strong>Four <code>openat</code> calls, not one.</strong> Before <code>main</code> runs, the dynamic loader opens <code>/etc/ld.so.cache</code> and <code>libc.so.6</code>, both with <code>flags: 0x80000</code> (<code>O_CLOEXEC</code>) and both returning fd 3, closed and reused. Then our <code>trace_marker</code> (<code>flags: 1</code> = <code>O_WRONLY</code>), then <code>/etc/hostname</code> as fd 4. (Syscall events record pointer arguments, not the strings; <code>strace</code> confirmed the names, see below. Loader behaviour is covered in <a href="dynamic-linking-plt-got.html">dynamic linking</a>.)</li>
+<li><strong>Sleeping</strong> appears as <code>sched_switch</code> with <code>prev_state=S</code> (interruptible sleep), handing the CPU to <code>swapper/0</code>, the idle task.</li>
+<li><strong>Waking</strong>: 10.066 ms later, at <code>809.480189</code>, the timer interrupt (<code>h</code> flag) runs <code>sched_wakeup</code>, and 13 µs after that the scheduler switches back to <code>periodic</code>.</li>
+<li><strong>Exiting</strong>: the last <code>sched_switch</code> shows <code>prev_state=Z</code>, a zombie, waiting for its parent to collect the exit status (see <a href="linux-processes-fork-exec.html">processes, fork and exec</a>).</li>
+</ul>
+
+<p>The same run under <code>strace</code>, which decodes the file names the trace only showed as pointers:</p>
+<pre><code class="language-bash">$ strace -e trace=openat,close ./periodic
+openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3
+close(3)                                = 0
+openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libc.so.6", O_RDONLY|O_CLOEXEC) = 3
+close(3)                                = 0
+openat(AT_FDCWD, "/sys/kernel/tracing/trace_marker", O_WRONLY) = 3
+openat(AT_FDCWD, "/etc/hostname", O_RDONLY) = 4
+close(4)                                = 0
++++ exited with 0 +++</code></pre>
+<p>strace is the better tool for "what did this process ask for"; ftrace is the better tool for "what did the kernel do around it", like the scheduling below, and it costs far less, because strace stops the process at every system call.</p>
+
+<h2 id="measuring-latency-from-the-trace">Measuring latency from the trace</h2>
+<p>For each tick, the timestamps give the sleep overshoot (from going to sleep to the wake-up) and the wake-up latency (from wake-up to running):</p>
+<table>
+<thead><tr><th>Tick</th><th>Slept at</th><th>Woken at</th><th>Sleep length</th><th>Running at</th><th>Wake-to-run</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>809.470123</td><td>809.480189</td><td>10.066 ms</td><td>809.480202</td><td>13 µs</td></tr>
+<tr><td>2</td><td>809.480219</td><td>809.490323</td><td>10.104 ms</td><td>809.490338</td><td>15 µs</td></tr>
+<tr><td>3</td><td>809.490359</td><td>809.500469</td><td>10.110 ms</td><td>809.500489</td><td>20 µs</td></tr>
+</tbody>
+</table>
+<p>Each sleep ran about 70–110 µs over the requested 10 ms (timer slack and the hrtimer path, covered in <a href="linux-timers-hrtimers-timerfd.html">Linux timers</a>), and the task was back on the CPU 13–20 µs after waking, on an otherwise idle CPU in a virtual machine. This is exactly the analysis you need when a real-time thread misses deadlines: the trace shows whether the time went to a late wake-up, or to waiting for the CPU behind another task.</p>
+
+<h2 id="who-s-doing-the-work-workqueue-events">Who's doing the work? Workqueue events</h2>
+<p>Kernel worker threads are opaque in <code>top</code>. Their trace events name the actual work function. Tracing workqueue execution for one second around a <code>sync</code>:</p>
+<pre><code class="language-bash">$ echo 1 &gt; $T/events/workqueue/workqueue_execute_start/enable
+$ echo 1 &gt; $T/tracing_on; sync; sleep 1; echo 0 &gt; $T/tracing_on
+$ grep -v "^#" $T/trace | head -4
+ kworker/u8:1-36 [001] ..... 819.175872: workqueue_execute_start: work struct 00000000dfe9d34f: function wb_workfn
+ kworker/1:1H-47 [001] ..... 819.175957: workqueue_execute_start: work struct 000000009287c369: function blk_mq_run_work_fn
+ kworker/1:1H-47 [001] ..... 819.176146: workqueue_execute_start: work struct 000000009287c369: function blk_mq_run_work_fn
+ kworker/u8:2-38 [001] ..... 819.176415: workqueue_execute_start: work struct 00000000ca967911: function ext4_end_io_rsv_work
+$ awk '/workqueue_execute_start/{print $NF}' $T/trace | sort | uniq -c | sort -rn | head -5
+     15 ext4_end_io_rsv_work
+     14 blk_mq_run_work_fn
+      4 free_filter_list_work
+      1 wb_workfn
+      1 wb_update_bandwidth_workfn</code></pre>
+<p>The whole write path of <code>sync</code> in one view: the writeback worker (<code>wb_workfn</code>) flushing dirty pages, the block layer dispatching requests on the high-priority pool (<code>kworker/1:1H</code>), and ext4 finishing the I/O. When a kworker eats CPU on a device, this is how you find the guilty function (background in <a href="linux-workqueues-tasklets-softirqs.html">workqueues</a> and <a href="linux-page-cache-writeback.html">page cache writeback</a>).</p>
+
+<h2 id="cleaning-up">Cleaning up</h2>
+<p>Tracing state is global and persists until reboot, so put things back when done:</p>
+<pre><code class="language-bash">echo 0 &gt; $T/tracing_on
+echo 0 &gt; $T/events/enable                 # disable every event
+for f in $T/events/*/*/filter; do echo 0 &gt; $f; done 2&gt;/dev/null   # clear filters
+echo &gt; $T/trace                           # empty the buffer
+echo 1 &gt; $T/tracing_on</code></pre>
+<h2 id="more-tools-on-the-same-machinery">More tools on the same machinery</h2>
+<ul>
+<li><strong>Function tracing</strong> (where the kernel allows it): <code>echo function_graph &gt; current_tracer</code>, limit it with <code>echo vfs_read &gt; set_graph_function</code>, and you get a call tree with per-function durations.</li>
+<li><strong>trace-cmd</strong> wraps everything above: <code>trace-cmd record -e sched_switch -e sched_wakeup ./periodic</code> then <code>trace-cmd report</code>. Its files open in <strong>KernelShark</strong>, a graphical timeline.</li>
+<li><strong>Histogram triggers</strong> (<code>CONFIG_HIST_TRIGGERS</code>) aggregate events in the kernel, for example a latency histogram per task. This test kernel wasn't built with them.</li>
+<li><strong>perf</strong> and <strong>bpftrace</strong> use the same tracepoints, adding counters, stack traces and scripting.</li>
+<li><strong>Boot-time tracing</strong>: <code>trace_event=sched:sched_switch</code> on the kernel command line starts tracing before user space exists, useful for slow boots.</li>
+<li><strong>On embedded boards</strong>, keep <code>CONFIG_FTRACE</code> and the event tracers enabled in development kernels. The overhead of disabled tracepoints is a few no-op instructions.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>ftrace is the kernel's built-in tracer, driven by writing files under <code>/sys/kernel/tracing</code>. Trace events plus in-kernel filters gave a clean timeline of one program: four <code>openat</code> calls (two from the loader), three 10 ms sleeps that ran 66–110 µs long, and wake-to-run latencies of 13–20 µs, all read straight off the timestamps. Use <code>trace_marker</code> to line up your own code with kernel events, workqueue events to unmask busy kworkers, and always clean up after tracing.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="core-dumps-gdb-postmortem.html"><small>Previous in Linux systems</small><span>Core Dumps and GDB: Debugging a Crash After It Happened</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
