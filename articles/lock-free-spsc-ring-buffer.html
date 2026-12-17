@@ -207,7 +207,7 @@ int uart_getc(void)                          /* consumer, main loop */
 
 <div class="key"><strong>Key takeaway</strong>
 <p>With one producer and one consumer, a ring buffer needs no lock: each side owns one counter, free-running counters make full and empty unambiguous, and a release store paired with an acquire load guarantees the data is visible before the index. Measured with 50 million items, it ran about 9 times faster than the same buffer behind a mutex, with every item delivered in order.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="c-undefined-behavior-embedded.html"><small>Previous in C for embedded</small><span>Undefined Behavior in C: When the Optimizer Deletes Your Check</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="c-undefined-behavior-embedded.html"><small>Previous in C for embedded</small><span>Undefined Behavior in C: When the Optimizer Deletes Your Check</span></a><a class="pn next" href="crc-checksums-embedded.html"><small>Next in C for embedded</small><span>CRC Explained: Checksums That Catch Corrupted Data</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding Memory Bugs with AddressSanitizer and Valgrind | LowLevel Labs</title>
+<meta name="description" content="Four classic C memory bugs (heap overflow, use-after-free, leak, uninitialized read) that run &quot;fine&quot; without tools, and exactly what AddressSanitizer, LeakSanitizer and Valgrind report for each, with real output. How each tool works (shadow memory vs binary instrumentation), what they cost, why the optimizer can hide a leak, and how to use them for embedded code.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/asan-valgrind-memory-bugs.html">
+<meta property="og:title" content="Finding Memory Bugs with AddressSanitizer and Valgrind"><meta property="og:description" content="Four classic C memory bugs (heap overflow, use-after-free, leak, uninitialized read) that run &quot;fine&quot; without tools, and exactly what AddressSanitizer, LeakSanitizer and Valgrind report for each, with real output. How each tool works (shadow memory vs binary instrumentation), what they cost, why the optimizer can hide a leak, and how to use them for embedded code.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/asan-valgrind-memory-bugs.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/asan-valgrind-memory-bugs.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/asan-valgrind-memory-bugs.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Finding Memory Bugs with AddressSanitizer and Valgrind", "description": "Four classic C memory bugs (heap overflow, use-after-free, leak, uninitialized read) that run \"fine\" without tools, and exactly what AddressSanitizer, LeakSanitizer and Valgrind report for each, with real output. How each tool works (shadow memory vs binary instrumentation), what they cost, why the optimizer can hide a leak, and how to use them for embedded code.", "datePublished": "2026-12-17", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>Finding Memory Bugs with AddressSanitizer and Valgrind</h1>
+<p class="lede">A buffer overflow by one byte. A pointer used after free. Both ran without a crash and printed plausible output. That's what makes memory bugs dangerous: they work in testing and corrupt something weeks later in the field. Two tools catch them the moment they happen, with the exact line. Here's what they report on four real bugs.</p>
+<div class="byline"><span>13 min read</span><span>17 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/asan-valgrind-memory-bugs.png" width="1600" height="840" alt="Cover diagram: Finding Memory Bugs with AddressSanitizer and Valgrind" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#four-bugs-that-work">Four bugs that &quot;work&quot;</a></li><li><a href="#addresssanitizer-compile-it-in">AddressSanitizer: compile it in</a></li><li><a href="#valgrind-no-recompiling">Valgrind: no recompiling</a></li><li><a href="#which-tool-when">Which tool when</a></li><li><a href="#what-about-embedded-targets">What about embedded targets?</a></li></ol></aside>
+<article class="prose">
+<h2 id="four-bugs-that-work">Four bugs that "work"</h2>
+<pre><code class="language-c">/* bugs.c: four classic memory bugs, selected by argv[1]. */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+static void overflow(void)       /* 1: heap buffer overflow by one */
+{
+    char *name = malloc(8);
+    strcpy(name, "LowLevel");            /* 8 chars + '\0' = 9 bytes */
+    printf("%s\n", name);
+    free(name);
+}
+static void use_after_free(void) /* 2: use after free */
+{
+    int *cfg = malloc(4 * sizeof *cfg);
+    cfg[0] = 115200;
+    free(cfg);
+    printf("baud = %d\n", cfg[0]);
+}
+static void leak(void)           /* 3: memory leak */
+{
+    for (int i = 0; i &lt; 3; i++) {
+        char *pkt = malloc(1500);
+        pkt[0] = (char)i;                 /* never freed */
+    }
+}
+static void uninit(void)         /* 4: branch on uninitialized heap memory */
+{
+    int *flags = malloc(sizeof *flags);
+    if (*flags &amp; 1) puts("enabled");
+    else            puts("disabled");
+    free(flags);
+}
+
+int main(int argc, char **argv)
+{
+    switch (argc &gt; 1 ? atoi(argv[1]) : 0) {
+    case 1: overflow(); break;
+    case 2: use_after_free(); break;
+    case 3: leak(); break;
+    case 4: uninit(); break;
+    default: puts("usage: bugs 1|2|3|4");
+    }
+    return 0;
+}</code></pre>
+<p>Built normally with <code>gcc -O0 -g</code> and run (GCC 13, x86-64 Linux):</p>
+<pre><code class="language-bash">$ for i in 1 2 3 4; do ./bugs_plain $i; echo " (exit $?)"; done
+LowLevel
+ (exit 0)
+baud = 1503914057
+ (exit 0)
+ (exit 0)
+disabled
+ (exit 0)</code></pre>
+<p>No crash, exit code 0 every time. The overflow printed the right text. The use-after-free printed garbage that could pass for a number. The leak and the uninitialized read gave no sign at all. (GCC did print a compile-time warning for the <code>strcpy</code>, because both sizes were constants. Real overflows usually involve run-time lengths, which no warning can see.)</p>
+
+<h2 id="addresssanitizer-compile-it-in">AddressSanitizer: compile it in</h2>
+<p><strong>AddressSanitizer</strong> (ASan) is a compiler feature in GCC and Clang. Build with <code>-fsanitize=address</code>, and every memory access is checked at run time.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 260" role="img" aria-label="ASan shadow memory: every 8 bytes of application memory have one shadow byte saying how many are addressable; allocations are surrounded by poisoned redzones and freed memory is poisoned and quarantined, so any access to them is reported.">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="14">heap with ASan: malloc(8)</text>
+<rect class="wn" x="0" y="28" width="150" height="44" rx="4"/><text class="s" x="14" y="55">redzone (poisoned)</text>
+<rect class="sg" x="154" y="28" width="150" height="44" rx="4"/><text class="m s" x="168" y="55">8 usable bytes</text>
+<rect class="wn" x="308" y="28" width="150" height="44" rx="4"/><text class="s" x="322" y="55">redzone (poisoned)</text>
+<rect class="cu" x="490" y="28" width="150" height="44" rx="4"/><text class="s" x="504" y="47">freed: poisoned,</text><text class="s" x="504" y="64">held in quarantine</text>
+<text class="h" x="0" y="118">shadow memory: 1 byte describes 8 bytes</text>
+<rect class="b" x="0" y="130" width="640" height="44" rx="4"/><text class="m s" x="14" y="157">shadow = *((addr &gt;&gt; 3) + offset);  if (shadow != 0 &amp;&amp; …) report_error(addr);</text>
+<text class="s" x="0" y="210">The compiler inserts that check before every load and store. A one-byte overflow lands in a redzone,</text>
+<text class="s" x="0" y="230">and a use-after-free hits quarantined memory, so both are reported at the exact instruction.</text>
+</g>
+</svg><figcaption>ASan reserves a "shadow" region (one-eighth of the address space) that records which bytes are valid. Checking it is a shift, a load and a compare.</figcaption></figure>
+<p>Bug 1, the overflow (addresses trimmed; the real report also has a shadow-memory map):</p>
+<pre><code class="language-bash">$ gcc -O1 -g -fsanitize=address -fno-omit-frame-pointer bugs.c -o bugs_asan
+$ ./bugs_asan 1
+==4002==ERROR: AddressSanitizer: heap-buffer-overflow on address ...
+WRITE of size 9 at 0x502000000018 thread T0
+    #0 in strcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:79
+    #1 in overflow /home/claude/scratch/b5/asan/bugs.c:9
+    #2 in main /home/claude/scratch/b5/asan/bugs.c:38
+0x502000000018 is located 0 bytes after 8-byte region [0x502000000010,0x502000000018)
+allocated by thread T0 here:
+    #0 in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 in overflow /home/claude/scratch/b5/asan/bugs.c:8</code></pre>
+<p>It names the bug, the size of the bad write (9 bytes), the line that did it (<code>bugs.c:9</code>), and where the 8-byte block was allocated (<code>bugs.c:8</code>). Then it stops the program, so the corruption never spreads.</p>
+<p>Bug 2, use-after-free:</p>
+<pre><code class="language-bash">$ ./bugs_asan 2
+==4007==ERROR: AddressSanitizer: heap-use-after-free on address ...
+READ of size 4 at 0x502000000010 thread T0
+    #0 in use_after_free /home/claude/scratch/b5/asan/bugs.c:18
+    #1 in main /home/claude/scratch/b5/asan/bugs.c:39
+0x502000000010 is located 0 bytes inside of 16-byte region [0x502000000010,0x502000000020)
+freed by thread T0 here:
+    #0 in free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52
+    #1 in use_after_free /home/claude/scratch/b5/asan/bugs.c:17</code></pre>
+<p>Three stack traces in one report: where the bad read happened, where the block was freed, and (further down) where it was allocated. Freed blocks go into a quarantine instead of being reused immediately, which is what lets ASan recognize the stale pointer.</p>
+
+<h3>The leak that vanished</h3>
+<p>Bug 3 under the same <code>-O1</code> ASan build printed nothing at all:</p>
+<pre><code class="language-bash">$ ./bugs_asan 3; echo "exit $?"
+exit 0</code></pre>
+<p>LeakSanitizer (built into ASan on Linux) checks for leaks at exit, but there was nothing to find: the optimizer noticed the 1500-byte buffers were written and never read, and <strong>deleted the <code>malloc</code> calls entirely</strong>. Rebuilt at <code>-O0</code>:</p>
+<pre><code class="language-bash">$ gcc -O0 -g -fsanitize=address bugs.c -o bugs_asan0 &amp;&amp; ./bugs_asan0 3
+=================================================================
+ERROR: LeakSanitizer: detected memory leaks
+Direct leak of 4500 byte(s) in 3 object(s) allocated from:
+    #0 in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 in leak /home/claude/scratch/b5/asan/bugs.c:23
+    #2 in main /home/claude/scratch/b5/asan/bugs.c:40</code></pre>
+<p>A useful lesson about all dynamic tools: they only see what the compiled program actually does. In real code the buffers would be used, so the leak would survive optimization and be reported.</p>
+
+<h2 id="valgrind-no-recompiling">Valgrind: no recompiling</h2>
+<p><strong>Valgrind</strong>'s Memcheck tool takes the opposite approach. It runs your unmodified binary on a synthetic CPU, translating and instrumenting every instruction as it goes, and tracks the state of every byte and every bit of memory. That's slower, but it needs no rebuild, and it catches something ASan doesn't: <strong>uses of uninitialized values</strong>.</p>
+<pre><code class="language-bash">$ valgrind -q --track-origins=yes ./bugs_plain 4
+Conditional jump or move depends on uninitialised value(s)
+   at 0x1092C3: uninit (bugs.c:30)
+   by 0x109360: main (bugs.c:41)
+ Uninitialised value was created by a heap allocation
+   at 0x4846828: malloc (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x1092B3: uninit (bugs.c:29)
+   by 0x109360: main (bugs.c:41)
+
+disabled</code></pre>
+<p>It reports at the <code>if</code>, the moment an uninitialized value decides the program's path, and <code>--track-origins=yes</code> points back to the <code>malloc</code> that produced it. Merely copying uninitialized bytes isn't reported; only acting on them is, which keeps false alarms down.</p>
+<p>The leak, from the plain <code>-O0</code> build:</p>
+<pre><code class="language-bash">$ valgrind --leak-check=full ./bugs_plain 3
+    in use at exit: 4,500 bytes in 3 blocks
+4,500 bytes in 3 blocks are definitely lost in loss record 1 of 1
+   at 0x4846828: malloc (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x109359: main (bugs.c:40)
+LEAK SUMMARY:
+   definitely lost: 4,500 bytes in 3 blocks</code></pre>
+<p>"Definitely lost" means no pointer to the blocks exists anywhere; those are true leaks. (Valgrind's stack here lists <code>main</code> at the call site, line 40, rather than the <code>malloc</code> line inside <code>leak()</code> that ASan showed.) And the use-after-free:</p>
+<pre><code class="language-bash">$ valgrind -q ./bugs_plain 2
+Invalid read of size 4
+   at 0x109247: use_after_free (bugs.c:18)
+   by 0x109352: main (bugs.c:39)
+ Address 0x4a7e040 is 0 bytes inside a block of size 16 free'd
+   at 0x484988F: free (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x109242: use_after_free (bugs.c:17)
+ Block was alloc'd at
+   at 0x4846828: malloc (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+   by 0x109228: use_after_free (bugs.c:15)
+
+baud = 115200</code></pre>
+<p>Note the last line: under Valgrind, the program printed the "right" value, because Valgrind doesn't reuse freed memory straight away. The bug changes its symptoms depending on how memory is managed, which is exactly why it's so hard to find without a tool.</p>
+
+<h2 id="which-tool-when">Which tool when</h2>
+<table>
+<thead><tr><th></th><th>AddressSanitizer</th><th>Valgrind Memcheck</th></tr></thead>
+<tbody>
+<tr><td>How</td><td>Compiler instrumentation + shadow memory</td><td>Runs the binary on an instrumented virtual CPU</td></tr>
+<tr><td>Rebuild needed</td><td>Yes (<code>-fsanitize=address</code>)</td><td>No</td></tr>
+<tr><td>Typical slowdown</td><td>About 2×</td><td>About 10–50×</td></tr>
+<tr><td>Heap overflow, use-after-free</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>Stack and global overflows</td><td>Yes</td><td>Mostly no</td></tr>
+<tr><td>Uninitialized reads</td><td>No (use MemorySanitizer, Clang only)</td><td>Yes</td></tr>
+<tr><td>Leaks</td><td>Yes (LeakSanitizer)</td><td>Yes</td></tr>
+<tr><td>Third-party binaries</td><td>Only what you rebuild</td><td>Everything in the process</td></tr>
+</tbody>
+</table>
+<p>A practical setup: run unit tests with <code>-fsanitize=address,undefined</code> on every commit (see <a href="c-undefined-behavior-embedded.html">undefined behavior</a> for UBSan), and run Valgrind occasionally, or when chasing an uninitialized-value bug. For data races between threads, ThreadSanitizer (<code>-fsanitize=thread</code>) fills the gap, as used in the <a href="lock-free-spsc-ring-buffer.html">ring buffer</a> article.</p>
+
+<h2 id="what-about-embedded-targets">What about embedded targets?</h2>
+<p>Neither tool runs on a bare-metal microcontroller: ASan needs a large shadow region and a runtime, and Valgrind needs an OS. What works:</p>
+<ul>
+<li><strong>Test logic on the host.</strong> Keep hardware access behind a thin layer, compile the rest for x86 or Arm Linux, and run it under ASan and Valgrind in CI. Most memory bugs live in parsing and buffer handling, which ports easily.</li>
+<li><strong>On embedded Linux</strong>, both tools work on Arm boards (Valgrind supports 32- and 64-bit Arm), and the kernel has its own <strong>KASAN</strong> for driver code.</li>
+<li><strong>On microcontrollers</strong>, use cheaper guards: heap implementations with canaries and integrity checks, the MPU to trap null-pointer and out-of-region accesses, and stack checking (see <a href="stack-overflow-detection.html">stack overflow detection</a>).</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Memory bugs often run cleanly: here an overflow and a use-after-free exited with code 0. AddressSanitizer, compiled in with <code>-fsanitize=address</code>, stopped both at the exact line with allocation and free stacks, at about 2× cost. Valgrind needed no rebuild and also caught a branch on uninitialized memory, at a much bigger slowdown. Run sanitizers in your tests, remember that optimization can delete the code a tool would have flagged, and test embedded logic on the host.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="crc-checksums-embedded.html"><small>Previous in C for embedded</small><span>CRC Explained: Checksums That Catch Corrupted Data</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

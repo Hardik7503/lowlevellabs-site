@@ -236,7 +236,7 @@ kfree_rcu(old, rcu);                           /* free after the grace period */
 
 <div class="key"><strong>Key takeaway</strong>
 <p>RCU makes readers nearly free: they take no lock and write no shared memory. Writers copy, publish with a single pointer store, and wait for a grace period (until every CPU has passed a quiescent state) before freeing the old version. Measured in user space, RCU readers ran 11 to 14 times faster than with a reader-writer lock, with no torn reads, while each synchronous update cost a few milliseconds. Use it for data that's read constantly and changed rarely.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-timers-hrtimers-timerfd.html"><small>Previous in Linux systems</small><span>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-timers-hrtimers-timerfd.html"><small>Previous in Linux systems</small><span>Linux Timers: Jiffies, hrtimers, Tickless Kernels and timerfd</span></a><a class="pn next" href="core-dumps-gdb-postmortem.html"><small>Next in Linux systems</small><span>Core Dumps and GDB: Debugging a Crash After It Happened</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

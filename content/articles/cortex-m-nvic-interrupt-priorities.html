@@ -1,0 +1,173 @@
+<!--meta
+title: Cortex-M Interrupt Priorities: NVIC, Preemption and BASEPRI
+description: How the Cortex-M NVIC decides which interrupt runs: priority numbers where lower is more urgent, implemented priority bits, preemption (group) priority vs subpriority with PRIGROUP, PRIMASK vs BASEPRI critical sections, tail-chaining and late arrival, and the FreeRTOS max-syscall rule. With a model of the register encoding and real Cortex-M4 code.
+topic: cpu
+date: 2026-12-17
+read: 13 min read
+order: 45
+lede: Your UART interrupt is running and a timer interrupt fires. Does the timer cut in, or wait its turn? On a Cortex-M, the answer comes from a few bits in the NVIC, the core's built-in interrupt controller, and from a setting most people never touch. Get it wrong and a "high-priority" interrupt waits behind a slow one, or an RTOS call corrupts the kernel.
+-->
+<h2>The NVIC in one paragraph</h2>
+<p>Every Cortex-M has a <strong>Nested Vectored Interrupt Controller</strong> built into the core. "Vectored": each interrupt has its own entry in the vector table, so the hardware jumps straight to the right handler with no software lookup. "Nested": a more urgent interrupt can preempt a running handler, and the core saves and restores registers in hardware. Each interrupt has an enable bit, a pending bit and a <strong>priority</strong>. That last one is where the subtleties live. (For a first look at exceptions and the vector table, see <a href="cortex-m-reset-to-main.html">from reset to main</a>.)</p>
+
+<h2>Rule 1: lower number, higher priority</h2>
+<p>Priority 0 is the most urgent. Reset, NMI and HardFault have fixed negative priorities (−3, −2, −1), so they beat everything configurable. Everything else, from SysTick to your peripherals, gets a configurable value.</p>
+
+<h2>Rule 2: only the top bits exist</h2>
+<p>Each interrupt's priority is an 8-bit field in the NVIC, but chips implement only some of those bits, <strong>always the most significant ones</strong>. Many STM32 parts implement 4 bits (16 levels); Cortex-M0/M0+ implement 2 (4 levels). The unimplemented low bits read as zero. So "priority 5" on a 4-bit part is really the byte <code>0x50</code>.</p>
+<p>A small host model of the encoding, with 4 implemented bits:</p>
+```c
+/* prio.c: how NVIC priority numbers become register bytes and preemption decisions.
+   Models a part with 4 implemented priority bits (__NVIC_PRIO_BITS = 4, e.g. STM32F4). */
+#include <stdio.h>
+#define PRIO_BITS 4
+
+static unsigned ipr_byte(unsigned prio) { return (prio << (8 - PRIO_BITS)) & 0xFF; }
+
+/* PRIGROUP g: bits [7:g+1] of the byte are group (preempt) priority, [g:0] subpriority */
+static unsigned group(unsigned byte, unsigned g) { return byte >> (g + 1); }
+
+int main(void)
+{
+    printf("NVIC_SetPriority(irq, p) with %d implemented bits writes IPR byte:\n", PRIO_BITS);
+    for (unsigned p = 0; p < 16; p += 5) printf("  p=%2u -> 0x%02X\n", p, ipr_byte(p));
+    printf("  p=16 -> 0x%02X  (only the low 4 bits of p survive)\n", ipr_byte(16));
+
+    unsigned uart = ipr_byte(5), timer = ipr_byte(6), dma = ipr_byte(4);
+    for (unsigned g = 3; g <= 5; g++) {
+        unsigned gb = 7 - g;      /* group-priority bits in the byte */
+        printf("PRIGROUP=%u (%u group bits of the 4 implemented):\n", g, gb > PRIO_BITS ? PRIO_BITS : gb);
+        printf("  UART(5) running, TIMER(6) arrives: %s\n", group(timer, g) < group(uart, g) ? "preempts" : "waits (tail-chains after)");
+        printf("  UART(5) running, DMA(4)   arrives: %s\n", group(dma, g)   < group(uart, g) ? "preempts" : "waits (tail-chains after)");
+    }
+    printf("BASEPRI = 0x%02X masks every IRQ with priority value >= %u\n", ipr_byte(5), 5);
+    return 0;
+}
+```
+```bash
+$ gcc -O2 prio.c -o prio && ./prio
+NVIC_SetPriority(irq, p) with 4 implemented bits writes IPR byte:
+  p= 0 -> 0x00
+  p= 5 -> 0x50
+  p=10 -> 0xA0
+  p=15 -> 0xF0
+  p=16 -> 0x00  (only the low 4 bits of p survive)
+```
+<p>Note the last line: CMSIS's <code>NVIC_SetPriority()</code> shifts your number left by <code>8 − __NVIC_PRIO_BITS</code>, so passing 16 on a 4-bit part silently becomes priority 0, the most urgent. And code that writes raw bytes must shift itself: writing <code>5</code> into the register would give <code>0x05</code>, which reads back as 0.</p>
+
+<h2>Rule 3: preemption vs subpriority</h2>
+<p>The priority byte can be split into two fields by the <strong>PRIGROUP</strong> field in the <code>AIRCR</code> register:</p>
+<ul>
+<li><strong>Group (preemption) priority</strong>, the upper bits: an interrupt can preempt a running handler only if its group priority is strictly more urgent.</li>
+<li><strong>Subpriority</strong>, the lower bits: decides only which of several <em>pending</em> interrupts with equal group priority goes first. It never causes preemption.</li>
+</ul>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Priority byte with 4 implemented bits split by PRIGROUP: with PRIGROUP 3 all four bits are preemption priority; with PRIGROUP 5 two bits are preemption and two are subpriority, so priorities 4 and 5 share a preemption group.">
+<g transform="translate(20,20)">
+<text class="h" x="0" y="14">priority byte: bits 7..4 implemented, 3..0 read as 0</text>
+<text class="m s" x="0" y="50">PRIGROUP=3</text>
+<rect class="cu" x="130" y="30" width="280" height="34" rx="4"/><text class="s" x="140" y="52">group: bits 7..4 (16 levels)</text>
+<rect class="ink" x="414" y="30" width="226" height="34" rx="4"/><text class="s" x="424" y="52">unimplemented</text>
+<text class="m s" x="0" y="104">PRIGROUP=5</text>
+<rect class="cu" x="130" y="84" width="138" height="34" rx="4"/><text class="s" x="140" y="106">group 7..6</text>
+<rect class="sg" x="272" y="84" width="138" height="34" rx="4"/><text class="s" x="282" y="106">sub 5..4</text>
+<rect class="ink" x="414" y="84" width="226" height="34" rx="4"/><text class="s" x="424" y="106">unimplemented</text>
+<text class="s" x="0" y="160">With PRIGROUP=5: 0x40 (prio 4) and 0x50 (prio 5) both have group 01,</text>
+<text class="s" x="0" y="180">so priority 4 can no longer preempt priority 5. It only gets to go first when both are pending.</text>
+</g>
+</svg><figcaption>PRIGROUP moves the dividing line. Most RTOS ports require all bits to be preemption priority (no subpriority).</figcaption></figure>
+<p>The model shows the effect directly: UART running at priority 5, a timer at 6 and a DMA interrupt at 4 arrive:</p>
+```bash
+PRIGROUP=3 (4 group bits of the 4 implemented):
+  UART(5) running, TIMER(6) arrives: waits (tail-chains after)
+  UART(5) running, DMA(4)   arrives: preempts
+PRIGROUP=4 (3 group bits of the 4 implemented):
+  UART(5) running, TIMER(6) arrives: waits (tail-chains after)
+  UART(5) running, DMA(4)   arrives: waits (tail-chains after)
+PRIGROUP=5 (2 group bits of the 4 implemented):
+  UART(5) running, TIMER(6) arrives: waits (tail-chains after)
+  UART(5) running, DMA(4)   arrives: waits (tail-chains after)
+```
+<p>With PRIGROUP 4 or 5, priorities 4 and 5 fall into the same preemption group, and the "more urgent" DMA interrupt waits for the UART handler to finish. Code that sets priorities without knowing the PRIGROUP setting can get exactly that surprise. FreeRTOS's Cortex-M ports insist on all bits being preemption priority (<code>NVIC_SetPriorityGrouping(0)</code> in CMSIS terms) for this reason.</p>
+
+<h2>Masking: PRIMASK vs BASEPRI</h2>
+<p>To protect data shared with interrupt handlers, code briefly masks interrupts. Cortex-M3 and up offer two ways:</p>
+<table>
+<thead><tr><th></th><th><code>PRIMASK</code> (<code>cpsid i</code>)</th><th><code>BASEPRI</code></th></tr></thead>
+<tbody>
+<tr><td>Blocks</td><td>Every configurable interrupt</td><td>Only interrupts with priority value ≥ BASEPRI</td></tr>
+<tr><td>Urgent interrupts</td><td>Delayed too</td><td>Still run, with no added latency</td></tr>
+<tr><td>Available on</td><td>All Cortex-M</td><td>Armv7-M and Armv8-M Mainline (M3, M4, M7, M33…), not M0/M0+/M23</td></tr>
+</tbody>
+</table>
+<p>A critical section with <code>BASEPRI</code>, compiled for a Cortex-M4:</p>
+```c
+#include <stdint.h>
+#define NVIC_IPR ((volatile uint8_t *)0xE000E400u)    /* Interrupt Priority Registers, one byte per IRQ */
+#define NVIC_ISER ((volatile uint32_t *)0xE000E100u)  /* Interrupt Set-Enable Registers */
+
+void irq_setup(unsigned irq, unsigned prio)
+{
+    NVIC_IPR[irq] = (uint8_t)(prio << 4);             /* 4 implemented bits live at the top */
+    NVIC_ISER[irq >> 5] = 1u << (irq & 31);           /* enable: write-1-to-set, no read-modify-write */
+}
+
+static inline uint32_t mask_below(uint32_t prio)      /* block IRQs with priority value >= prio */
+{
+    uint32_t old;
+    __asm__ volatile("mrs %0, basepri" : "=r"(old));
+    __asm__ volatile("msr basepri_max, %0" :: "r"(prio << 4) : "memory");
+    return old;
+}
+static inline void restore(uint32_t old) { __asm__ volatile("msr basepri, %0" :: "r"(old) : "memory"); }
+
+volatile uint32_t shared_count;
+void update_from_thread(void)
+{
+    uint32_t old = mask_below(5);                    /* IRQs at 5..15 can't touch shared_count now */
+    shared_count++;                                  /* priorities 0..4 still run: keep them away from it */
+    restore(old);
+}
+```
+<p>What <code>clang --target=thumbv7em-none-eabi -mcpu=cortex-m4 -O2</code> produced for the critical section (compiled, not run on hardware; comments added):</p>
+```asm
+update_from_thread:
+    movs   r1, #0x50          @ priority 5, shifted into the top 4 bits
+    mrs    r0, basepri        @ save the old mask
+    msr    basepri_max, r1    @ raise the mask (never lowers it)
+    movw   r1, #0x0           @ address of shared_count (filled in by the linker)
+    movt   r1, #0x0
+    ldr    r2, [r1]
+    adds   r2, #0x1
+    str    r2, [r1]
+    msr    basepri, r0        @ restore
+    bx     lr
+```
+<p>Two details worth copying: <code>basepri_max</code> only ever raises the mask, so nesting critical sections can't accidentally unmask; and saving and restoring the old value, instead of writing 0, keeps it correct when called with the mask already raised. Enabling uses the <code>ISER</code> register's write-1-to-set design: writing a 1 bit enables one interrupt without touching the others, so no read-modify-write race is possible (see <a href="c-bit-manipulation-registers.html">bit manipulation for registers</a>).</p>
+
+<h3>The FreeRTOS rule</h3>
+<p>FreeRTOS on Cortex-M3/M4/M7 uses BASEPRI for its own critical sections, set to <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code>. The consequence:</p>
+<ul>
+<li>Interrupts at that priority value <strong>or higher (less urgent)</strong> may call <code>...FromISR()</code> APIs; they're masked during kernel critical sections.</li>
+<li>Interrupts more urgent than that are <strong>never masked by the kernel</strong>, so they have the lowest latency, but they must not call any FreeRTOS API, or kernel data can be corrupted.</li>
+<li>Interrupts left at the reset default priority 0 are the most urgent of all, so an ISR that calls <code>xQueueSendFromISR()</code> without its priority being set is a classic bug. With <code>configASSERT</code> enabled, the port catches it.</li>
+</ul>
+
+<h2>Speed tricks in hardware</h2>
+<ul>
+<li><strong>Exception entry</strong>: the core pushes r0–r3, r12, LR, PC and xPSR (8 words) and fetches the vector in parallel; about 12 cycles to the first handler instruction on a Cortex-M3/M4 with zero-wait-state memory.</li>
+<li><strong>Tail-chaining</strong>: if another interrupt is pending when a handler returns, the core skips the unstack/restack and jumps straight to the next handler, in a few cycles. That's what "waits (tail-chains after)" means above.</li>
+<li><strong>Late arrival</strong>: if a more urgent interrupt arrives while the registers are still being stacked for a less urgent one, the core switches to the urgent vector without stacking twice.</li>
+<li><strong>Lazy FPU stacking</strong>: on M4F/M7, space for FPU registers is reserved but they're only saved if the handler actually uses the FPU.</li>
+</ul>
+
+<h2>A checklist</h2>
+<ul>
+<li>Set every interrupt's priority explicitly; never rely on the default of 0.</li>
+<li>Know <code>__NVIC_PRIO_BITS</code> for your chip, and use <code>NVIC_SetPriority()</code> or shift yourself.</li>
+<li>Pick a PRIGROUP once at startup (all preemption bits, for an RTOS) and leave it.</li>
+<li>Assign priorities from deadlines, the most urgent work getting the lowest numbers, the same idea as <a href="rate-monotonic-scheduling-analysis.html">rate-monotonic scheduling</a>.</li>
+<li>Keep handlers short and defer work, and prefer BASEPRI critical sections so urgent interrupts are never delayed.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>On Cortex-M, a lower priority number means more urgent, only the top <code>__NVIC_PRIO_BITS</code> of each byte exist (priority 5 on a 4-bit part is <code>0x50</code>), and only the group part set by PRIGROUP decides preemption. In the model, PRIGROUP 4 or 5 stopped priority 4 from preempting priority 5. Use BASEPRI for critical sections so urgent interrupts keep running, and with FreeRTOS, only call <code>FromISR</code> APIs from interrupts at or below <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code>.</p></div>

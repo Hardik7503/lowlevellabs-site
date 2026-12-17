@@ -183,7 +183,7 @@ __attribute__((naked)) void PendSV_Handler(void)
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Each task's context lives on its own stack, with only the stack pointer kept in its TCB. On exception entry, Cortex-M hardware stacks R0–R3, R12, LR, PC and xPSR; the RTOS's PendSV handler (lowest priority, so it runs after all other interrupts) pushes R4–R11, saves the PSP, picks the next task, restores its R4–R11 and PSP, and returns with <code>EXC_RETURN</code> so the hardware unstacks the new task's registers.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="vxworks-architecture-tasks.html"><small>Previous in RTOS & VxWorks</small><span>VxWorks Architecture: Tasks, RTPs, BSPs and VxBus</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="vxworks-architecture-tasks.html"><small>Previous in RTOS & VxWorks</small><span>VxWorks Architecture: Tasks, RTPs, BSPs and VxBus</span></a><a class="pn next" href="stack-overflow-detection.html"><small>Next in RTOS & VxWorks</small><span>Stack Overflows: Canaries, Guard Pages, Painting and the MPU</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

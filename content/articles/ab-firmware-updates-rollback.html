@@ -1,0 +1,177 @@
+<!--meta
+title: A/B Firmware Updates: Surviving Power Cuts and Bad Releases
+description: How embedded devices update safely: two slots, writing to the inactive one, switching only after verification, U-Boot's bootcount, bootlimit, upgrade_available and altbootcmd for automatic rollback, the health check that commits an update, plus RAUC, SWUpdate, Mender and MCUboot. With a runnable simulator showing a good update, a bad image rolling back, and a power cut mid-write.
+topic: boot
+date: 2026-12-17
+read: 12 min read
+order: 60
+lede: You ship 10,000 devices. A month later you push an update, and one in a hundred loses power halfway through writing it. Another release has a kernel that won't boot on one board revision. Without a plan, those devices are bricks, and someone drives out to each one. A/B updates are the plan: never overwrite the system you're running, and let the bootloader undo a bad update by itself.
+-->
+<h2>The problem with updating in place</h2>
+<p>The simple approach writes the new image over the old one. If power fails halfway, the device holds half an old image and half a new one, and boots neither. Even a complete write can be a bad release: a kernel that panics on one hardware revision, a service that crashes at start-up. Both need a way back that works <strong>without a person present</strong>.</p>
+
+<h2>Two slots</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="A/B layout: the bootloader reads an environment that says which slot to boot; slot A holds the running system, slot B receives the update. After writing and verifying B, the environment is switched to B with upgrade_available set; B must mark itself good or the bootloader rolls back to A after bootlimit attempts.">
+<g transform="translate(20,20)">
+<rect class="cu" x="0" y="0" width="220" height="80" rx="8"/><text class="h" x="14" y="24">bootloader</text><text class="s" x="14" y="46">reads the environment,</text><text class="s" x="14" y="64">counts boots</text>
+<rect class="b" x="260" y="0" width="380" height="80" rx="8"/><text class="h" x="274" y="24">environment (redundant copies)</text><text class="m s" x="274" y="48">boot_slot=A  upgrade_available=0</text><text class="m s" x="274" y="68">bootcount=0  bootlimit=3</text>
+<rect class="sg" x="0" y="120" width="300" height="70" rx="8"/><text class="h" x="14" y="144">slot A: running v1.0</text><text class="s" x="14" y="166">never touched by the update</text>
+<rect class="wn" x="340" y="120" width="300" height="70" rx="8"/><text class="h" x="354" y="144">slot B: being written</text><text class="s" x="354" y="166">v1.1, then verified</text>
+<path class="ln" d="M110 80v38"/><path class="lc dash" d="M490 80v38"/>
+<text class="s" x="0" y="226">Only after B is fully written and verified does one small write flip boot_slot to B.</text>
+<text class="s" x="0" y="246">Until B proves itself healthy, the bootloader counts boots and can switch back to A.</text>
+</g>
+</svg><figcaption>The update never touches the running slot, and the switch-over is a single small environment write.</figcaption></figure>
+<p>The storage holds two complete copies of the system (kernel, device tree and root filesystem): slot A and slot B. At any time one is <strong>active</strong> and one is <strong>inactive</strong>. An update:</p>
+<ol>
+<li>writes the new image to the inactive slot, while the device keeps running normally from the active one;</li>
+<li>verifies what was written (a hash or signature over the slot);</li>
+<li>flips a variable in the bootloader environment to boot the new slot, and marks the update as "on trial";</li>
+<li>reboots.</li>
+</ol>
+<p>A power cut during step 1 or 2 doesn't matter: the environment still points at the old slot. Step 3 is the only moment that must be atomic, and bootloaders protect their environment with two redundant copies and a CRC, so a torn write falls back to the previous copy (see <a href="crc-checksums-embedded.html">CRCs</a>).</p>
+
+<h2>Automatic rollback: bootcount</h2>
+<p>A new slot that boots but then crashes, or panics during boot, needs to be detected by the bootloader, because nothing else may be running. U-Boot's <strong>bootcount</strong> feature does exactly this with a few variables:</p>
+<table>
+<thead><tr><th>Variable</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>upgrade_available</code></td><td>Set to 1 by the updater: "the current slot is on trial"</td></tr>
+<tr><td><code>bootcount</code></td><td>Incremented by U-Boot on every boot while an upgrade is on trial (often kept in a register or RAM that survives reset)</td></tr>
+<tr><td><code>bootlimit</code></td><td>How many tries before giving up</td></tr>
+<tr><td><code>altbootcmd</code></td><td>Run instead of <code>bootcmd</code> once <code>bootcount</code> exceeds <code>bootlimit</code>: typically switch back to the old slot and boot it</td></tr>
+</tbody>
+</table>
+<p>The new system <strong>commits</strong> the update only when it's sure it works: user space runs a health check (services up, application responding, network reachable) and then clears <code>upgrade_available</code> and <code>bootcount</code> with <code>fw_setenv</code>. A hardware <a href="watchdog-timers-embedded-linux.html">watchdog</a> closes the last gap: if the new system hangs instead of crashing, the watchdog resets it, the boot counts, and eventually the bootloader rolls back.</p>
+
+<h2>Simulating it</h2>
+<p>This small simulator models the logic above (the updater, U-Boot's counting, and the health check) so you can watch all three outcomes:</p>
+```python
+"""ab_sim.py: A/B update with boot counting and automatic rollback,
+modelled on U-Boot's bootcount / bootlimit / upgrade_available / altbootcmd."""
+
+class Device:
+    def __init__(self):
+        self.slot = {"A": "v1.0 (good)", "B": "empty"}
+        self.env = {"boot_slot": "A", "upgrade_available": 0, "bootcount": 0, "bootlimit": 3}
+        self.log = []
+
+    def say(self, msg):
+        self.log.append(msg); print("  " + msg)
+
+    # --- updater, running on the old system -----------------------------
+    def install(self, version, power_cut=False):
+        target = "B" if self.env["boot_slot"] == "A" else "A"
+        self.say(f"updater: writing {version} to inactive slot {target}")
+        if power_cut:
+            self.slot[target] = "partial (corrupt)"
+            self.say("POWER LOST during write; env still says boot_slot=" + self.env["boot_slot"])
+            return
+        self.slot[target] = version
+        # only after the image is fully written and verified: flip the env
+        self.env.update(boot_slot=target, upgrade_available=1, bootcount=0)
+        self.say(f"updater: verified; boot_slot={target}, upgrade_available=1")
+
+    # --- bootloader -------------------------------------------------------
+    def boot(self):
+        e = self.env
+        if e["upgrade_available"]:
+            e["bootcount"] += 1
+            if e["bootcount"] > e["bootlimit"]:
+                old = "B" if e["boot_slot"] == "A" else "A"
+                self.say(f"u-boot: bootcount {e['bootcount']} > bootlimit {e['bootlimit']}: altbootcmd -> roll back to {old}")
+                e.update(boot_slot=old, upgrade_available=0, bootcount=0)
+        image = self.slot[e["boot_slot"]]
+        self.say(f"u-boot: booting slot {e['boot_slot']}: {image}  (bootcount={e['bootcount']})")
+        return "good" in image
+
+    # --- health check in the new system ----------------------------------
+    def mark_good(self):
+        self.env.update(upgrade_available=0, bootcount=0)
+        self.say("userspace: health check passed -> upgrade_available=0 (update committed)")
+
+def run(title, version, power_cut=False, max_boots=6):
+    print(f"== {title}")
+    d = Device()
+    d.install(version, power_cut)
+    for _ in range(max_boots):
+        if d.boot():
+            if d.env["upgrade_available"]:
+                d.mark_good()
+            break
+        d.say("system: crashed or watchdog reset before the health check")
+    print(f"   final: boot_slot={d.env['boot_slot']} -> {d.slot[d.env['boot_slot']]}\n")
+
+run("1. good update", "v1.1 (good)")
+run("2. new image fails to boot", "v1.1 (broken kernel)")
+run("3. power cut while writing", "v1.1 (good)", power_cut=True)
+```
+<p>Real output:</p>
+```text
+== 1. good update
+  updater: writing v1.1 (good) to inactive slot B
+  updater: verified; boot_slot=B, upgrade_available=1
+  u-boot: booting slot B: v1.1 (good)  (bootcount=1)
+  userspace: health check passed -> upgrade_available=0 (update committed)
+   final: boot_slot=B -> v1.1 (good)
+
+== 2. new image fails to boot
+  updater: writing v1.1 (broken kernel) to inactive slot B
+  updater: verified; boot_slot=B, upgrade_available=1
+  u-boot: booting slot B: v1.1 (broken kernel)  (bootcount=1)
+  system: crashed or watchdog reset before the health check
+  u-boot: booting slot B: v1.1 (broken kernel)  (bootcount=2)
+  system: crashed or watchdog reset before the health check
+  u-boot: booting slot B: v1.1 (broken kernel)  (bootcount=3)
+  system: crashed or watchdog reset before the health check
+  u-boot: bootcount 4 > bootlimit 3: altbootcmd -> roll back to A
+  u-boot: booting slot A: v1.0 (good)  (bootcount=0)
+   final: boot_slot=A -> v1.0 (good)
+
+== 3. power cut while writing
+  updater: writing v1.1 (good) to inactive slot B
+  POWER LOST during write; env still says boot_slot=A
+  u-boot: booting slot A: v1.0 (good)  (bootcount=0)
+   final: boot_slot=A -> v1.0 (good)
+```
+<p>Three outcomes, and in none of them does the device need a person. Case 2 is the important one: a "verified" image (its hash was fine) that still doesn't work. Verification proves the bytes are right, not that the software is. Only the trial boot and the health check can tell.</p>
+
+<h2>Real U-Boot configuration</h2>
+<p>A sketch of the environment for a two-slot eMMC layout. Exact commands vary by board, and many projects let RAUC or SWUpdate generate this:</p>
+```bash
+bootlimit=3
+upgrade_available=0
+boot_slot=A
+bootcmd=if test ${boot_slot} = A; then run boot_a; else run boot_b; fi
+altbootcmd=if test ${boot_slot} = A; then setenv boot_slot B; else setenv boot_slot A; fi; \
+           setenv upgrade_available 0; setenv bootcount 0; saveenv; run bootcmd
+boot_a=setenv bootargs console=ttymxc0 root=/dev/mmcblk2p2 rootwait; load mmc 2:2 ${loadaddr} /boot/fitImage; bootm ${loadaddr}
+boot_b=setenv bootargs console=ttymxc0 root=/dev/mmcblk2p3 rootwait; load mmc 2:3 ${loadaddr} /boot/fitImage; bootm ${loadaddr}
+```
+<p>U-Boot needs <code>CONFIG_BOOTCOUNT_LIMIT</code> and a bootcount storage backend, plus a redundant environment (<code>CONFIG_SYS_REDUNDAND_ENVIRONMENT</code>). From Linux, <code>fw_printenv</code> and <code>fw_setenv</code> (from libubootenv) read and write the same environment. Combine it with <a href="secure-boot-chain-of-trust.html">secure boot</a>, so a rollback can't be abused to boot an old, vulnerable image: add a minimum version, an anti-rollback counter, in fuses or protected storage. (More on U-Boot itself in <a href="u-boot-bootloader-explained.html">U-Boot explained</a>.)</p>
+
+<h2>Variations</h2>
+<table>
+<thead><tr><th>Approach</th><th>How</th><th>Trade-off</th></tr></thead>
+<tbody>
+<tr><td>Full A/B</td><td>Two complete rootfs slots</td><td>Simplest and safest; doubles storage</td></tr>
+<tr><td>A/B + recovery</td><td>A small rescue system that can re-download an image</td><td>Saves space; the rescue system must be very reliable</td></tr>
+<tr><td>Delta updates</td><td>Send only the changed blocks (RAUC adaptive, Mender delta, OSTree)</td><td>Much less download; more complex</td></tr>
+<tr><td>MCU swap (MCUboot)</td><td>Bootloader swaps primary and secondary flash slots, can revert if the new image doesn't confirm itself</td><td>For microcontrollers without an OS; uses a scratch area to swap safely</td></tr>
+<tr><td>Android A/B (seamless)</td><td>Slot suffixes <code>_a</code>/<code>_b</code>, update while running, mark successful after boot</td><td>Same idea on phones</td></tr>
+</tbody>
+</table>
+<p>Popular open-source update frameworks for embedded Linux, <strong>RAUC</strong>, <strong>SWUpdate</strong> and <strong>Mender</strong>, all implement the A/B pattern with signed update bundles and bootloader integration for U-Boot and GRUB.</p>
+
+<h2>Checklist</h2>
+<ul>
+<li>Never write the active slot. Switch with one small, redundant environment write.</li>
+<li>Verify what you wrote (hash, ideally a signature) before switching.</li>
+<li>Mark the new slot as on trial, count boots in the bootloader, and roll back after a limit.</li>
+<li>Commit only after a real health check, not just "the kernel started".</li>
+<li>Keep the watchdog running from early boot, so a hang becomes a reboot.</li>
+<li>Keep user data on a separate partition that both slots share, and make data-format changes backward-compatible, because a rollback brings back the old software.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A/B updates write the new system to the inactive slot, verify it, then flip one bootloader variable, so a power cut never leaves the device unbootable. The new slot stays on trial: the bootloader counts boots, rolls back with <code>altbootcmd</code> once <code>bootcount</code> exceeds <code>bootlimit</code>, and user space commits the update only after a health check. In the simulation, a good update committed, a broken kernel rolled back to v1.0 after three failed boots, and a power cut mid-write simply booted the old slot.</p></div>

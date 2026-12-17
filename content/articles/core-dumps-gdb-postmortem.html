@@ -1,0 +1,153 @@
+<!--meta
+title: Core Dumps and GDB: Debugging a Crash After It Happened
+description: How to capture and read a core dump on Linux: ulimit -c, core_pattern, systemd-coredump and coredumpctl, then GDB on the core to get the backtrace, inspect frames and variables, and find the NULL pointer. Plus the lost-printf trap, debug symbols for release builds, and core dumps on embedded Linux. With a real crashing program and its real GDB session.
+topic: linux
+date: 2026-12-17
+read: 12 min read
+order: 100
+lede: A device in the field crashes once a week. You can't attach a debugger and wait. But Linux can save the crashed process's entire memory and registers to a file, the core dump, and GDB can open it later as if the program had just stopped. Here's a crash, start to finish, including the clue that printf lost.
+-->
+<h2>What a core dump is</h2>
+<p>When a process dies from a signal such as <code>SIGSEGV</code>, <code>SIGABRT</code> or <code>SIGFPE</code>, the kernel can write out a <strong>core file</strong>: an ELF file holding the process's memory mappings (stack, heap, data), each thread's registers, and notes describing which files were mapped. It's a snapshot of the exact moment of death. With the matching executable and its debug symbols, GDB can rebuild the stack, show variables and walk the call chain, without the process running.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Crash flow: the program faults, the kernel delivers SIGSEGV, the default action terminates the process and writes a core file according to core_pattern and the size limit; later GDB loads the executable with symbols plus the core file to show the backtrace and variables.">
+<g transform="translate(20,20)">
+<rect class="wn" x="0" y="0" width="150" height="60" rx="8"/><text class="h" x="14" y="24">bad access</text><text class="m s" x="14" y="46">c-&gt;calib[0]</text>
+<rect class="cu" x="190" y="0" width="150" height="60" rx="8"/><text class="h" x="204" y="24">kernel</text><text class="s" x="204" y="46">SIGSEGV, default</text>
+<rect class="b" x="380" y="0" width="260" height="60" rx="8"/><text class="h" x="394" y="24">core file</text><text class="s" x="394" y="46">memory + registers + mappings</text>
+<path class="ln" d="M150 30h38M340 30h38"/>
+<text class="s" x="190" y="84">only if ulimit -c allows it, written where core_pattern says</text>
+<rect class="sg" x="0" y="120" width="300" height="70" rx="8"/><text class="h" x="14" y="144">later, anywhere</text><text class="m s" x="14" y="168">gdb ./sensor core</text>
+<rect class="sg" x="340" y="120" width="300" height="70" rx="8"/><text class="h" x="354" y="144">needs</text><text class="s" x="354" y="166">the same binary, with symbols</text><text class="s" x="354" y="182">(or a separate .debug file)</text>
+<path class="ln" d="M510 60v58"/>
+</g>
+</svg><figcaption>The core holds data, not code. GDB combines it with the executable to make sense of addresses.</figcaption></figure>
+
+<h2>The crashing program</h2>
+```c
+/* sensor.c: crashes on a NULL pointer deep in a call chain. */
+#include <stdio.h>
+#include <stdlib.h>
+
+struct channel { const char *name; int *calib; };
+struct sensor  { int id; struct channel ch[4]; };
+
+static int read_raw(int idx) { return 1000 + idx * 10; }
+
+static int apply_calib(const struct channel *c, int raw)
+{
+    return raw * c->calib[0] / 1000;          /* calib may be NULL */
+}
+
+static int sample(struct sensor *s, int idx)
+{
+    int raw = read_raw(idx);
+    return apply_calib(&s->ch[idx], raw);
+}
+
+int main(void)
+{
+    static int gain = 1024;
+    struct sensor s = { .id = 7, .ch = { { "temp", &gain }, { "hum", &gain }, { "press", NULL }, { "light", &gain } } };
+    for (int i = 0; i < 4; i++)
+        printf("%s = %d\n", s.ch[i].name, sample(&s, i));
+    return 0;
+}
+```
+
+<h2>Step 1: allow the core to be written</h2>
+<p>Two settings decide whether you get a core file:</p>
+<ul>
+<li><strong>The size limit</strong>, <code>ulimit -c</code>. It's often 0 by default, meaning "no core". Set it in the shell, or with <code>LimitCORE=infinity</code> in a systemd unit.</li>
+<li><strong>Where it goes</strong>, <code>/proc/sys/kernel/core_pattern</code>. A plain name like <code>core</code> writes into the crashed process's working directory. A value starting with <code>|</code> pipes the core to a program instead: on most desktop and server distributions that's <code>systemd-coredump</code> or Ubuntu's <code>apport</code>.</li>
+</ul>
+```bash
+$ cat /proc/sys/kernel/core_pattern
+core
+$ gcc -O0 -g sensor.c -o sensor
+$ ulimit -c unlimited
+$ ./sensor
+Segmentation fault      (core dumped)
+$ file core
+core: ELF 64-bit LSB core file, x86-64, version 1 (SYSV), SVR4-style, from './sensor', ...
+```
+<p>(Output from the test machine, a virtual machine whose <code>core_pattern</code> is the plain <code>core</code>; the shell's job number is removed.) With systemd-coredump, cores are stored compressed under <code>/var/lib/systemd/coredump/</code>, and <code>coredumpctl list</code> and <code>coredumpctl gdb &lt;pid&gt;</code> find and open them.</p>
+
+<h2>Step 2: open it in GDB</h2>
+<p>Run GDB with the executable and the core. It immediately says why the process died and where:</p>
+```bash
+$ gdb -q ./sensor core
+Core was generated by `./sensor'.
+Program terminated with signal SIGSEGV, Segmentation fault.
+#0  apply_calib (c=0x7fff53c01e68, raw=1020) at sensor.c:12
+12	    return raw * c->calib[0] / 1000;          /* calib may be NULL */
+```
+<p>The faulting line, with the function's arguments. Now the questions a debugger answers. How did we get here?</p>
+```bash
+(gdb) bt
+#0  apply_calib (c=0x7fff53c01e68, raw=1020) at sensor.c:12
+#1  0x... in sample (s=0x7fff53c01e40, idx=2) at sensor.c:18
+#2  0x... in main () at sensor.c:26
+```
+<p>What was the bad pointer?</p>
+```bash
+(gdb) print *c
+$1 = {name = 0x55acec0c300d "press", calib = 0x0}
+(gdb) print c->calib
+$2 = (int *) 0x0
+```
+<p>Which call, from which caller?</p>
+```bash
+(gdb) frame 1
+#1  0x... in sample (s=0x7fff53c01e40, idx=2) at sensor.c:18
+18	    return apply_calib(&s->ch[idx], raw);
+(gdb) print idx
+$3 = 2
+(gdb) info locals
+raw = 1020
+(gdb) frame 2
+#2  0x... in main () at sensor.c:26
+26	        printf("%s = %d\n", s.ch[i].name, sample(&s, i));
+(gdb) print s.ch
+$5 = {{name = 0x55acec0c3004 "temp", calib = 0x55acec0c5010 <gain>}, {name = 0x55acec0c3009 "hum", calib = 0x55acec0c5010 <gain>},
+      {name = 0x55acec0c300d "press", calib = 0x0}, {name = 0x55acec0c3013 "light", calib = 0x55acec0c5010 <gain>}}
+```
+<p>(A real session, run in batch mode; return addresses shortened to <code>0x...</code>.) The full story in five commands: channel 2, "press", has no calibration table, and <code>apply_calib</code> dereferenced it. Every channel's state is still in the core, so you can see at a glance that only that one is broken. GDB even resolves <code>0x55acec0c5010</code> back to the symbol <code>&lt;gain&gt;</code>.</p>
+
+<h2>The clue printf lost</h2>
+<p>The program prints a line per channel, so two lines should have appeared before the crash. Run it with output going to a pipe, as it would under a service manager or a log collector:</p>
+```bash
+$ ./sensor | cat
+$ stdbuf -oL ./sensor | cat
+temp = 1024
+hum = 1034
+```
+<p>The first run printed <strong>nothing</strong>. When standard output isn't a terminal, the C library buffers it, typically 4 KB at a time, and the buffer died with the process. The "last log line before the crash" you're relying on may simply never have been written. <code>stdbuf -oL</code> forces line buffering, and the two lines reappear. For real logging, write to <code>stderr</code> (unbuffered), use <code>setvbuf(stdout, NULL, _IOLBF, 0)</code>, or log through syslog/journald. A core dump doesn't lose it: the unflushed buffer is part of the process's memory. From a core taken during the piped run:</p>
+```bash
+$ ./sensor | cat
+$ strings core | grep -E "^(temp|hum) = "
+temp = 1024
+hum = 1034
+temp = 1024
+```
+<p>Both "missing" lines are there, still waiting in the stdio buffer (<code>strings</code> also found a second copy of the first line elsewhere in the process's memory).</p>
+
+<h2>Release builds: symbols without shipping them</h2>
+<p>The example used <code>-O0 -g</code>. In production you'll ship optimized, stripped binaries, but you can still debug their cores if you keep the symbols separately:</p>
+```bash
+gcc -O2 -g app.c -o app
+objcopy --only-keep-debug app app.debug      # keep this file in your build archive
+strip --strip-debug app                       # ship this one
+objcopy --add-gnu-debuglink=app.debug app     # tell GDB where symbols live
+```
+<p>Every build should also have a unique <strong>build ID</strong> (GCC adds one by default on most distributions; <code>readelf -n app</code> shows it), so you can match a field crash to the exact symbol file. With optimization, expect some variables to show as <code>&lt;optimized out&gt;</code> and inlined functions to appear as extra frames; the backtrace is still the most valuable part.</p>
+
+<h2>Core dumps on embedded Linux</h2>
+<ul>
+<li><strong>Storage is limited</strong>: set <code>core_pattern</code> to a pipe to your own small handler that compresses the core, or keeps only the stack, and stores it on a data partition with a size cap. <code>%e</code>, <code>%p</code> and <code>%t</code> in the pattern add the program name, PID and time.</li>
+<li><strong>Debug on the host</strong>: copy the core back and use a cross GDB (<code>gdb-multiarch</code> or <code>aarch64-linux-gnu-gdb</code>), with <code>set sysroot</code> pointing at your target's root filesystem so the libraries match.</li>
+<li><strong>Kernel crashes</strong> don't produce a user core. For those, use <code>pstore</code>/ramoops to keep the panic log across a reboot, or kdump to capture a whole-kernel image.</li>
+<li><strong>Bare-metal MCUs</strong> have their own version: a HardFault handler that saves the stacked registers (PC, LR, xPSR) and a chunk of stack to a no-init RAM section or flash, then resets. That's a core dump in miniature.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A core dump is the dead process's memory and registers, saved by the kernel when <code>ulimit -c</code> allows it and placed according to <code>core_pattern</code>. Opened with <code>gdb ./prog core</code>, the real session went straight to <code>sensor.c:12</code>, showed <code>calib = 0x0</code> on channel 2 ("press"), and printed every channel's state. Keep debug symbols for every release build, and remember that buffered stdout can swallow the last lines before a crash.</p></div>

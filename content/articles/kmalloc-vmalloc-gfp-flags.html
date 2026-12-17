@@ -1,0 +1,139 @@
+<!--meta
+title: kmalloc vs vmalloc and GFP Flags: Allocating Memory in Drivers
+description: How Linux drivers allocate memory: kmalloc size classes on the slab allocator, physically contiguous vs virtually contiguous memory with vmalloc, kvmalloc, GFP_KERNEL vs GFP_ATOMIC and when each is allowed, devm_ managed allocations, alloc_pages, and DMA. With real /proc/slabinfo, /proc/buddyinfo and /proc/vmallocinfo data from a 6.18 kernel.
+topic: drivers
+date: 2026-12-17
+read: 13 min read
+order: 80
+lede: User space has malloc. A driver has kmalloc, kzalloc, vmalloc, kvmalloc, devm_kzalloc, alloc_pages and dma_alloc_coherent, each with a flags argument that can deadlock the system if you pick the wrong one. They exist for good reasons. Here's which to use, why, and what they look like inside a real running kernel.
+-->
+<h2>Three questions decide the allocator</h2>
+<p>Every kernel allocation comes down to three questions:</p>
+<ol>
+<li><strong>Does the memory need to be physically contiguous?</strong> A device doing DMA without an IOMMU sees physical addresses, so a buffer it touches must be one unbroken physical range. Most other kernel data doesn't care.</li>
+<li><strong>Can this code sleep?</strong> If memory is short, the allocator may need to write pages out or wait. That's fine in process context and forbidden in interrupt context or under a spinlock.</li>
+<li><strong>Who frees it, and when?</strong> Freeing by hand, or tying the lifetime to a device with <code>devm_</code>.</li>
+</ol>
+
+<h2>kmalloc: the default</h2>
+```c
+struct my_dev *md = kzalloc(sizeof(*md), GFP_KERNEL);   /* zeroed */
+if (!md)
+    return -ENOMEM;
+/* ... */
+kfree(md);
+```
+<p><code>kmalloc</code> returns <strong>physically contiguous</strong> memory from the kernel's direct mapping, so the kernel virtual address converts to a physical address with simple arithmetic. Small sizes come from the slab allocator's <strong>size classes</strong>; you can see them on any system:</p>
+```bash
+$ grep kmalloc- /proc/slabinfo     # columns reformatted; kernel 6.18
+kmalloc-8k   active     40  total     40  objsize  8192  objs/slab   4  pages/slab 8
+kmalloc-4k   active    581  total    624  objsize  4096  objs/slab   8  pages/slab 8
+kmalloc-2k   active    304  total    304  objsize  2048  objs/slab  16  pages/slab 8
+kmalloc-1k   active    577  total    592  objsize  1024  objs/slab  16  pages/slab 4
+kmalloc-512  active    813  total   1088  objsize   512  objs/slab  16  pages/slab 2
+kmalloc-256  active    784  total    784  objsize   256  objs/slab  16  pages/slab 1
+kmalloc-128  active   1153  total   1280  objsize   128  objs/slab  32  pages/slab 1
+kmalloc-64   active   1833  total   1984  objsize    64  objs/slab  64  pages/slab 1
+kmalloc-32   active   1625  total   3328  objsize    32  objs/slab 128  pages/slab 1
+kmalloc-16   active   1532  total   1536  objsize    16  objs/slab 256  pages/slab 1
+kmalloc-8    active   1536  total   1536  objsize     8  objs/slab 512  pages/slab 1
+```
+<p>A <code>kmalloc(100, …)</code> gets a slot from <code>kmalloc-128</code>, wasting 28 bytes. A 9-byte request uses <code>kmalloc-16</code>. (There are also 96- and 192-byte classes, not shown.) Each class takes whole pages from the buddy allocator and cuts them into equal slots; for example, the <code>kmalloc-4k</code> class uses 8-page (32 KB) slabs holding 8 objects. Requests too big for the slab classes go straight to the buddy allocator as whole pages. The background is in <a href="virtual-physical-memory-buddy-slab.html">virtual vs physical memory, buddy and slab</a>.</p>
+<p>Physically contiguous memory has a cost: large blocks get hard to find as memory fragments. The buddy allocator's free lists show it:</p>
+```bash
+$ cat /proc/buddyinfo
+Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      3
+Node 0, zone    DMA32      2      3      3      2      3      3      2      3      2      1    753
+Node 0, zone   Normal    122    110   1424    529    176     71     43     13     28      6    335
+```
+<p>Columns are free blocks of order 0 (4 KB) through order 10 (4 MB). This lightly loaded machine still has plenty of large blocks. On a long-running embedded system the right-hand columns can drop to zero, and a large <code>kmalloc</code> fails even though plenty of memory is free in small pieces. That's the reason for the next allocator.</p>
+
+<h2>vmalloc: big and virtually contiguous</h2>
+<p><code>vmalloc</code> collects individual pages from anywhere in physical memory and maps them into one contiguous range of <strong>kernel virtual</strong> addresses. Large allocations always succeed if enough total memory is free, but:</p>
+<ul>
+<li>the memory is <strong>not physically contiguous</strong>, so a device can't DMA into it without scatter-gather or an IOMMU;</li>
+<li>it costs new page-table entries and TLB pressure (see <a href="virtual-memory-mmu-tlb.html">MMU and TLB</a>), and is slower to allocate;</li>
+<li>it may sleep, so it's for process context only.</li>
+</ul>
+<p>The kernel lists every vmalloc area in <code>/proc/vmallocinfo</code> (root only). Grouping this machine's 955 areas by caller:</p>
+```bash
+$ awk '...group by caller...' /proc/vmallocinfo | sort -k4 -nr | head -8
+htab_map_alloc                 10 areas   8327168 bytes
+kernel_clone                  178 areas   3645440 bytes
+pcpu_create_chunk               4 areas   2191360 bytes
+bpf_prog_pack_alloc             1 areas   2101248 bytes
+pcpu_get_vm_areas               1 areas   2097152 bytes
+zstd_init                       2 areas   1253376 bytes
+pci_mmcfg_arch_map              1 areas   1052672 bytes
+bpf_prog_alloc_no_stats        81 areas    679936 bytes
+```
+<p>The users are what you'd expect from the rules: large BPF hash tables, per-CPU memory chunks, compression workspaces, and <code>kernel_clone</code>, which is thread creation. Each of its 178 areas is exactly 20,480 bytes: a 16 KB kernel stack plus a 4 KB unmapped guard page, so a kernel stack overflow faults instead of corrupting memory (more in <a href="stack-overflow-detection.html">stack overflow detection</a>). <code>ioremap</code> mappings of device registers also live in this address range; this machine's <code>/proc/meminfo</code> reports <code>VmallocUsed: 17032 kB</code>.</p>
+
+<h3>kvmalloc: let the kernel choose</h3>
+<p>For a buffer that might be large but doesn't need physical contiguity, <code>kvmalloc()</code> tries <code>kmalloc</code> first (fast, physically contiguous) and falls back to <code>vmalloc</code> if that fails. Free it with <code>kvfree()</code>, which works for either.</p>
+
+<h2>GFP flags: what the allocator may do to get memory</h2>
+<p>The second argument, the "get free pages" flags, tells the allocator what it's allowed to do when memory is short:</p>
+<table>
+<thead><tr><th>Flag</th><th>May sleep?</th><th>Use it in</th></tr></thead>
+<tbody>
+<tr><td><code>GFP_KERNEL</code></td><td>Yes: may reclaim memory, write back pages, wait</td><td>Process context: probe, open, ioctl, workqueues. The normal choice.</td></tr>
+<tr><td><code>GFP_ATOMIC</code></td><td>No; may dip into emergency reserves</td><td>Interrupt handlers, softirqs, tasklets, under spinlocks. Can fail, so always check.</td></tr>
+<tr><td><code>GFP_NOWAIT</code></td><td>No, and no reserves</td><td>Opportunistic allocations where failure is fine</td></tr>
+<tr><td><code>GFP_NOIO</code> / <code>GFP_NOFS</code></td><td>Yes, but no I/O / no filesystem calls</td><td>Block and filesystem code that reclaim could re-enter</td></tr>
+<tr><td><code>__GFP_ZERO</code></td><td>(modifier)</td><td>Zero the memory; <code>kzalloc</code> adds it for you</td></tr>
+<tr><td><code>GFP_DMA</code>, <code>GFP_DMA32</code></td><td>(modifier)</td><td>Restrict to low physical memory for devices with limited addressing; prefer the DMA API instead</td></tr>
+</tbody>
+</table>
+<p>The classic bug is <code>GFP_KERNEL</code> in atomic context:</p>
+```c
+static irqreturn_t my_irq(int irq, void *data)
+{
+    struct pkt *p = kmalloc(sizeof(*p), GFP_KERNEL);   /* BUG: may sleep in an IRQ handler */
+    ...
+}
+
+spin_lock(&md->lock);
+buf = kmalloc(len, GFP_KERNEL);                         /* BUG: may sleep holding a spinlock */
+spin_unlock(&md->lock);
+```
+<p>Most of the time memory is plentiful and these calls return instantly, so the bug passes testing. The first time the system is under memory pressure, the allocator tries to sleep in atomic context: a "scheduling while atomic" or "sleeping function called from invalid context" splat, or a deadlock. Build test kernels with <code>CONFIG_DEBUG_ATOMIC_SLEEP</code>, which reports the mistake every time, not just under pressure. Better still, restructure: allocate before taking the lock, or move the work to a <a href="linux-workqueues-tasklets-softirqs.html">workqueue</a> where <code>GFP_KERNEL</code> is allowed.</p>
+
+<h2>devm_: tie memory to the device</h2>
+```c
+static int my_probe(struct platform_device *pdev)
+{
+    struct my_dev *md = devm_kzalloc(&pdev->dev, sizeof(*md), GFP_KERNEL);
+    if (!md)
+        return -ENOMEM;
+    md->regs = devm_platform_ioremap_resource(pdev, 0);
+    if (IS_ERR(md->regs))
+        return PTR_ERR(md->regs);      /* md is freed automatically */
+    platform_set_drvdata(pdev, md);
+    return 0;
+}
+```
+<p>Memory from <code>devm_kzalloc()</code> is released automatically when probe fails or the device is unbound, in reverse order of allocation, together with other <code>devm_</code> resources such as mappings, IRQs and clocks. It removes whole classes of error-path leaks (see <a href="linux-driver-probe.html">driver probe</a>). Don't use it for memory whose lifetime differs from the device's, such as per-open-file buffers. (These kernel snippets follow the current API but weren't compiled: the build machine has no kernel headers.)</p>
+
+<h2>Pages and DMA buffers</h2>
+<ul>
+<li><strong><code>alloc_pages(gfp, order)</code></strong> / <code>__get_free_pages()</code> hand out 2<sup>order</sup> whole pages straight from the buddy allocator, for page-granular buffers.</li>
+<li><strong><code>dma_alloc_coherent()</code></strong> is the right way to get a buffer a device will DMA into: it returns both a CPU address and a <em>device</em> address, honours the device's addressing limits and IOMMU, and handles cache coherency. Never pass a <code>kmalloc</code> address straight to hardware. See <a href="linux-kernel-dma-api.html">the DMA API</a>.</li>
+<li><strong>Your own slab cache</strong> with <code>kmem_cache_create()</code> pays off when a driver allocates many identical objects (descriptors, requests): faster, less waste, and they show up by name in <code>/proc/slabinfo</code>.</li>
+</ul>
+
+<h2>Choosing, in one table</h2>
+<table>
+<thead><tr><th>You need…</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>A small struct in probe or a syscall</td><td><code>devm_kzalloc</code> / <code>kzalloc(…, GFP_KERNEL)</code></td></tr>
+<tr><td>Memory in an IRQ handler or under a spinlock</td><td><code>kmalloc(…, GFP_ATOMIC)</code>, checked; better, preallocate</td></tr>
+<tr><td>A large table, no DMA</td><td><code>kvmalloc</code> / <code>vmalloc</code></td></tr>
+<tr><td>A buffer the device reads or writes</td><td><code>dma_alloc_coherent</code> or streaming DMA mapping</td></tr>
+<tr><td>Many identical objects</td><td><code>kmem_cache_create</code> + <code>kmem_cache_alloc</code></td></tr>
+<tr><td>Whole pages</td><td><code>alloc_pages</code></td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>kmalloc</code> gives physically contiguous memory from slab size classes (8 bytes to 8 KB here) and is the default; <code>vmalloc</code> gives large, virtually contiguous memory that devices can't DMA into directly; <code>kvmalloc</code> picks for you. Use <code>GFP_KERNEL</code> wherever you can sleep and <code>GFP_ATOMIC</code> only where you can't. On the test kernel, 178 thread stacks lived in vmalloc space at exactly 16 KB plus a guard page each. Tie lifetimes to the device with <code>devm_</code>, and give hardware buffers from the DMA API.</p></div>

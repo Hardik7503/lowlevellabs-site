@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamic Linking: How the PLT and GOT Find Your Functions | LowLevel Labs</title>
+<meta name="description" content="What happens when your program calls a function in a shared library: the dynamic loader, ldd, relocations, the Procedure Linkage Table and Global Offset Table, lazy binding vs BIND_NOW, RELRO, and LD_PRELOAD. Shown with a real shared library, GDB watching the GOT slot change, and LD_DEBUG output.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/dynamic-linking-plt-got.html">
+<meta property="og:title" content="Dynamic Linking: How the PLT and GOT Find Your Functions"><meta property="og:description" content="What happens when your program calls a function in a shared library: the dynamic loader, ldd, relocations, the Procedure Linkage Table and Global Offset Table, lazy binding vs BIND_NOW, RELRO, and LD_PRELOAD. Shown with a real shared library, GDB watching the GOT slot change, and LD_DEBUG output.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/dynamic-linking-plt-got.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/dynamic-linking-plt-got.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/dynamic-linking-plt-got.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Dynamic Linking: How the PLT and GOT Find Your Functions", "description": "What happens when your program calls a function in a shared library: the dynamic loader, ldd, relocations, the Procedure Linkage Table and Global Offset Table, lazy binding vs BIND_NOW, RELRO, and LD_PRELOAD. Shown with a real shared library, GDB watching the GOT slot change, and LD_DEBUG output.", "datePublished": "2026-12-17", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/asm.html">Assembly</a></div>
+<h1>Dynamic Linking: How the PLT and GOT Find Your Functions</h1>
+<p class="lede">Your program calls printf, but printf isn't in your program. It lives in libc.so, which gets loaded at a different address every run. So how does a call instruction, fixed at build time, reach a function whose address nobody knew until the program started? Through two small tables: the PLT and the GOT. Here they are, caught in the act.</p>
+<div class="byline"><span>13 min read</span><span>17 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/dynamic-linking-plt-got.png" width="1600" height="840" alt="Cover diagram: Dynamic Linking: How the PLT and GOT Find Your Functions" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#static-vs-dynamic-linking">Static vs dynamic linking</a></li><li><a href="#the-experiment">The experiment</a></li><li><a href="#what-main-actually-calls">What main actually calls</a></li><li><a href="#watching-the-slot-change">Watching the slot change</a></li><li><a href="#lazy-or-now-your-distribution-already-chose">Lazy or now? Your distribution already chose</a></li><li><a href="#symbol-interposition-and-ld-preload">Symbol interposition and LD_PRELOAD</a></li><li><a href="#on-arm-and-in-embedded-systems">On Arm and in embedded systems</a></li></ol></aside>
+<article class="prose">
+<h2 id="static-vs-dynamic-linking">Static vs dynamic linking</h2>
+<p>With <strong>static</strong> linking, the linker copies every library function you use into your executable and fixes every call address at build time. The binary is self-contained but large, and a security fix in the library means rebuilding everything.</p>
+<p>With <strong>dynamic</strong> linking, the executable just records "I need <code>greet</code> from <code>libgreet.so</code>". At run time, the <strong>dynamic loader</strong> (<code>ld-linux-x86-64.so.2</code>, also called the runtime linker) maps the libraries into memory and connects the calls. Many processes share one copy of each library's code in RAM, and updating a library fixes every program at once.</p>
+<p>Two complications make this interesting:</p>
+<ul>
+<li>With address space layout randomization (ASLR), libraries load at a <strong>different address every run</strong>.</li>
+<li>Code pages are read-only and shared between processes, so the loader <strong>can't patch call instructions</strong> in the code.</li>
+</ul>
+<p>The solution is one level of indirection: calls go through a small stub (the PLT), which jumps through a writable table of addresses (the GOT). Only the table is patched.</p>
+
+<h2 id="the-experiment">The experiment</h2>
+<pre><code class="language-c">/* greet.c: a tiny shared library.  gcc -O2 -fPIC -shared greet.c -o libgreet.so */
+#include &lt;stdio.h&gt;
+int greet_count = 0;
+void greet(const char *who) { greet_count++; printf("hello, %s (%d)\n", who, greet_count); }</code></pre>
+<pre><code class="language-c">/* main.c: calls into libgreet.so twice.  gcc -O2 main.c -L. -lgreet -o main */
+void greet(const char *who);
+int main(void) { greet("first"); greet("second"); return 0; }</code></pre>
+<p><code>-fPIC</code> makes position-independent code, which can run at any address. It's required for shared libraries. Building and running (GCC 13, Ubuntu, x86-64):</p>
+<pre><code class="language-bash">$ gcc -O2 -fPIC -shared greet.c -o libgreet.so
+$ gcc -O2 main.c -L. -lgreet -Wl,-z,lazy -o main_lazy
+$ gcc -O2 main.c -L. -lgreet -Wl,-z,now  -o main_now
+$ LD_LIBRARY_PATH=. ./main_lazy
+hello, first (1)
+hello, second (2)
+$ LD_LIBRARY_PATH=. ldd ./main_lazy
+	linux-vdso.so.1
+	libgreet.so =&gt; ./libgreet.so
+	libc.so.6 =&gt; /lib/x86_64-linux-gnu/libc.so.6
+	/lib64/ld-linux-x86-64.so.2</code></pre>
+<p><code>ldd</code> lists what the loader will map: our library, libc, the loader itself, and the <a href="system-calls-arm64-x86-64.html">vDSO</a> that the kernel injects. (Addresses removed: they change every run.) <code>LD_LIBRARY_PATH</code> is needed because <code>libgreet.so</code> isn't in a system directory; installed libraries are found through <code>/etc/ld.so.cache</code>.</p>
+
+<h2 id="what-main-actually-calls">What main actually calls</h2>
+<p>Disassembling <code>main</code> shows that neither call goes to <code>greet</code> directly. Both go to <code>greet@plt</code>, a stub inside our own executable:</p>
+<pre><code class="language-asm">0000000000001060 &lt;main&gt;:
+    1060:  endbr64
+    1064:  sub    $0x8,%rsp
+    1068:  lea    0xf95(%rip),%rdi        # "first"
+    106f:  call   1050 &lt;greet@plt&gt;
+    1074:  lea    0xf8f(%rip),%rdi        # "second"
+    107b:  call   1050 &lt;greet@plt&gt;
+    1080:  xor    %eax,%eax
+    1082:  add    $0x8,%rsp
+    1086:  ret</code></pre>
+<p>And the stub is a single indirect jump, through a memory slot:</p>
+<pre><code class="language-asm">0000000000001050 &lt;greet@plt&gt;:
+    1050:  endbr64
+    1054:  jmp    *0x2fa6(%rip)        # 4000: greet's GOT slot</code></pre>
+<p>That slot, at offset <code>0x4000</code>, is greet's entry in the <strong>Global Offset Table</strong>. The relocation table tells the loader to fill it in:</p>
+<pre><code class="language-bash">$ readelf -r main_lazy | grep greet
+000000004000  000300000007 R_X86_64_JUMP_SLO 0000000000000000 greet + 0</code></pre>
+<p><code>R_X86_64_JUMP_SLOT</code> means "put the address of <code>greet</code> into the 8 bytes at offset <code>0x4000</code>". The code never changes; only that data slot does.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="A call goes to the PLT stub in the executable, which jumps through the GOT slot. With lazy binding the slot first points back into the PLT, which calls the dynamic loader to resolve greet and patch the slot. Later calls jump straight to greet in libgreet.so.">
+<g transform="translate(20,20)">
+<rect class="b" x="0" y="0" width="150" height="64" rx="8"/><text class="h" x="14" y="24">main</text><text class="m s" x="14" y="46">call greet@plt</text>
+<rect class="cu" x="200" y="0" width="160" height="64" rx="8"/><text class="h" x="214" y="24">PLT stub</text><text class="m s" x="214" y="46">jmp *GOT[greet]</text>
+<rect class="sg" x="410" y="0" width="230" height="64" rx="8"/><text class="h" x="424" y="24">GOT slot (writable)</text><text class="m s" x="424" y="46">0x4000: ?</text>
+<path class="ln" d="M150 32h48M360 32h48"/>
+<text class="h" x="0" y="118">1st call (lazy binding)</text>
+<rect class="wn" x="0" y="130" width="300" height="56" rx="8"/><text class="s" x="14" y="152">slot points back into the PLT, which</text><text class="s" x="14" y="172">calls the loader: look up greet</text>
+<rect class="b" x="340" y="130" width="300" height="56" rx="8"/><text class="s" x="354" y="152">loader writes greet's real address</text><text class="s" x="354" y="172">into the slot, then jumps there</text>
+<path class="ln" d="M300 158h38"/>
+<text class="h" x="0" y="226">every later call</text>
+<rect class="sg" x="0" y="238" width="640" height="40" rx="8"/><text class="m s" x="14" y="263">main -&gt; greet@plt -&gt; jmp *slot -&gt; greet in libgreet.so   (one extra indirect jump)</text>
+</g>
+</svg><figcaption>The PLT is code (read-only, shared). The GOT is data (writable, private to each process). Patching data instead of code keeps library pages shareable.</figcaption></figure>
+
+<h2 id="watching-the-slot-change">Watching the slot change</h2>
+<p>GDB can read the slot before and after the first call. The script for <code>main_lazy</code> stops at <code>main</code>, computes the slot's address from the program's load address, prints it, runs past the first call, and prints it again:</p>
+<pre><code class="language-bash">set env LD_LIBRARY_PATH=.
+break main
+run
+set $base = (char *)&amp;main - 0x1060
+set $slot = (void **)($base + 0x4000)
+printf "GOT slot (offset 0x4000) before 1st call: %p\n", *$slot
+info symbol *$slot
+break *($base + 0x1074)
+continue
+printf "GOT slot after 1st call:                  %p\n", *$slot
+info symbol *$slot</code></pre>
+<p>Real output for both builds (the script was generated per binary with that binary's own offsets, shown in parentheses):</p>
+<pre><code class="language-bash">== main_lazy
+GOT slot (offset 0x4000) before 1st call: 0x555555555030
+No symbol matches *$slot.
+GOT slot after 1st call:                  0x7ffff7fb7120
+greet in section .text of ./libgreet.so
+== main_now
+GOT slot (offset 0x3fd0) before 1st call: 0x7ffff7fb7120
+greet in section .text of ./libgreet.so
+GOT slot after 1st call:                  0x7ffff7fb7120
+greet in section .text of ./libgreet.so</code></pre>
+<p>With <strong>lazy binding</strong>, the slot initially holds <code>0x555555555030</code>: the program's base plus <code>0x1030</code>, a spot inside its own PLT. That code pushes the relocation index and calls into the loader, which looks up <code>greet</code>, writes its real address (<code>0x7ffff7fb7120</code>) into the slot, and jumps there. Every later call goes straight through. (The addresses look the same every time only because GDB turns ASLR off.)</p>
+<p>With <strong>BIND_NOW</strong> (<code>-z now</code>), the loader resolves every slot before <code>main</code> starts, so the slot already points at <code>greet</code>. Note that the slot also moved, from <code>.got.plt</code> to <code>.got</code>.</p>
+<p>The loader will narrate all of this if asked:</p>
+<pre><code class="language-bash">$ LD_LIBRARY_PATH=. LD_DEBUG=bindings ./main_lazy 2&gt;&amp;1 | grep -E "greet|hello"
+binding file ./libgreet.so [0] to ./libgreet.so [0]: normal symbol `greet_count'
+binding file ./libgreet.so [0] to /lib/x86_64-linux-gnu/libc.so.6 [0]: normal symbol `__cxa_finalize' [GLIBC_2.2.5]
+calling init: ./libgreet.so
+binding file ./main_lazy [0] to ./libgreet.so [0]: normal symbol `greet'
+binding file ./libgreet.so [0] to /lib/x86_64-linux-gnu/libc.so.6 [0]: normal symbol `__printf_chk' [GLIBC_2.3.4]
+calling fini: ./libgreet.so [0]
+hello, first (1)
+hello, second (2)</code></pre>
+<p>(The <code>hello</code> lines appear last only because standard output was redirected into a pipe and buffered until exit.) Notice that the library's own call to <code>printf</code> became <code>__printf_chk</code>: Ubuntu builds with <code>_FORTIFY_SOURCE</code>, which swaps in bounds-checking variants.</p>
+
+<h2 id="lazy-or-now-your-distribution-already-chose">Lazy or now? Your distribution already chose</h2>
+<pre><code class="language-bash">$ for b in main_lazy main_now main_default; do readelf -d $b | grep FLAGS; done
+main_lazy      (FLAGS_1) Flags: PIE
+main_now       (FLAGS) BIND_NOW   (FLAGS_1) Flags: NOW PIE
+main_default   (FLAGS) BIND_NOW   (FLAGS_1) Flags: NOW PIE</code></pre>
+<p>The plain build (<code>main_default</code>, no <code>-z</code> flag) came out as <code>BIND_NOW</code>: this toolchain enables it by default, along with position-independent executables (PIE). That's a security choice. Combined with <strong>full RELRO</strong> (<code>-z relro -z now</code>), the loader resolves everything at start-up, then makes the GOT <strong>read-only</strong>. An attacker who can write to memory can no longer overwrite a GOT slot to hijack the next call to <code>puts</code>, a classic exploitation technique.</p>
+<table>
+<thead><tr><th></th><th>Lazy binding</th><th>BIND_NOW + full RELRO</th></tr></thead>
+<tbody>
+<tr><td>Start-up</td><td>Faster: resolve on first call</td><td>Slower: resolve everything up front</td></tr>
+<tr><td>Missing symbol</td><td>Crashes later, at the first call</td><td>Fails immediately at start</td></tr>
+<tr><td>GOT after start</td><td>Writable</td><td>Read-only</td></tr>
+<tr><td>Typical today</td><td>Rare</td><td>Default on major distributions</td></tr>
+</tbody>
+</table>
+
+<h2 id="symbol-interposition-and-ld-preload">Symbol interposition and LD_PRELOAD</h2>
+<p>Because calls go through a lookup, you can substitute your own function without touching the program. The loader searches libraries in order, and <code>LD_PRELOAD</code> puts yours first:</p>
+<pre><code class="language-c">/* fake.c: gcc -O2 -fPIC -shared fake.c -o libfake.so */
+#include &lt;stdio.h&gt;
+void greet(const char *who) { printf("intercepted: %s\n", who); }</code></pre>
+<pre><code class="language-bash">$ LD_LIBRARY_PATH=. LD_PRELOAD=./libfake.so ./main_lazy
+intercepted: first
+intercepted: second</code></pre>
+<p>The program wasn't rebuilt, and <code>libgreet.so</code> was still loaded; the loader simply found <code>greet</code> in <code>libfake.so</code> first. That's how memory debuggers, profilers and <code>libfaketime</code> work. It's also why setuid programs ignore <code>LD_PRELOAD</code>.</p>
+
+<h2 id="on-arm-and-in-embedded-systems">On Arm and in embedded systems</h2>
+<ul>
+<li><strong>AArch64</strong> uses the same design: PLT stubs load the target from the GOT with <code>adrp</code>/<code>ldr</code> and jump with <code>br x17</code>; relocations are <code>R_AARCH64_JUMP_SLOT</code>. See <a href="calling-conventions-aarch64-x86-64.html">calling conventions</a> for why <code>x16</code>/<code>x17</code> are reserved for this.</li>
+<li><strong>Embedded Linux</strong> often links busybox and small tools statically to skip the loader and shrink boot time.</li>
+<li><strong>Bare-metal firmware</strong> has no dynamic loader at all: everything is linked into one image by a <a href="linker-scripts-memory-layout.html">linker script</a>. The exception is position-independent firmware, which uses a GOT relocated by its own startup code.</li>
+<li><strong>Linux kernel modules</strong> are relocatable objects; the kernel's module loader applies their relocations itself (see <a href="linux-kernel-modules-loading.html">module loading</a>).</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A call to a shared-library function goes to a PLT stub in your program, which jumps through a GOT slot. The loader fills the slot: lazily on the first call, or before <code>main</code> with BIND_NOW. In GDB, the lazy slot pointed back into the PLT until the first call, then held <code>greet</code>'s real address in <code>libgreet.so</code>. Modern toolchains default to BIND_NOW with read-only GOTs, so the table can't be hijacked.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="simd-sse-neon-vectorization.html"><small>Previous in Assembly</small><span>SIMD with SSE, AVX and NEON: One Instruction, Many Numbers</span></a><a class="pn next" href="arm-32bit-assembly-programming.html"><small>Next in Assembly</small><span>ARM 32-bit Assembly Programming</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

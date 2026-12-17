@@ -182,7 +182,7 @@ auto-vectorized     40.5 ms  0.049 ns/element  y[100]=10.9825</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>SIMD packs several values into one wide register and processes them with one instruction. Measured on the same loop: scalar 0.29 ns per element, 4-lane SSE 0.08 ns, 8-lane AVX2 with FMA 0.049 ns. Write the loop so it can vectorize (independent elements, <code>restrict</code>, struct of arrays), confirm with the compiler's vectorization report, and reach for intrinsics like <code>_mm_add_ps</code> or <code>vfmaq_f32</code> when the compiler can't.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="gcc-inline-assembly.html"><small>Previous in Assembly</small><span>GCC Inline Assembly: Constraints, Clobbers and Volatile</span></a><a class="pn next" href="arm-32bit-assembly-programming.html"><small>Next in Assembly</small><span>ARM 32-bit Assembly Programming</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="gcc-inline-assembly.html"><small>Previous in Assembly</small><span>GCC Inline Assembly: Constraints, Clobbers and Volatile</span></a><a class="pn next" href="dynamic-linking-plt-got.html"><small>Next in Assembly</small><span>Dynamic Linking: How the PLT and GOT Find Your Functions</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">
