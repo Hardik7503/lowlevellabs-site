@@ -1,0 +1,193 @@
+<!--meta
+title: seccomp-BPF: Filtering System Calls
+description: How seccomp shrinks the kernel attack surface a process can reach: strict mode vs filter mode, a classic-BPF program run on every system call against struct seccomp_data, return actions (allow, errno, kill, trap, log, user notification) and their precedence, why no_new_privs is required, inheritance and stacking, the architecture check, the x32 trap, and argument filtering's limits. With a 9-instruction filter that turns socket() into EPERM and kills on execve(), and its real output.
+topic: linux
+date: 2026-12-24
+read: 13 min read
+order: 145
+lede: An x86-64 Linux process can make any of roughly 370 system calls, and each one is a doorway into the kernel. A JPEG decoder needs about a dozen of them. seccomp lets a process lock the other doors for itself and everything it starts, with a tiny filter program the kernel runs on every system call. Browsers, container runtimes, systemd and Android all rely on it.
+-->
+<h2>The problem: a huge attack surface</h2>
+<p>Every <a href="system-calls-arm64-x86-64.html">system call</a> is kernel code that user input can reach. A bug in an obscure one is reachable by any process that can make the call, which is every process. Permissions, capabilities and <a href="linux-namespaces-containers.html">namespaces</a> decide what a call may act <em>on</em>; they don't stop the call from reaching kernel code. seccomp ("secure computing") removes calls from a process's reach entirely, so bugs behind them don't matter to it.</p>
+
+<h2>Two modes</h2>
+<ul>
+<li><strong>Strict mode</strong> (2005) allows exactly four calls: <code>read</code>, <code>write</code>, <code>_exit</code> and <code>sigreturn</code>. Anything else kills the process. Very safe, rarely practical.</li>
+<li><strong>Filter mode</strong> (3.5, 2012) runs a small program, written in classic BPF, on every system call. The program sees the call number, the architecture and the arguments, and returns a verdict.</li>
+</ul>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="seccomp in the system call path: the process executes syscall; on kernel entry, if the task has filters, each filter runs on struct seccomp_data containing nr, arch, instruction pointer and six arguments. The strictest verdict wins: KILL_PROCESS kills with SIGSYS, ERRNO returns an error without running the call, TRAP sends SIGSYS to a handler, USER_NOTIF asks a supervisor process, LOG logs and allows, ALLOW runs the system call normally.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="170" height="44" rx="8"/><text class="m" x="14" y="27">syscall</text>
+<rect class="cu" x="210" y="0" width="200" height="60" rx="8"/><text class="h" x="224" y="24">seccomp filters</text><text class="s" x="224" y="44">run on every call</text>
+<rect class="b" x="450" y="0" width="190" height="60" rx="8"/><text class="h" x="464" y="22">struct seccomp_data</text><text class="m s" x="464" y="42">nr, arch, ip, args[6]</text>
+<path class="ln" d="M170 22h40M410 30h40"/>
+<rect class="wn" x="0" y="100" width="150" height="60" rx="8"/><text class="h" x="12" y="124">KILL_PROCESS</text><text class="s" x="12" y="144">SIGSYS, no return</text>
+<rect class="wn" x="163" y="100" width="150" height="60" rx="8"/><text class="h" x="175" y="124">TRAP</text><text class="s" x="175" y="144">SIGSYS to a handler</text>
+<rect class="cu" x="326" y="100" width="150" height="60" rx="8"/><text class="h" x="338" y="124">ERRNO</text><text class="s" x="338" y="144">fail, call not run</text>
+<rect class="cu" x="490" y="100" width="150" height="60" rx="8"/><text class="h" x="502" y="124">USER_NOTIF</text><text class="s" x="502" y="144">ask a supervisor</text>
+<rect class="sg" x="163" y="180" width="150" height="50" rx="8"/><text class="h" x="175" y="210">LOG</text>
+<rect class="sg" x="326" y="180" width="150" height="50" rx="8"/><text class="h" x="338" y="210">ALLOW</text>
+<path class="ln" d="M310 60v20H75v20M310 80h258v20M238 80v20M401 80v20"/>
+<text class="s" x="0" y="256">With several filters installed, all of them run and the most restrictive verdict wins.</text>
+</g></svg><figcaption>Every system call of a filtered task passes through its filters before the kernel does anything else.</figcaption></figure>
+
+<h2>What a filter sees and returns</h2>
+<p>The filter's input is a fixed structure:</p>
+```c
+struct seccomp_data {
+    int   nr;                    /* system call number */
+    __u32 arch;                  /* AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64, ... */
+    __u64 instruction_pointer;   /* where the call was made from */
+    __u64 args[6];               /* the raw argument registers */
+};
+```
+<p>And it returns one of these actions, listed from most to least restrictive (when several filters are installed, the most restrictive verdict wins):</p>
+<table>
+<thead><tr><th>Action</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td><code>SECCOMP_RET_KILL_PROCESS</code></td><td>Kill the whole process with <code>SIGSYS</code> (core dump if enabled)</td></tr>
+<tr><td><code>SECCOMP_RET_KILL_THREAD</code></td><td>Kill only the calling thread (the original behaviour, rarely what you want)</td></tr>
+<tr><td><code>SECCOMP_RET_TRAP</code></td><td>Send <code>SIGSYS</code>, which a handler can catch to emulate the call</td></tr>
+<tr><td><code>SECCOMP_RET_ERRNO | e</code></td><td>Don't run the call; return <code>-e</code> to the caller</td></tr>
+<tr><td><code>SECCOMP_RET_USER_NOTIF</code></td><td>Suspend the call and let a supervisor process decide, or do it on the caller's behalf</td></tr>
+<tr><td><code>SECCOMP_RET_TRACE</code></td><td>Hand the decision to a ptrace tracer</td></tr>
+<tr><td><code>SECCOMP_RET_LOG</code></td><td>Allow, but log it (for building and testing filters)</td></tr>
+<tr><td><code>SECCOMP_RET_ALLOW</code></td><td>Run the call normally</td></tr>
+</tbody>
+</table>
+
+<h2>A filter by hand</h2>
+<p>This program installs a nine-instruction filter: check the architecture, make <code>socket()</code> fail with <code>EPERM</code>, kill the process on <code>execve()</code>, and allow everything else.</p>
+```c
+/* sec.c: a seccomp filter that blocks socket() with EPERM and kills on execve().
+   gcc -O2 sec.c -o sec */
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void status(void)
+{
+    char line[128]; FILE *f = fopen("/proc/self/status", "r");
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "Seccomp", 7) || !strncmp(line, "NoNewPrivs", 10)) printf("  %s", line);
+    if (f) fclose(f);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    struct sock_filter prog[] = {
+        /* 1. refuse to run on a foreign architecture (syscall numbers differ) */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        /* 2. load the syscall number and decide */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),          /* socket(): fail with EPERM */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),            /* execve(): kill */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),                   /* everything else */
+    };
+    struct sock_fprog fprog = { .len = sizeof prog / sizeof prog[0], .filter = prog };
+
+    printf("before:\n"); status();
+    printf("socket() -> %d\n", socket(AF_INET, SOCK_STREAM, 0));
+
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);          /* required for unprivileged filters */
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fprog)) { perror("seccomp"); return 1; }
+
+    printf("after installing a %u-instruction filter:\n", fprog.len); status();
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    printf("socket() -> %d (%s)\n", s, strerror(errno));
+    printf("getpid() -> %d (allowed)\n", getpid());
+    printf("calling execve(\"/bin/true\")...\n");
+    execl("/bin/true", "true", (char *)NULL);
+    printf("never printed\n");
+    return 0;
+}
+```
+<p>Real output:</p>
+```text
+before:
+  NoNewPrivs:	0
+  Seccomp:	0
+  Seccomp_filters:	0
+socket() -> 3
+after installing a 9-instruction filter:
+  NoNewPrivs:	1
+  Seccomp:	2
+  Seccomp_filters:	1
+socket() -> -1 (Operation not permitted)
+getpid() -> 28639 (allowed)
+calling execve("/bin/true")...
+/bin/bash: line 29: 28639 Bad system call         ./sec
+exit status: 159
+```
+<ul>
+<li><strong>Before:</strong> no filter (<code>Seccomp: 0</code>), and <code>socket()</code> works, returning descriptor 3.</li>
+<li><strong>After:</strong> <code>Seccomp: 2</code> means filter mode (1 is strict), with one filter installed. <code>socket()</code> now fails with <code>EPERM</code> without the kernel's socket code ever running; to the program it looks like an ordinary permission error, which it can handle.</li>
+<li><strong><code>getpid()</code></strong> falls through to the last instruction and is allowed.</li>
+<li><strong><code>execve()</code></strong> killed the process. The shell reports "Bad system call", the description of <code>SIGSYS</code> (signal 31), and exit status 159 = 128 + 31. "never printed" never printed.</li>
+</ul>
+
+<h2>Reading the BPF</h2>
+<p>Classic BPF is a tiny virtual machine with an accumulator, designed for packet filters. <code>BPF_LD | BPF_W | BPF_ABS</code> loads a 32-bit word from an offset in the input (here, in <code>seccomp_data</code>). <code>BPF_JUMP(..., k, jt, jf)</code> compares the accumulator with <code>k</code> and skips <code>jt</code> instructions if equal, <code>jf</code> if not. <code>BPF_RET</code> returns a verdict. There are no backward jumps, so every filter finishes in a bounded number of steps, and the kernel checks the program when it's installed. The kernel translates it into its internal eBPF and JIT-compiles it to machine code, so running it on every call is cheap.</p>
+<p><strong>The architecture check comes first for a reason.</strong> System call numbers differ between architectures: on x86-64 <code>socket</code> is 41, while on 32-bit x86 (which an x86-64 process can still enter via <code>int 0x80</code>) 41 is <code>dup</code>. A filter that doesn't check <code>arch</code> can be bypassed by switching ABIs. Our filter still has a gap: the x32 ABI uses the same <code>AUDIT_ARCH_X86_64</code> value with call numbers offset by <code>0x40000000</code>. A production filter also rejects any <code>nr</code> with that bit set, which libseccomp does automatically.</p>
+
+<h2>How the filter runs</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 318" role="img" aria-label="Execution of the nine-instruction filter: load arch; if not x86-64, kill. Load nr; if socket, return ERRNO EPERM; if execve, return KILL_PROCESS; otherwise ALLOW. Below: filters are inherited by children across fork and execve, and a process can stack more filters but never remove one.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="220" height="40" rx="8"/><text class="m" x="12" y="25">A = data.arch</text>
+<rect class="b" x="0" y="56" width="220" height="40" rx="8"/><text class="m" x="12" y="81">A == X86_64 ?</text>
+<rect class="b" x="0" y="112" width="220" height="40" rx="8"/><text class="m" x="12" y="137">A = data.nr</text>
+<rect class="b" x="0" y="168" width="220" height="40" rx="8"/><text class="m" x="12" y="193">A == __NR_socket ?</text>
+<rect class="b" x="0" y="224" width="220" height="40" rx="8"/><text class="m" x="12" y="249">A == __NR_execve ?</text>
+<path class="ln" d="M110 40v16M110 96v16M110 152v16M110 208v16"/>
+<rect class="wn" x="280" y="56" width="170" height="40" rx="8"/><text class="h" x="292" y="81">KILL_PROCESS</text>
+<rect class="cu" x="280" y="168" width="170" height="40" rx="8"/><text class="h" x="292" y="193">ERRNO | EPERM</text>
+<rect class="wn" x="280" y="224" width="170" height="40" rx="8"/><text class="h" x="292" y="249">KILL_PROCESS</text>
+<rect class="sg" x="490" y="224" width="150" height="40" rx="8"/><text class="h" x="502" y="249">ALLOW</text>
+<path class="ln" d="M220 76h60M220 188h60M220 244h60"/><path class="ls" d="M110 264v22h455v-22"/>
+<text class="s" x="232" y="70">no</text><text class="s" x="232" y="182">yes</text><text class="s" x="232" y="238">yes</text><text class="s" x="300" y="302">no: everything else</text>
+<text class="s" x="480" y="20">straight-line code, no loops:</text><text class="s" x="480" y="38">checked when installed,</text><text class="s" x="480" y="56">JIT-compiled to machine code</text>
+</g></svg><figcaption>The filter from the example, as the kernel runs it on every system call: at most six instructions before a verdict.</figcaption></figure>
+
+<h2>Rules of the mechanism</h2>
+<ul>
+<li><strong><code>no_new_privs</code> first.</strong> An unprivileged process may install a filter only after setting <code>PR_SET_NO_NEW_PRIVS</code>, which makes <code>execve()</code> unable to grant privileges (setuid bits and file capabilities are ignored). Otherwise a user could install a filter that makes a setuid-root program's <code>setuid()</code> call "succeed" without doing anything, and trick it into running as root with assumptions broken. With <code>CAP_SYS_ADMIN</code> it isn't required.</li>
+<li><strong>Filters are permanent and inherited.</strong> There's no way to remove one. Children made by <code>fork()</code> and <code>clone()</code> get the same filters, and they survive <code>execve()</code>. A process can only add more filters, which can only make things stricter.</li>
+<li><strong>Threads:</strong> a filter applies to the installing thread and the threads it creates later. <code>SECCOMP_FILTER_FLAG_TSYNC</code> applies it to all existing threads of the process at once.</li>
+<li><strong>Arguments are just numbers.</strong> A filter can compare <code>args[i]</code> (for example, allow <code>socket()</code> only for <code>AF_UNIX</code>), but it can't follow pointers: it can't see the path passed to <code>openat()</code>. Even if it could, the program could change the memory after the check (time-of-check to time-of-use). Path-based rules belong to LSMs such as Landlock, AppArmor and SELinux.</li>
+</ul>
+
+<h2>In real use</h2>
+<ul>
+<li><strong>libseccomp</strong> builds the BPF for you, with call names instead of numbers, multiple architectures and the x32 check:
+```c
+scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_KILL_PROCESS);   /* default */
+seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(read), 0);
+seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(write), 0);
+seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 0);
+seccomp_load(ctx);
+```
+</li>
+<li><strong>systemd:</strong> <code>SystemCallFilter=@system-service</code> in a unit file applies a curated allow-list; <code>SystemCallArchitectures=native</code> blocks foreign ABIs. <code>systemd-analyze syscall-filter</code> lists the groups.</li>
+<li><strong>Containers:</strong> Docker and Podman apply a default profile that blocks a few dozen dangerous calls (<code>kexec_load</code>, <code>mount</code> without privileges, <code>bpf</code>, kernel keyring calls and others), alongside <a href="linux-namespaces-containers.html">namespaces</a> and <a href="cgroups-v1-v2-resource-control.html">cgroups</a>.</li>
+<li><strong>Browsers and Android:</strong> Chrome and Firefox sandbox renderer processes with tight filters; Android applies one to every app process since Android 8.</li>
+<li><strong>Supervisors:</strong> with <code>SECCOMP_RET_USER_NOTIF</code>, a container manager can let an unprivileged container "mount" a filesystem by doing it on its behalf after checking the request.</li>
+</ul>
+
+<h2>Building a filter for your own program</h2>
+<p>Allow-lists are safer than block-lists, but finding every call a program makes is the hard part: the C library picks calls you didn't write (<code>openat</code> rather than <code>open</code>, <code>clone3</code> rather than <code>clone</code>, <code>newfstatat</code>, <code>rseq</code>), and a library upgrade can add new ones. A practical approach is to run with <code>SECCOMP_RET_LOG</code> (or under <code>strace -f -c</code>) through all the program's paths, build the list from that, switch to <code>ERRNO</code> or <code>KILL</code>, and test again after every dependency update. For an embedded device with a fixed software image, a strict allow-list for exposed services, such as a network-facing parser, is a cheap and very effective hardening step.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>seccomp filter mode runs a small classic-BPF program on every system call, over the call number, architecture and argument registers, and returns a verdict: allow, fail with an errno, kill, trap, log, or ask a supervisor. Filters need <code>no_new_privs</code> (unless privileged), can't be removed, and are inherited across <code>fork()</code> and <code>execve()</code>. Our nine-instruction filter changed <code>Seccomp</code> from 0 to 2, made <code>socket()</code> fail with "Operation not permitted" without the socket code ever running, allowed <code>getpid()</code>, and killed the process with <code>SIGSYS</code> (exit status 159) on <code>execve()</code>. Always check the architecture first, and use libseccomp or systemd's filters rather than hand-written BPF in production.</p></div>

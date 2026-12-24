@@ -150,7 +150,7 @@ spin_unlock(&amp;md-&gt;lock);</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p><code>kmalloc</code> gives physically contiguous memory from slab size classes (8 bytes to 8 KB here) and is the default; <code>vmalloc</code> gives large, virtually contiguous memory that devices can't DMA into directly; <code>kvmalloc</code> picks for you. Use <code>GFP_KERNEL</code> wherever you can sleep and <code>GFP_ATOMIC</code> only where you can't. On the test kernel, 178 thread stacks lived in vmalloc space at exactly 16 KB plus a guard page each. Tie lifetimes to the device with <code>devm_</code>, and give hardware buffers from the DMA API.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-kernel-locking-spinlock-mutex.html"><small>Previous in Linux device drivers</small><span>Spinlocks vs Mutexes in the Linux Kernel</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-kernel-locking-spinlock-mutex.html"><small>Previous in Linux device drivers</small><span>Spinlocks vs Mutexes in the Linux Kernel</span></a><a class="pn next" href="block-layer-blk-mq-io-schedulers.html"><small>Next in Linux device drivers</small><span>The Linux Block Layer: bios, blk-mq and I/O Schedulers</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

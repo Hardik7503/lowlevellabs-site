@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How a Linux Context Switch Works, and What It Costs | LowLevel Labs</title>
+<meta name="description" content="Step by step through a Linux context switch: voluntary vs involuntary switches, TIF_NEED_RESCHED and preemption points, schedule() and pick_next_task() across the scheduling classes, switch_mm() changing page tables with PCID/ASID to keep the TLB, switch_to() swapping stacks and registers, and lazy FPU state. Measured: an 83 ns system call, about 1 µs per switch on one CPU, and 22 µs round trips across CPUs in a VM.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-context-switch-cost.html">
+<meta property="og:title" content="How a Linux Context Switch Works, and What It Costs"><meta property="og:description" content="Step by step through a Linux context switch: voluntary vs involuntary switches, TIF_NEED_RESCHED and preemption points, schedule() and pick_next_task() across the scheduling classes, switch_mm() changing page tables with PCID/ASID to keep the TLB, switch_to() swapping stacks and registers, and lazy FPU state. Measured: an 83 ns system call, about 1 µs per switch on one CPU, and 22 µs round trips across CPUs in a VM.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-context-switch-cost.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-context-switch-cost.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-context-switch-cost.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "How a Linux Context Switch Works, and What It Costs", "description": "Step by step through a Linux context switch: voluntary vs involuntary switches, TIF_NEED_RESCHED and preemption points, schedule() and pick_next_task() across the scheduling classes, switch_mm() changing page tables with PCID/ASID to keep the TLB, switch_to() swapping stacks and registers, and lazy FPU state. Measured: an 83 ns system call, about 1 \u00b5s per switch on one CPU, and 22 \u00b5s round trips across CPUs in a VM.", "datePublished": "2026-12-24", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>How a Linux Context Switch Works, and What It Costs</h1>
+<p class="lede">A two-core machine runs hundreds of processes "at the same time" by switching between them thousands of times a second. Each switch saves one task's state, picks the next one, swaps the address space and the kernel stack, and returns into code that was frozen mid-instruction. Here's each step, where it lives in the kernel, and measurements of what it costs.</p>
+<div class="byline"><span>13 min read</span><span>24 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-context-switch-cost.png" width="1600" height="840" alt="Cover diagram: How a Linux Context Switch Works, and What It Costs" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#two-reasons-to-switch">Two reasons to switch</a></li><li><a href="#step-1-deciding-to-switch">Step 1: deciding to switch</a></li><li><a href="#step-2-picking-the-next-task">Step 2: picking the next task</a></li><li><a href="#step-3-context-switch">Step 3: context_switch()</a></li><li><a href="#measuring-the-cost">Measuring the cost</a></li><li><a href="#reading-the-numbers">Reading the numbers</a></li><li><a href="#the-cost-you-don-t-see">The cost you don&#x27;t see</a></li><li><a href="#watching-switches">Watching switches</a></li></ol></aside>
+<article class="prose">
+<h2 id="two-reasons-to-switch">Two reasons to switch</h2>
+<p>A task stops running for one of two reasons:</p>
+<ul>
+<li><strong>Voluntary:</strong> it has to wait. A <code>read()</code> with no data yet, <code>sleep()</code>, a contended mutex (see <a href="futex-how-mutexes-work.html">futexes</a>), <code>waitpid()</code>. The task marks itself as sleeping and calls the scheduler itself.</li>
+<li><strong>Involuntary (preemption):</strong> it would happily keep running, but its fair share of CPU is used up, or a task that deserves the CPU more has just woken up.</li>
+</ul>
+<p>The kernel counts both, per task, in <code>/proc/&lt;pid&gt;/status</code>, and the system-wide total in the <code>ctxt</code> line of <code>/proc/stat</code>.</p>
+
+<h2 id="step-1-deciding-to-switch">Step 1: deciding to switch</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Preemption: a timer tick or a wake-up makes the scheduler decide the current task should yield, so it sets TIF_NEED_RESCHED. The flag is checked at preemption points: returning to user space from a syscall or interrupt, returning from an interrupt to preemptible kernel code, and cond_resched or preempt_enable. Then schedule() runs.">
+<g transform="translate(20,14)">
+<rect class="wn" x="0" y="0" width="190" height="70" rx="8"/><text class="h" x="14" y="26">timer tick, or</text><text class="h" x="14" y="46">a task wakes up</text>
+<rect class="cu" x="230" y="0" width="190" height="70" rx="8"/><text class="h" x="244" y="26">set flag</text><text class="m" x="244" y="48">TIF_NEED_RESCHED</text>
+<rect class="sg" x="460" y="0" width="180" height="70" rx="8"/><text class="h" x="474" y="26">at the next</text><text class="h" x="474" y="46">safe point</text>
+<path class="ln" d="M190 35h40M420 35h40"/>
+<rect class="b" x="0" y="100" width="640" height="120" rx="8"/><text class="h" x="16" y="124">preemption points: where the flag is checked</text>
+<text class="s" x="16" y="148">return to user space after a system call or interrupt (always)</text>
+<text class="s" x="16" y="168">return from an interrupt into kernel code, when preemption isn't disabled (CONFIG_PREEMPT)</text>
+<text class="s" x="16" y="188">preempt_enable(), cond_resched(), and any blocking call → schedule()</text>
+<text class="s" x="16" y="208">never while holding a spinlock, inside an interrupt handler, or with preemption disabled</text>
+</g></svg><figcaption>The scheduler doesn't switch the moment it decides. It sets a flag that is acted on at the next safe point.</figcaption></figure>
+<p>The scheduler can't stop a task at an arbitrary moment. The timer interrupt, or the code waking another task, decides that the current task should give up the CPU and sets <code>TIF_NEED_RESCHED</code> on it. The switch happens at the next <strong>preemption point</strong>: most commonly the return to user space at the end of the interrupt or system call. Kernels built with full preemption also switch on return from an interrupt into kernel code, as long as no spinlock is held (see <a href="linux-kernel-locking-spinlock-mutex.html">kernel locking</a> and <a href="interrupt-context-vs-process-context.html">interrupt context</a>).</p>
+
+<h2 id="step-2-picking-the-next-task">Step 2: picking the next task</h2>
+<p><code>schedule()</code> calls <code>pick_next_task()</code>, which asks each scheduling class in priority order and takes the first task offered:</p>
+<table>
+<thead><tr><th>Class</th><th>Policies</th><th>Picks</th></tr></thead>
+<tbody>
+<tr><td>stop</td><td>(internal)</td><td>Per-CPU housekeeping such as task migration; preempts everything</td></tr>
+<tr><td>deadline</td><td><code>SCHED_DEADLINE</code></td><td>Earliest deadline first</td></tr>
+<tr><td>real-time</td><td><code>SCHED_FIFO</code>, <code>SCHED_RR</code></td><td>Highest fixed priority (1–99)</td></tr>
+<tr><td>fair</td><td><code>SCHED_OTHER</code>, <code>SCHED_BATCH</code>, <code>SCHED_IDLE</code></td><td>EEVDF since 6.6: earliest eligible virtual deadline</td></tr>
+<tr><td>idle</td><td>(internal)</td><td>The idle task, which puts the CPU into a low-power state</td></tr>
+</tbody>
+</table>
+<p>Almost everything runs in the fair class. The details of how it picks are in <a href="linux-scheduler-eevdf-realtime.html">the EEVDF and real-time article</a>. When nothing is runnable, the idle task runs, and that's a switch too.</p>
+
+<h2 id="step-3-context-switch">Step 3: context_switch()</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="context_switch has two halves. switch_mm changes the address space: load the new page table root into CR3 on x86 or TTBR0 on ARM, tagged with a PCID or ASID so TLB entries survive; skipped for kernel threads and threads of the same process. switch_to changes the CPU state: save callee-saved registers and the stack pointer of the old task, load the new task's stack pointer, so we are now on its kernel stack; restore its registers and return into where it last called schedule. FPU and vector state is restored lazily on return to user space.">
+<g transform="translate(20,14)">
+<rect class="ink" x="230" y="0" width="180" height="40" rx="8"/><text class="h" x="250" y="25">context_switch()</text>
+<rect class="cu" x="0" y="70" width="310" height="150" rx="8"/><text class="h" x="14" y="94">switch_mm(): address space</text>
+<text class="s" x="14" y="118">load the new page-table root:</text><text class="m" x="14" y="138">CR3 (x86) / TTBR0 (ARM)</text>
+<text class="s" x="14" y="162">tagged with a PCID / ASID, so the</text><text class="s" x="14" y="180">TLB needn't be flushed</text>
+<text class="s" x="14" y="204">skipped for threads of one process</text>
+<rect class="sg" x="330" y="70" width="310" height="150" rx="8"/><text class="h" x="344" y="94">switch_to(): CPU state</text>
+<text class="s" x="344" y="118">push callee-saved registers,</text><text class="s" x="344" y="136">save the old stack pointer,</text>
+<text class="s" x="344" y="156">load the new task's stack pointer:</text><text class="s" x="344" y="174">now on its kernel stack</text>
+<text class="s" x="344" y="198">pop its registers and return</text>
+<path class="ln" d="M320 40v14H155v16M320 54h165v16"/>
+<text class="s" x="0" y="252">The new task "returns" into the schedule() call it made when it was switched out, possibly</text>
+<text class="s" x="0" y="272">long ago. FPU/vector registers are saved, and restored only on its way back to user space.</text>
+</g></svg><figcaption>A context switch changes two things: the page tables and the kernel stack. Everything else follows from the stack.</figcaption></figure>
+<p><strong><code>switch_mm()</code></strong> changes the address space by writing the new process's page-table root into <code>CR3</code> on x86 or <code>TTBR0_EL1</code> on ARM64. Historically that flushed the <a href="virtual-memory-mmu-tlb.html">TLB</a>, and every switch was followed by a burst of page walks. Modern CPUs tag TLB entries with an address-space ID (<strong>PCID</strong> on x86, <strong>ASID</strong> on ARM), so entries from several processes coexist. If the next task is a thread of the same process, or a kernel thread (which borrows the previous address space), the page tables don't change at all. Kernel mappings are shared by every process, so they're unaffected (see <a href="kernel-user-split-shared-memory.html">the kernel/user split</a>).</p>
+<p><strong><code>switch_to()</code></strong> is a small piece of assembly. Every task has its own kernel stack, and a task that isn't running is always stopped inside <code>schedule()</code>, with its registers pushed on that stack. So switching CPU state is just:</p>
+<pre><code class="language-asm"># x86-64 __switch_to_asm, simplified (arch/x86/entry/entry_64.S)
+    pushq   %rbp                    # save the old task's callee-saved registers
+    pushq   %rbx                    #   on its own kernel stack
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    movq    %rsp, TASK_threadsp(%rdi)   # old-&gt;thread.sp = current stack pointer
+    movq    TASK_threadsp(%rsi), %rsp   # stack pointer = new-&gt;thread.sp: we're on the new stack
+    popq    %r15                    # restore the new task's registers,
+    popq    %r14                    #   pushed when *it* was switched out
+    popq    %r13
+    popq    %r12
+    popq    %rbx
+    popq    %rbp
+    jmp     __switch_to             # C part: segment/TLS registers, FPU bookkeeping, then return</code></pre>
+<p>The moment <code>%rsp</code> changes, the CPU is executing on the other task's stack, and the eventual <code>ret</code> returns into wherever <em>that</em> task called <code>schedule()</code>. Only callee-saved registers need saving because, to the compiler, <code>schedule()</code> is an ordinary function call: the caller already assumes everything else is clobbered. The user-mode registers were saved much earlier, when the task entered the kernel by a system call or interrupt. ARM64's <code>cpu_switch_to</code> does the same with <code>x19</code>–<code>x29</code>, <code>sp</code> and <code>lr</code>. An RTOS does the equivalent in a handful of instructions; see <a href="rtos-context-switch-cortex-m.html">context switching on Cortex-M</a>.</p>
+<p>The <strong>FPU and vector registers</strong> are large: AVX-512 state is over 2 KB. On x86 the kernel saves them on the switch but doesn't load the new task's set; it sets a flag (<code>TIF_NEED_FPU_LOAD</code>) and restores them on the way back to user space. A kernel thread, or a task that switches out again before reaching user space, never pays for loading them.</p>
+
+<h2 id="measuring-the-cost">Measuring the cost</h2>
+<p>This program times a plain system call, then has two processes bounce a byte back and forth through a pair of pipes 200,000 times. Each round trip needs two context switches: one into the other process and one back.</p>
+<pre><code class="language-c">/* cs.c: cost of a system call vs a context switch (pipe ping-pong between two processes).
+   gcc -O2 cs.c -o cs */
+#define _GNU_SOURCE
+#include &lt;sched.h&gt;
+#include &lt;string.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/syscall.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+#define ROUNDS 200000
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void pin(int cpu) { cpu_set_t s; CPU_ZERO(&amp;s); CPU_SET(cpu, &amp;s); sched_setaffinity(0, sizeof s, &amp;s); }
+
+static double pingpong(int cpu_a, int cpu_b)
+{
+    int ab[2], ba[2]; char c = 'x';
+    if (pipe(ab) || pipe(ba)) exit(1);
+    pid_t pid = fork();
+    if (pid == 0) {                                   /* echo every byte back */
+        pin(cpu_b);
+        for (int i = 0; i &lt; ROUNDS; i++)
+            if (read(ab[0], &amp;c, 1) != 1 || write(ba[1], &amp;c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    pin(cpu_a);
+    double t = now();
+    for (int i = 0; i &lt; ROUNDS; i++)
+        if (write(ab[1], &amp;c, 1) != 1 || read(ba[0], &amp;c, 1) != 1) exit(1);
+    t = now() - t;
+    waitpid(pid, NULL, 0);
+    return t / ROUNDS;                                 /* one round trip */
+}
+
+int main(void)
+{
+    pin(0);
+    double t = now();
+    for (int i = 0; i &lt; ROUNDS * 10; i++) syscall(SYS_getppid);   /* a real trap every time */
+    double sys = (now() - t) / (ROUNDS * 10);
+    printf("getppid() system call        : %6.0f ns\n", sys * 1e9);
+
+    double same = pingpong(0, 0);
+    printf("ping-pong, both on CPU 0     : %6.0f ns per round trip -&gt; ~%.0f ns per switch\n", same * 1e9, same * 1e9 / 2);
+    double diff = pingpong(0, 1);
+    printf("ping-pong, CPU 0 &lt;-&gt; CPU 1   : %6.0f ns per round trip (wake-ups across CPUs)\n", diff * 1e9);
+    char line[128]; FILE *f = fopen("/proc/self/status", "r");      /* this process's own switch counters */
+    while (f &amp;&amp; fgets(line, sizeof line, f)) if (strstr(line, "ctxt_switches")) printf("%s", line);
+    if (f) fclose(f);
+    return 0;
+}</code></pre>
+<p>Real output, on an otherwise idle 2-vCPU virtual machine (x86-64, kernel 6.18), with the system-wide counter before and after:</p>
+<pre><code class="language-text">ctxt 7197907
+getppid() system call        :     83 ns
+ping-pong, both on CPU 0     :   1991 ns per round trip -&gt; ~995 ns per switch
+ping-pong, CPU 0 &lt;-&gt; CPU 1   :  22090 ns per round trip (wake-ups across CPUs)
+voluntary_ctxt_switches:	310038
+nonvoluntary_ctxt_switches:	89595
+ctxt 8396605</code></pre>
+<p>Two earlier runs gave 83 and 102 ns per system call, 1986 and 2072 ns per same-CPU round trip, and 22297 and 23485 ns across CPUs.</p>
+
+<h2 id="reading-the-numbers">Reading the numbers</h2>
+<ul>
+<li><strong>A system call: about 80–100 ns.</strong> Entering and leaving the kernel, with nothing to switch.</li>
+<li><strong>Same CPU: about 2 µs per round trip.</strong> That includes two switches and four system calls (two writes, two reads), each with some pipe bookkeeping and a wake-up. So a switch costs well under a microsecond here: on the order of ten system calls.</li>
+<li><strong>The counters agree.</strong> 400,000 round trips across the two tests, and this process recorded 310,038 voluntary switches (sleeping in <code>read()</code>) and 89,595 involuntary ones. Those happen when it wakes its partner on the same CPU with <code>write()</code>, and the partner preempts it before it reaches its own <code>read()</code>. The system-wide <code>ctxt</code> rose by about 1.2 million, because the partner's switches and the idle task's switches count too.</li>
+<li><strong>Across CPUs: about 22 µs, ten times slower.</strong> Each wake-up now targets a CPU that has gone idle: the waker sends an inter-processor interrupt (see <a href="smp-interprocessor-interrupt-mailbox.html">IPIs</a>), and the target leaves its idle state, takes the interrupt and switches from the idle task. On this virtual machine an idle vCPU is likely halted on the host as well, so waking it probably involves the hypervisor; on bare metal the gap is usually much smaller. I couldn't measure bare metal here, so treat 22 µs as a VM figure.</li>
+</ul>
+
+<h2 id="the-cost-you-don-t-see">The cost you don't see</h2>
+<p>The switch itself is the small part. A task that has just been switched in finds caches and branch predictors full of the previous task's data, and it has to warm them up again. Within the same process (threads), the page tables stay. Across processes, PCID keeps TLB entries alive, but on CPUs vulnerable to Meltdown-class attacks the kernel separates user and kernel page tables, and some mitigations flush predictors on switches between processes. This indirect cost never shows up in a profile as "context switch"; it shows up as everything running a little slower. That's why high-performance servers keep the number of runnable threads close to the number of CPUs, and why <a href="epoll-select-poll-io-multiplexing.html">event loops</a> beat one-thread-per-connection designs at scale.</p>
+
+<h2 id="watching-switches">Watching switches</h2>
+<p><a href="ftrace-trace-events.html">ftrace</a> records every switch with the <code>sched_switch</code> event. These lines are from that article: a periodic task going to sleep, being woken by the timer 10 ms later, and running again 13 µs after the wake-up:</p>
+<pre><code class="language-text"> periodic-6311 [000] d..2. 809.470123: sched_switch: prev_comm=periodic prev_pid=6311 prev_prio=120 prev_state=S ==&gt; next_comm=swapper/0 next_pid=0 next_prio=120
+ &lt;idle&gt;-0 [000] dNh4. 809.480189: sched_wakeup: comm=periodic pid=6311 prio=120 target_cpu=000
+ &lt;idle&gt;-0 [000] d..2. 809.480202: sched_switch: prev_comm=swapper/0 prev_pid=0 prev_prio=120 prev_state=R ==&gt; next_comm=periodic next_pid=6311 next_prio=120</code></pre>
+<p><code>prev_state=S</code> means the task went to sleep (voluntary); <code>R</code> means it was still runnable, so it was preempted. Quicker checks:</p>
+<pre><code class="language-bash">grep ctxt /proc/&lt;pid&gt;/status          # per task, voluntary and involuntary
+vmstat 1                              # "cs" column: switches per second, system-wide
+perf stat -e context-switches,cpu-migrations ./program
+perf sched record ./program &amp;&amp; perf sched latency   # wake-up to run delays</code></pre>
+<div class="key"><strong>Key takeaway</strong>
+<p>A switch starts with a decision (a task blocks, or a tick or wake-up sets <code>TIF_NEED_RESCHED</code>) and happens at the next preemption point. <code>schedule()</code> asks the scheduling classes for the next task; <code>switch_mm()</code> loads its page tables (PCID/ASID keep the TLB warm, and threads of one process skip it); <code>switch_to()</code> swaps kernel stacks, so the new task returns into its own earlier <code>schedule()</code> call; FPU state is restored lazily. Measured here: about 83 ns for a system call, about 1 µs per switch on one CPU, and about 22 µs per round trip when every wake-up had to rouse an idle vCPU. The cold caches afterwards often cost more than the switch.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="vfs-inodes-dentries-files.html"><small>Previous in Linux systems</small><span>The Linux VFS: Inodes, Dentries and Open Files</span></a><a class="pn next" href="oom-killer-memory-reclaim.html"><small>Next in Linux systems</small><span>Running Out of Memory: Reclaim, Watermarks and the OOM Killer</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page Faults and Copy-on-Write: What fork() Really Copies | LowLevel Labs</title>
+<meta name="description" content="How fork() duplicates a 256 MB process in 3 ms: it copies page tables, not memory, and marks every private page read-only so the first write faults and copies that one page. The kinds of page fault (minor, major, copy-on-write, invalid), how the fault handler decides, PSS to see who really owns shared memory, the cost of the deferred copies, and why fork() plus exec() is cheap. With measured fault counts and timings.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/page-faults-copy-on-write.html">
+<meta property="og:title" content="Page Faults and Copy-on-Write: What fork() Really Copies"><meta property="og:description" content="How fork() duplicates a 256 MB process in 3 ms: it copies page tables, not memory, and marks every private page read-only so the first write faults and copies that one page. The kinds of page fault (minor, major, copy-on-write, invalid), how the fault handler decides, PSS to see who really owns shared memory, the cost of the deferred copies, and why fork() plus exec() is cheap. With measured fault counts and timings.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/page-faults-copy-on-write.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/page-faults-copy-on-write.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/page-faults-copy-on-write.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Page Faults and Copy-on-Write: What fork() Really Copies", "description": "How fork() duplicates a 256 MB process in 3 ms: it copies page tables, not memory, and marks every private page read-only so the first write faults and copies that one page. The kinds of page fault (minor, major, copy-on-write, invalid), how the fault handler decides, PSS to see who really owns shared memory, the cost of the deferred copies, and why fork() plus exec() is cheap. With measured fault counts and timings.", "datePublished": "2026-12-24", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>Page Faults and Copy-on-Write: What fork() Really Copies</h1>
+<p class="lede">A 256 MB process calls fork(), and 3 milliseconds later there are two 256 MB processes. Nothing can copy 256 MB that fast. The kernel cheats: both processes share every page, read-only, and a page is copied only when one of them writes to it. The bill arrives later, one page fault at a time. Here's how that works, and what it actually costs.</p>
+<div class="byline"><span>13 min read</span><span>24 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/page-faults-copy-on-write.png" width="1600" height="840" alt="Cover diagram: Page Faults and Copy-on-Write: What fork() Really Copies" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#a-page-fault-is-not-an-error">A page fault is not an error</a></li><li><a href="#the-kinds-of-page-fault">The kinds of page fault</a></li><li><a href="#what-fork-does">What fork() does</a></li><li><a href="#measuring-it">Measuring it</a></li><li><a href="#reading-the-numbers">Reading the numbers</a></li><li><a href="#why-this-design-wins">Why this design wins</a></li><li><a href="#when-copy-on-write-hurts">When copy-on-write hurts</a></li><li><a href="#watching-faults-on-your-own-system">Watching faults on your own system</a></li></ol></aside>
+<article class="prose">
+<h2 id="a-page-fault-is-not-an-error">A page fault is not an error</h2>
+<p>Every memory access goes through the <a href="virtual-memory-mmu-tlb.html">MMU</a>, which looks up the virtual address in the page tables. If the entry is missing, or present but doesn't allow the access (a write to a read-only page), the CPU raises a <strong>page fault</strong> exception and jumps into the kernel. The kernel decides what the fault means, usually fixes the page table, and returns to the exact instruction that faulted, which now succeeds. The program never knows.</p>
+<p>Linux uses faults on purpose, all the time. <code>malloc()</code> of 100 MB allocates nothing physical; each page gets memory on its first touch. Executables are mapped, and pages of code are read from disk only when first executed. Copy-on-write is the same trick applied to <code>fork()</code>.</p>
+
+<h2 id="the-kinds-of-page-fault">The kinds of page fault</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 352" role="img" aria-label="Decision tree in the page fault handler: is the address inside a VMA? If not, SIGSEGV. Is the access allowed by the VMA? If not, SIGSEGV. Is the page in memory? If not and it's file-backed or swapped, read it (major fault). If it's anonymous and new, give a zeroed page (minor fault). If the page is present but a write hits a read-only copy-on-write page, copy it (COW fault).">
+<g transform="translate(20,14)">
+<rect class="ink" x="230" y="0" width="180" height="44" rx="8"/><text class="h" x="248" y="27">page fault at addr</text>
+<rect class="b" x="230" y="70" width="180" height="44" rx="8"/><text x="248" y="97">inside a VMA?</text>
+<rect class="wn" x="480" y="70" width="160" height="44" rx="8"/><text class="h" x="494" y="97">SIGSEGV</text>
+<rect class="b" x="230" y="140" width="180" height="44" rx="8"/><text x="248" y="167">access allowed?</text>
+<rect class="b" x="230" y="210" width="180" height="44" rx="8"/><text x="248" y="237">page present?</text>
+<rect class="sg" x="0" y="278" width="200" height="44" rx="8"/><text class="h" x="12" y="298">minor</text><text class="s" x="62" y="298">new zeroed page,</text><text class="s" x="12" y="314">or found in page cache</text>
+<rect class="wn" x="220" y="278" width="200" height="44" rx="8"/><text class="h" x="232" y="298">major</text><text class="s" x="282" y="298">read from disk</text><text class="s" x="232" y="314">or swap: the task sleeps</text>
+<rect class="cu" x="440" y="278" width="200" height="44" rx="8"/><text class="h" x="452" y="298">copy-on-write</text><text class="s" x="452" y="314">write to a shared page</text>
+<path class="ln" d="M320 44v26M320 114v26M320 184v26M410 92h70M410 162h70v-48"/>
+<path class="ln" d="M260 254v24M100 254h160M100 254v24"/><path class="lc" d="M380 254h160v24"/>
+<text class="s" x="420" y="86">no</text><text class="s" x="420" y="156">no</text><text class="s" x="130" y="248">not present</text><text class="s" x="440" y="248">present, write, COW</text>
+</g></svg><figcaption>The handler first checks the process's memory areas (VMAs). Only an address outside every area, or an access the area forbids, is a real error.</figcaption></figure>
+<table>
+<thead><tr><th>Kind</th><th>Cause</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td>Minor</td><td>First touch of an anonymous page (gets a zeroed page), or a file page already in the <a href="linux-page-cache-writeback.html">page cache</a></td><td>About a microsecond: no I/O</td></tr>
+<tr><td>Major</td><td>File page or swapped page that must be read from storage</td><td>Microseconds to milliseconds; the task sleeps</td></tr>
+<tr><td>Copy-on-write</td><td>Write to a present page that is shared read-only after <code>fork()</code> (counted as minor)</td><td>Allocate a page and copy 4 KB</td></tr>
+<tr><td>Invalid</td><td>No VMA, or the VMA forbids the access</td><td><code>SIGSEGV</code></td></tr>
+</tbody>
+</table>
+<p>The kernel tells a COW fault apart from a real protection error by looking at the <strong>VMA</strong> (virtual memory area): the page table says read-only, but the VMA says writable and private. That combination means "shared for now, copy on write".</p>
+
+<h2 id="what-fork-does">What fork() does</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Before a write: parent and child page tables both point to the same physical page, marked read-only, with a reference count of 2. After the child writes: the child gets a new copy of the page, its entry becomes writable; the parent still has the original.">
+<g transform="translate(20,14)">
+<text class="h" x="0" y="14">after fork()</text>
+<rect class="b" x="0" y="30" width="140" height="44" rx="6"/><text class="m" x="12" y="57">parent PTE: RO</text>
+<rect class="b" x="0" y="96" width="140" height="44" rx="6"/><text class="m" x="12" y="123">child PTE: RO</text>
+<rect class="cu" x="200" y="60" width="110" height="50" rx="6"/><text class="h" x="212" y="82">page X</text><text class="s" x="212" y="100">refcount 2</text>
+<path class="ln" d="M140 52h30v30h30M140 118h30v-30"/>
+<text class="h" x="360" y="14">after the child writes</text>
+<rect class="b" x="360" y="30" width="140" height="44" rx="6"/><text class="m" x="372" y="57">parent PTE: RW</text>
+<rect class="b" x="360" y="96" width="140" height="44" rx="6"/><text class="m" x="372" y="123">child PTE: RW</text>
+<rect class="cu" x="540" y="30" width="100" height="44" rx="6"/><text class="h" x="552" y="57">page X</text>
+<rect class="sg" x="540" y="96" width="100" height="44" rx="6"/><text class="h" x="552" y="118">copy X'</text><text class="s" x="552" y="134">new page</text>
+<path class="ln" d="M500 52h40"/><path class="ls" d="M500 118h40"/>
+<text class="s" x="0" y="186">fork(): copy the VMAs and page tables, mark every private writable entry read-only in BOTH</text>
+<text class="s" x="0" y="206">processes, and add one to each page's reference count. No data is copied.</text>
+<text class="s" x="0" y="236">First write by either side: fault → allocate a page → copy 4 KB → point the writer at the copy,</text>
+<text class="s" x="0" y="256">writable. The last remaining user of a page can just make it writable again without a copy.</text>
+</g></svg><figcaption>Copy-on-write in two steps. The copy is made per page, by whichever process writes first.</figcaption></figure>
+<p>For each private, writable mapping, <code>fork()</code> copies the page-table entries, clears the write bit in both the parent's and the child's entries, and increments the reference count of every page. Shared mappings (<code>MAP_SHARED</code>) and read-only ones are simply shared, because there's nothing to protect. Then both processes run.</p>
+<p>When either one writes to such a page, the MMU faults. The handler sees a write to a read-only entry in a writable private VMA, allocates a fresh page, copies the 4 KB, points the writer's entry at the copy with write permission, and drops the original's reference count. If the faulting process turns out to be the page's only remaining user (the other side already copied it or exited), the kernel skips the copy and just restores the write bit.</p>
+
+<h2 id="measuring-it">Measuring it</h2>
+<p>This program allocates 256 MB, touches it all, forks, and then has the child first read and then write every page, counting page faults with <code>getrusage()</code> and memory ownership with PSS from <code>/proc/&lt;pid&gt;/smaps_rollup</code>. It turns off transparent huge pages for the buffer so every fault is exactly one 4 KB page:</p>
+<pre><code class="language-c">/* cow.c: what fork() copies, and what copy-on-write costs later.
+   gcc -O2 cow.c -o cow */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/mman.h&gt;
+#include &lt;sys/resource.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;time.h&gt;
+#include &lt;unistd.h&gt;
+
+#define MB (1024 * 1024)
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec + t.tv_nsec / 1e9; }
+static long minflt(void) { struct rusage r; getrusage(RUSAGE_SELF, &amp;r); return r.ru_minflt; }
+static long pss_kb(pid_t pid)
+{
+    char path[64], line[256]; long v = -1;
+    snprintf(path, sizeof path, "/proc/%d/smaps_rollup", pid);
+    FILE *f = fopen(path, "r");
+    while (f &amp;&amp; fgets(line, sizeof line, f)) if (sscanf(line, "Pss: %ld kB", &amp;v) == 1) break;
+    if (f) fclose(f);
+    return v;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    size_t n = 256 * MB;
+    char *buf = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    madvise(buf, n, MADV_NOHUGEPAGE);                /* 4 KB pages, to count faults clearly */
+    long f0 = minflt(); memset(buf, 1, n);
+    printf("parent: touched 256 MB, %ld page faults\n", minflt() - f0);
+
+    int p2c[2], c2p[2]; if (pipe(p2c) || pipe(c2p)) return 1;
+    double t = now();
+    pid_t pid = fork();
+    if (pid == 0) {
+        char go; double t1;
+        long f = minflt(); volatile long sum = 0;
+        t1 = now(); for (size_t i = 0; i &lt; n; i += 4096) sum += buf[i];
+        printf("child : read every page:    %6ld faults, %6.1f ms\n", minflt() - f, (now() - t1) * 1e3);
+        if (write(c2p[1], "r", 1) != 1 || read(p2c[0], &amp;go, 1) != 1) _exit(1);
+        f = minflt(); t1 = now(); for (size_t i = 0; i &lt; n; i += 4096) buf[i] = 2;
+        printf("child : wrote every page:   %6ld faults, %6.1f ms\n", minflt() - f, (now() - t1) * 1e3);
+        if (write(c2p[1], "w", 1) != 1 || read(p2c[0], &amp;go, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    printf("parent: fork() took %.2f ms for a 256 MB process\n", (now() - t) * 1e3);
+    char c;
+    if (read(c2p[0], &amp;c, 1) != 1) return 1;
+    printf("PSS after child read : parent %ld kB, child %ld kB  (pages shared, cost split)\n", pss_kb(getpid()), pss_kb(pid));
+    if (write(p2c[1], "g", 1) != 1 || read(c2p[0], &amp;c, 1) != 1) return 1;
+    printf("PSS after child write: parent %ld kB, child %ld kB  (child has its own copies)\n", pss_kb(getpid()), pss_kb(pid));
+    if (write(p2c[1], "g", 1) != 1) return 1;
+    waitpid(pid, NULL, 0);
+    printf("parent: buf[0] is still %d\n", buf[0]);
+    return 0;
+}</code></pre>
+<p>Real output (x86-64, kernel 6.18, 2 vCPUs):</p>
+<pre><code class="language-text">parent: touched 256 MB, 65537 page faults
+parent: fork() took 3.04 ms for a 256 MB process
+child : read every page:         2 faults,   30.1 ms
+PSS after child read : parent 131273 kB, child 131212 kB  (pages shared, cost split)
+child : wrote every page:    65536 faults,  150.3 ms
+PSS after child write: parent 262345 kB, child 262284 kB  (child has its own copies)
+parent: buf[0] is still 1</code></pre>
+<h2 id="reading-the-numbers">Reading the numbers</h2>
+<ul>
+<li><strong>65537 faults to touch 256 MB.</strong> 256 MB is 65536 pages of 4 KB. Every page was allocated on first touch, one minor fault each (plus one for something else the program touched).</li>
+<li><strong><code>fork()</code> took about 3 ms.</strong> It copied the bookkeeping for 65536 pages (page-table entries and reference counts) but no data. Copying 256 MB would take far longer. A larger process means more page tables to copy, so <code>fork()</code> does get slower with size, just much more slowly than a real copy would.</li>
+<li><strong>Reading every page: 2 faults.</strong> The child's page tables already point at the shared pages, readable. Reading costs nothing extra. The 30 ms is the loop itself plus cache and TLB misses across 256 MB.</li>
+<li><strong>PSS after reading: about 128 MB each.</strong> PSS (proportional set size) charges each shared page half to each of its two users. Plain RSS would report 256 MB for both, and the total would look like 512 MB of RAM that doesn't exist.</li>
+<li><strong>Writing every page: 65536 faults, 150 ms.</strong> Here's the deferred bill: one copy-on-write fault per page, each allocating a page and copying 4 KB. That's about 2.3 µs per page, roughly fifty times the cost of the <code>fork()</code> itself.</li>
+<li><strong>PSS after writing: 256 MB each.</strong> The child now owns 65536 private copies, and the parent's pages are no longer shared.</li>
+<li><strong><code>buf[0]</code> is still 1 in the parent.</strong> The child's writes went to its copies. That's the guarantee <code>fork()</code> makes, kept lazily.</li>
+</ul>
+
+<h2 id="why-this-design-wins">Why this design wins</h2>
+<p>The classic Unix pattern is <code>fork()</code> immediately followed by <code>exec()</code> (see <a href="linux-processes-fork-exec.html">processes, fork and exec</a>). <code>exec()</code> throws the whole address space away. With copy-on-write, the child of a large process touches a handful of pages (its stack, a few variables) before it calls <code>exec()</code>, so only those get copied. Copying everything up front would waste the work.</p>
+<p>Other things built on COW faults:</p>
+<ul>
+<li><strong>Redis and similar databases snapshot with <code>fork()</code>.</strong> The child writes a consistent snapshot of memory to disk while the parent keeps serving requests. Memory grows only by the pages the parent modifies during the snapshot. Under a heavy write load that can approach double, so these databases warn about overcommit settings.</li>
+<li><strong>Private file mappings.</strong> <code>MAP_PRIVATE</code> on a file shares the page cache's pages until you write, then gives you a private copy. That's how every process shares the code and read-only data of <code>libc.so</code>, while its writable data pages become private on first write.</li>
+<li><strong>The zero page.</strong> A first <em>read</em> of anonymous memory maps a single shared page of zeros, read-only. Only a write allocates a real page.</li>
+</ul>
+
+<h2 id="when-copy-on-write-hurts">When copy-on-write hurts</h2>
+<ul>
+<li><strong>Latency spikes after fork.</strong> A parent that writes widely after forking pays a fault and a 4 KB copy per page, at unpredictable moments. Real-time code shouldn't fork, and should pre-fault and lock its memory (<code>mlockall</code>).</li>
+<li><strong>Huge pages.</strong> With transparent huge pages, one write can copy 2 MB instead of 4 KB. That's why some databases recommend turning THP off. This test machine had THP set to <code>madvise</code>, which is why the program used <code>MADV_NOHUGEPAGE</code> to keep the numbers clean.</li>
+<li><strong>Threads.</strong> <code>fork()</code> in a multithreaded program copies only the calling thread, while locks held by other threads stay locked forever in the child. After <code>fork()</code>, a multithreaded program should call only async-signal-safe functions until <code>exec()</code>. <code>posix_spawn()</code> and <code>vfork()</code> avoid copying page tables at all when all you want is to run another program.</li>
+</ul>
+
+<h2 id="watching-faults-on-your-own-system">Watching faults on your own system</h2>
+<pre><code class="language-bash"># fault counters for one command (minor = no I/O, major = read from disk)
+/usr/bin/time -v ./program 2&gt;&amp;1 | grep -i "page faults"
+# live, system-wide
+perf stat -e page-faults,minor-faults,major-faults -a sleep 5
+# real per-process memory, shared pages split fairly
+grep -E "^(Rss|Pss|Shared|Private)" /proc/&lt;pid&gt;/smaps_rollup</code></pre>
+<p><code>/usr/bin/time</code> wasn't installed on the test machine, which is why our program calls <code>getrusage()</code> itself. It reports the same counters.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A page fault is the MMU asking the kernel for help, and the kernel uses that on purpose: memory on first touch, files read on demand, and copy-on-write after <code>fork()</code>. <code>fork()</code> copies page tables and marks private pages read-only in both processes. The first write to each page faults and copies just that page. Measured on a 256 MB process: <code>fork()</code> took 3 ms, reading all memory in the child caused 2 faults, and writing it all caused 65536 faults and 150 ms of copying, with PSS going from about 128 MB to 256 MB per process. Copy-on-write makes <code>fork()</code> followed by <code>exec()</code> cheap, and defers the real cost to whoever writes.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-namespaces-containers.html"><small>Previous in Linux systems</small><span>Linux Namespaces: Building a Container From Scratch</span></a><a class="pn next" href="vfs-inodes-dentries-files.html"><small>Next in Linux systems</small><span>The Linux VFS: Inodes, Dentries and Open Files</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

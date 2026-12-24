@@ -1,0 +1,204 @@
+<!--meta
+title: The Linux Block Layer: bios, blk-mq and I/O Schedulers
+description: Following one read from read() to the disk and back: page cache or O_DIRECT, the filesystem mapping a file offset to a sector (checked by hand with filefrag), struct bio, blk-mq's plugging, merging, schedulers (none, mq-deadline, kyber, BFQ), software and hardware queues and tags, the driver's queue_rq, and completion by interrupt and softirq. With a real ftrace of one request, IOPS at 4 KB vs 1 MB, and readahead turning 20,000 reads into 632.
+topic: drivers
+date: 2026-12-24
+read: 15 min read
+order: 85
+lede: Your program asks for 4 KB from a file that isn't in memory. About fifty microseconds later the data is in its buffer. In between, the request has been translated from a file offset to a disk sector, packaged as a bio, merged or scheduled, given a tag and a hardware queue, handed to a driver, transferred by DMA, and completed by an interrupt. This is the block layer, and we can watch every step with ftrace.
+-->
+<h2>The path at a glance</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 330" role="img" aria-label="Path of a block read: read() goes to the VFS and page cache; on a miss or with O_DIRECT the filesystem maps the file offset to a sector and builds a bio; submit_bio enters blk-mq where it may be plugged, merged and scheduled, then gets a tag and goes to a hardware queue; the driver's queue_rq writes a descriptor and rings the doorbell; the device DMAs the data and raises an interrupt; completion runs in hard IRQ or softirq, bio_endio marks the pages up to date and wakes the reader.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="300" height="44" rx="8"/><text class="h" x="14" y="27">read() / page cache</text><text class="s" x="170" y="27">hit: done</text>
+<rect class="b" x="0" y="62" width="300" height="44" rx="8"/><text class="h" x="14" y="89">filesystem</text><text class="s" x="110" y="89">file offset → sector</text>
+<rect class="cu" x="0" y="124" width="300" height="44" rx="8"/><text class="h" x="14" y="151">bio</text><text class="s" x="60" y="151">sector, size, pages, op</text>
+<rect class="cu" x="0" y="186" width="300" height="60" rx="8"/><text class="h" x="14" y="210">blk-mq</text><text class="s" x="80" y="210">plug, merge, schedule,</text><text class="s" x="80" y="228">tag, hardware queue</text>
+<rect class="b" x="0" y="264" width="300" height="44" rx="8"/><text class="h" x="14" y="291">driver queue_rq()</text><text class="s" x="160" y="291">doorbell</text>
+<path class="ln" d="M150 44v18M150 106v18M150 168v18M150 246v18"/>
+<rect class="sg" x="360" y="264" width="280" height="44" rx="8"/><text class="h" x="374" y="291">device: DMA, interrupt</text>
+<rect class="sg" x="360" y="186" width="280" height="60" rx="8"/><text class="h" x="374" y="210">completion</text><text class="s" x="374" y="230">hard IRQ or BLOCK softirq</text>
+<rect class="sg" x="360" y="124" width="280" height="44" rx="8"/><text class="h" x="374" y="151">bio_endio(): wake reader</text>
+<path class="ln" d="M300 286h60"/><path class="ls" d="M500 264v-18M500 186v-18M500 124V22H300"/>
+</g></svg><figcaption>Down through the filesystem, the bio and blk-mq to the driver; back up through an interrupt.</figcaption></figure>
+
+<h2>Step 1: the page cache, or O_DIRECT</h2>
+<p>A normal <code>read()</code> first looks in the <a href="linux-page-cache-writeback.html">page cache</a>. On a hit, the data is copied and no I/O happens. On a miss, the kernel allocates page-cache pages to receive the data and usually asks for more than requested: <strong>readahead</strong>. With <code>O_DIRECT</code> the cache is skipped and the device transfers straight into the caller's buffer, which then has to be aligned to the device's block size (4096 bytes is safe). Databases use <code>O_DIRECT</code> because they cache data themselves, and so do our measurements, so they measure the disk path rather than memory.</p>
+
+<h2>Step 2: file offset to sector</h2>
+<p>A filesystem stores a file as <strong>extents</strong>: runs of consecutive blocks. <code>filefrag</code> shows them. The test file is 1 GB on ext4, on the virtio disk <code>vda</code>:</p>
+```text
+$ filefrag -v data.bin
+Filesystem type is: ef53
+File size of data.bin is 1073741824 (262144 blocks of 4096 bytes)
+ ext:     logical_offset:        physical_offset: length:   expected: flags:
+   0:        0..    6143:    3565568..   3571711:   6144:
+   1:     6144..   36863:    3573760..   3604479:  30720:    3571712:
+   2:    36864..   67583:    3606528..   3637247:  30720:    3604480:
+   ... (first three extents shown)
+```
+<p>We'll read file block 12345 (offset 12345 × 4096). It's in extent 1, which starts at file block 6144 and disk block 3573760, so:</p>
+```text
+disk block = 3573760 + (12345 - 6144) = 3579961
+sector     = 3579961 × 8              = 28639688     (512-byte sectors; 8 per 4 KB block)
+```
+<p>The block layer counts in 512-byte sectors whatever the device's real block size. Keep 28639688 in mind; it'll appear in the kernel's trace.</p>
+
+<h2>Step 3: the bio</h2>
+<p>The filesystem describes the transfer as a <code>struct bio</code>: the target device, the starting sector, the operation and flags (read, synchronous), and a list of memory segments (<code>bio_vec</code>: page, offset, length). The segments don't have to be contiguous; the device's DMA engine will scatter the data into all of them (see <a href="linux-kernel-dma-api.html">the DMA API</a>). The filesystem calls <code>submit_bio()</code>, and the block layer takes over.</p>
+
+<h2>Step 4: blk-mq</h2>
+<p>The block layer was rebuilt around <strong>multiple queues</strong> (blk-mq) when SSDs became fast enough that one request queue with one lock was the bottleneck. Since 5.0 it's the only path. A bio passes through:</p>
+<ul>
+<li><strong>Plugging.</strong> A task that's about to submit several bios holds them briefly in a per-task plug list, then releases them together. That gives merging a chance and makes the hand-off cheaper.</li>
+<li><strong>Merging.</strong> A bio that continues exactly where a pending request ends (or starts where it begins) is folded into it. One 128 KB request is much cheaper than thirty-two 4 KB requests for every kind of device.</li>
+<li><strong>The I/O scheduler,</strong> if one is selected for the device. It can reorder and delay requests.</li>
+<li><strong>A tag.</strong> Every request in flight needs one of a fixed number of tags (the device's queue depth). With no free tag, the submitter waits: that's how a busy device pushes back.</li>
+<li><strong>Software and hardware queues.</strong> Each CPU submits into its own software context, mapped to one of the device's hardware queues.</li>
+</ul>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="blk-mq queues: per-CPU software contexts for CPU 0, 1, 2 and 3 map onto hardware dispatch queues. A virtio disk with one queue maps all CPUs to queue 0. An NVMe SSD may have one submission and completion queue pair per CPU, each with its own interrupt.">
+<g transform="translate(20,14)">
+<text class="h" x="0" y="12">per-CPU software contexts</text><text class="h" x="420" y="12">hardware queues</text>
+<rect class="b" x="0" y="26" width="120" height="36" rx="6"/><text class="m" x="14" y="49">CPU 0</text>
+<rect class="b" x="0" y="72" width="120" height="36" rx="6"/><text class="m" x="14" y="95">CPU 1</text>
+<rect class="b" x="0" y="118" width="120" height="36" rx="6"/><text class="m" x="14" y="141">CPU 2</text>
+<rect class="b" x="0" y="164" width="120" height="36" rx="6"/><text class="m" x="14" y="187">CPU 3</text>
+<rect class="cu" x="200" y="60" width="140" height="100" rx="8"/><text class="h" x="214" y="86">scheduler</text><text class="s" x="214" y="106">(optional)</text><text class="s" x="214" y="126">+ tag allocation</text>
+<path class="ln" d="M120 44h40v66h40M120 90h40M120 136h40M120 182h40v-72"/>
+<rect class="sg" x="420" y="26" width="220" height="60" rx="8"/><text class="h" x="434" y="50">virtio disk: 1 queue</text><text class="s" x="434" y="70">every CPU feeds queue 0</text>
+<rect class="sg" x="420" y="112" width="220" height="88" rx="8"/><text class="h" x="434" y="136">NVMe: up to 1 per CPU</text><text class="s" x="434" y="156">own submission + completion</text><text class="s" x="434" y="174">queue and MSI-X interrupt,</text><text class="s" x="434" y="192">so CPUs never share a lock</text>
+<path class="ln" d="M340 110h40v-54h40M380 110v46h40"/>
+</g></svg><figcaption>Software contexts per CPU feed the device's hardware queues. With one hardware queue per CPU, I/O submission and completion never cross CPUs.</figcaption></figure>
+<p>Here's the configuration of the test disk:</p>
+```text
+$ cd /sys/block/vda/queue; for k in scheduler nr_requests max_sectors_kb logical_block_size rotational read_ahead_kb; do echo "$k: $(cat $k)"; done
+scheduler: none [mq-deadline] kyber
+nr_requests: 256
+max_sectors_kb: 4096
+logical_block_size: 512
+rotational: 1
+read_ahead_kb: 128
+$ ls /sys/block/vda/mq/
+0
+```
+<p>One hardware queue (<code>mq/0</code>), mq-deadline selected, up to 256 requests queued, up to 4 MB per request. <code>rotational: 1</code> is what the virtual disk reports about itself, not a fact about the storage behind it.</p>
+
+<h2>The schedulers</h2>
+<table>
+<thead><tr><th>Scheduler</th><th>What it does</th><th>Good for</th></tr></thead>
+<tbody>
+<tr><td><code>none</code></td><td>Passes requests straight through (still merges)</td><td>Fast NVMe SSDs, which schedule internally</td></tr>
+<tr><td><code>mq-deadline</code></td><td>Sorts by sector, gives every request an expiry time (500 ms reads, 5 s writes by default), favours reads</td><td>Default for most SATA/SAS and single-queue devices; prevents starvation</td></tr>
+<tr><td><code>kyber</code></td><td>Throttles queue depth per class to hit target read and write latencies</td><td>Fast multi-queue devices where latency matters</td></tr>
+<tr><td><code>bfq</code></td><td>Budget fair queueing: per-process fairness and low latency for interactive tasks</td><td>Desktops and slow devices (SD cards, HDDs); highest CPU cost</td></tr>
+</tbody>
+</table>
+<p>Change it at run time with <code>echo kyber &gt; /sys/block/vda/queue/scheduler</code>; make it permanent with a udev rule.</p>
+
+<h2>Step 5: the driver</h2>
+<p>A blk-mq driver registers a <code>struct blk_mq_ops</code>. Its central function is <code>queue_rq()</code>: take a request, translate it into the device's command format and start it. For virtio-blk that means adding descriptors to a ring shared with the host and notifying it; for NVMe, writing a 64-byte command into a submission queue in memory and then writing the queue's <strong>doorbell</strong> register. The descriptor must be visible in memory before the doorbell write, so there's a write barrier between them (see <a href="memory-ordering-barriers-atomics.html">memory ordering</a>). Then the device does the transfer by DMA, and the CPU is free: the reading task sleeps, and the scheduler runs something else.</p>
+
+<h2>Step 6: completion</h2>
+<p>When the transfer is done, the device raises an interrupt (on NVMe, one MSI-X vector per queue, usually per CPU). The driver's handler reports the request complete with <code>blk_mq_complete_request()</code>; the rest of the work runs either right there or in the <code>BLOCK</code> softirq, preferably on the CPU that submitted it (see <a href="linux-workqueues-tasklets-softirqs.html">softirqs</a>). <code>bio_endio()</code> runs the bio's completion callback, which marks the pages up to date and wakes the waiting task.</p>
+
+<h2>Watching one request</h2>
+<p>With the block tracepoints enabled in <a href="ftrace-trace-events.html">ftrace</a>, here are two 4 KB <code>O_DIRECT</code> reads starting at file block 12345:</p>
+```bash
+T=/sys/kernel/tracing
+for e in block_bio_queue block_getrq block_rq_issue block_rq_complete; do echo 1 > $T/events/block/$e/enable; done
+echo 1 > $T/tracing_on
+dd if=data.bin of=/dev/null bs=4096 skip=12345 count=2 iflag=direct
+echo 0 > $T/tracing_on
+grep RS $T/trace
+```
+```text
+dd-27968   [000] .....   880.937195: block_bio_queue: 254,0 RS 28639688 + 8 [dd]
+dd-27968   [000] .....   880.937198: block_getrq: 254,0 RS 28639688 + 8 [dd]
+dd-27968   [000] .....   880.937202: block_rq_issue: 254,0 RS 4096 () 28639688 + 8 be,0,4 [dd]
+python3-27961   [001] ..s..   880.937360: block_rq_complete: 254,0 RS () 28639688 + 8 be,0,4 [0]
+dd-27968   [000] .....   880.937582: block_bio_queue: 254,0 RS 28639696 + 8 [dd]
+dd-27968   [000] .....   880.937585: block_getrq: 254,0 RS 28639696 + 8 [dd]
+dd-27968   [000] .....   880.937590: block_rq_issue: 254,0 RS 4096 () 28639696 + 8 be,0,4 [dd]
+python3-27961   [001] ..s..   880.937704: block_rq_complete: 254,0 RS () 28639696 + 8 be,0,4 [0]
+```
+<ul>
+<li><strong><code>254,0</code></strong> is the device's major and minor number: <code>vda</code>. <strong><code>RS</code></strong> means read, synchronous. <strong><code>28639688 + 8</code></strong> is the starting sector and the length in sectors: exactly the sector we calculated by hand from the extent map.</li>
+<li><strong>Queue → get request → issue took 7 µs</strong> (.937195 to .937202), all in the context of <code>dd</code> on CPU 0.</li>
+<li><strong>Completion came 158 µs later on CPU 1</strong>, with <code>s</code> in the flags column: softirq context. The task shown, <code>python3</code>, is whatever happened to be running on CPU 1 when the interrupt arrived (here, a video renderer). Interrupt work runs on top of an unrelated task; it doesn't belong to it.</li>
+<li>The second read is the next 8 sectors (28639696) and completed in 114 µs. The first one paid a little extra.</li>
+</ul>
+
+<h2>Request size is everything</h2>
+<p>This program reads the file with <code>O_DIRECT</code>, one request at a time (queue depth 1), at different sizes:</p>
+```c
+/* bio.c: O_DIRECT reads that bypass the page cache, to see the block layer's real cost.
+   gcc -O2 bio.c -o bio */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+static void run(int fd, size_t fsize, size_t bs, int random, int count, const char *name)
+{
+    void *buf; if (posix_memalign(&buf, 4096, bs)) exit(1);   /* O_DIRECT needs aligned buffers */
+    srand(42);
+    double t = now();
+    for (int i = 0; i < count; i++) {
+        off_t off = random ? (off_t)(rand() % (fsize / bs)) * bs : (off_t)i * bs % fsize;
+        if (pread(fd, buf, bs, off) != (ssize_t)bs) { perror("pread"); exit(1); }
+    }
+    t = now() - t;
+    printf("%-22s %7.0f IOPS  %7.1f MB/s  %7.1f us per request\n", name, count / t, count * bs / t / 1e6, t / count * 1e6);
+    free(buf);
+}
+
+int main(int argc, char **argv)
+{
+    const char *path = argc > 1 ? argv[1] : "data.bin";
+    size_t fsize = 1024UL << 20;
+    int fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd < 0) { perror("open"); return 1; }
+    run(fd, fsize, 4096, 1, 20000, "4 KB random, QD1");
+    run(fd, fsize, 4096, 0, 20000, "4 KB sequential, QD1");
+    run(fd, fsize, 1 << 20, 0, 1000, "1 MB sequential, QD1");
+    return 0;
+}
+```
+```text
+4 KB random, QD1         18007 IOPS     73.8 MB/s     55.5 us per request
+4 KB sequential, QD1     18512 IOPS     75.8 MB/s     54.0 us per request
+1 MB sequential, QD1      1764 IOPS   1849.3 MB/s    567.0 us per request
+```
+<p>An earlier run gave 18984, 22210 and 2018 IOPS. The pattern is the same:</p>
+<ul>
+<li><strong>Small requests cost about 50 µs each, random or not.</strong> On this virtual disk, nearly all of that is fixed per-request overhead (system call, block layer, driver, the hypervisor's emulated device, the interrupt), so 4 KB at a time tops out around 75–90 MB/s.</li>
+<li><strong>A 1 MB request costs about ten times as much but carries 256 times the data:</strong> 1.8–2.1 GB/s, more than twenty times the throughput.</li>
+</ul>
+<p>The device's own counters (<code>/sys/block/vda/stat</code>) confirm what reached it. 200 reads of 1 MB with <code>dd iflag=direct</code>:</p>
+```text
+reads completed  +205
+reads merged     +0
+sectors read     +409872
+```
+<p>200 MB is 409,600 sectors, so each 1 MB read went down as one request (the few extra came from other activity on the disk). Then 20,000 <em>buffered</em> 4 KB reads of a part of the file that wasn't cached:</p>
+```text
+reads completed  +632
+reads merged     +0
+sectors read     +160256
+```
+<p>20,000 reads by the program became 632 requests to the device, averaging about 127 KB each. That's readahead: after a few sequential reads, the page cache fetched ahead in chunks of up to <code>read_ahead_kb</code> (128 KB), so most of the program's reads were cache hits.</p>
+
+<h2>What this means in practice</h2>
+<ul>
+<li>Bigger requests are cheaper per byte. Read and write in large chunks, and let readahead and merging do their job on sequential access.</li>
+<li>Fast SSDs need many requests in flight to reach their rated IOPS: several threads, or asynchronous I/O with <code>io_uring</code>. At queue depth 1, the per-request latency sets the ceiling.</li>
+<li>Use <code>none</code> on NVMe unless you need fairness between workloads; consider <code>bfq</code> where interactive latency on slow media matters.</li>
+<li>To find where latency goes: <code>iostat -x 1</code> (per-device utilisation, queue size, await), <code>blktrace</code>/<code>btt</code>, or the ftrace events above. The gap between issue and complete is the device; the gap between queue and issue is the kernel.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A read that misses the page cache (or uses <code>O_DIRECT</code>) is mapped by the filesystem from a file offset to a sector, packaged as a bio, then plugged, merged, scheduled and tagged by blk-mq, placed on a hardware queue and started by the driver's <code>queue_rq()</code>. The device moves the data by DMA, and an interrupt plus the BLOCK softirq complete it and wake the reader. ftrace showed our hand-calculated sector 28639688 issued in 7 µs and completed 158 µs later on the other CPU in softirq context. At one request at a time, 4 KB reads ran at about 18,000 IOPS (75 MB/s) and 1 MB reads at about 1.8 GB/s, and readahead turned 20,000 small reads into 632 large ones.</p></div>

@@ -1,0 +1,165 @@
+<!--meta
+title: Running Out of Memory: Reclaim, Watermarks and the OOM Killer
+description: What Linux does as free memory runs low: zone watermarks (min, low, high), kswapd and direct reclaim, why page cache is easy to free and anonymous memory isn't without swap, overcommit, and the OOM killer's badness score and oom_score_adj. Then a cgroup with a 64 MB limit: reading a 1 GB file works fine, while a program allocating memory is killed, with the real kernel log explained line by line.
+topic: linux
+date: 2026-12-24
+read: 14 min read
+order: 130
+lede: Linux uses almost all of your RAM almost all of the time, and that's deliberate: free memory is wasted memory, so it fills up with cached files. When a program needs more, the kernel takes memory back from somewhere. Usually you never notice. Sometimes there's nothing left to take, and the kernel has to pick a process and kill it. Here's how both halves work, with a live demonstration in a 64 MB cgroup.
+-->
+<h2>Free memory is wasted memory</h2>
+<p>Look at <code>free</code> on a machine that has been running a while and "free" is often small, while "buff/cache" is large. That cache is file data kept in the <a href="linux-page-cache-writeback.html">page cache</a> because it might be read again. The number that matters is <strong>available</strong>: free memory plus what the kernel estimates it could reclaim quickly. On our test VM:</p>
+```text
+$ free -m
+               total        used        free      shared  buff/cache   available
+Mem:            8023         970        6645          18         640        7053
+Swap:              0           0           0
+```
+<p>No swap at all, which will matter later.</p>
+
+<h2>Two kinds of memory, very different to reclaim</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Reclaimable memory: clean page cache can be dropped immediately and re-read from the file later; dirty page cache must be written back first. Anonymous memory (heap, stack) has no file behind it, so it can only be reclaimed by writing it to swap; with no swap it cannot be reclaimed at all. Kernel slab caches such as dentries and inodes can be shrunk.">
+<g transform="translate(20,14)">
+<rect class="sg" x="0" y="0" width="200" height="100" rx="8"/><text class="h" x="14" y="26">clean page cache</text><text class="s" x="14" y="50">drop it; re-read from</text><text class="s" x="14" y="68">the file if needed again</text><text class="ts" x="14" y="90">cheap</text>
+<rect class="cu" x="220" y="0" width="200" height="100" rx="8"/><text class="h" x="234" y="26">dirty page cache</text><text class="s" x="234" y="50">write back to the file</text><text class="s" x="234" y="68">first, then drop</text><text class="tc" x="234" y="90">needs I/O</text>
+<rect class="wn" x="440" y="0" width="200" height="100" rx="8"/><text class="h" x="454" y="26">anonymous memory</text><text class="s" x="454" y="50">heap, stack: no file;</text><text class="s" x="454" y="68">can only go to swap</text><text class="s" x="454" y="90">no swap: unreclaimable</text>
+<rect class="b" x="0" y="130" width="640" height="90" rx="8"/><text class="h" x="14" y="156">also reclaimable: kernel caches (dentries, inodes, other slab caches with shrinkers)</text>
+<text class="s" x="14" y="180">Not reclaimable: memory the kernel itself is using, locked memory (mlock), pages in active DMA.</text>
+<text class="s" x="14" y="200">Reclaim scans LRU lists (or multi-gen LRU) to find the least recently used pages of each kind.</text>
+</g></svg><figcaption>File-backed memory has a home on disk to return to. Anonymous memory has only swap.</figcaption></figure>
+<p>Page cache can always be freed: clean pages are just dropped, dirty ones are written back first. <strong>Anonymous memory</strong> (heap, stacks, <code>mmap</code> without a file) has nowhere to go except swap. Without swap, every anonymous page a program has touched stays in RAM until the program frees it or exits. The kernel keeps pages on least-recently-used lists (or, since 6.1, the multi-generational LRU), so it can find the coldest pages of each kind. <code>vm.swappiness</code> (60 here) tunes how readily it chooses anonymous pages over file pages when swap exists.</p>
+
+<h2>Watermarks: when reclaim starts</h2>
+<p>Each memory zone has three thresholds of free pages, derived from <code>vm.min_free_kbytes</code> and <code>vm.watermark_scale_factor</code>:</p>
+```text
+$ awk '/zone +Normal/{f=1} f&&/pages free|^ +min|^ +low|^ +high/{print} f&&/spanned/{exit}' /proc/zoneinfo
+  pages free     204802
+        min      7057
+        low      8821
+        high     10585
+$ sysctl vm.min_free_kbytes vm.watermark_scale_factor
+vm.min_free_kbytes = 67584
+vm.watermark_scale_factor = 10
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Free pages falling over time: above high, nothing happens. Crossing low wakes kswapd, which reclaims in the background until free pages are back above high. If allocations outpace it and free pages reach min, allocating tasks do direct reclaim themselves and stall. If reclaim finds nothing, the OOM killer runs.">
+<g transform="translate(20,10)">
+<path class="ln" d="M60 20v200h580"/>
+<path class="ls dash" d="M60 60h580"/><text class="s" x="0" y="64">high</text>
+<path class="lc dash" d="M60 110h580"/><text class="s" x="0" y="114">low</text>
+<path class="lc" d="M60 170h580"/><text class="s" x="0" y="174">min</text>
+<path class="ls" d="M60 40C140 40 180 70 230 112S320 90 360 70 420 100 470 140 520 175 560 178 600 210 620 215"/>
+<text class="s" x="200" y="134">kswapd wakes</text><text class="s" x="300" y="46">back above high: kswapd sleeps</text>
+<text class="s" x="470" y="196">direct reclaim:</text><text class="s" x="470" y="212">tasks stall</text>
+<text class="s" x="560" y="238">→ OOM</text><text class="s" x="300" y="250">time</text>
+</g></svg><figcaption>Background reclaim between low and high; direct reclaim below min; the OOM killer when reclaim fails.</figcaption></figure>
+<ul>
+<li><strong>Above high:</strong> nothing to do.</li>
+<li><strong>Below low:</strong> the per-node <code>kswapd</code> thread wakes and reclaims in the background until free pages are back above high. Allocations don't wait.</li>
+<li><strong>At min:</strong> an allocating task has to reclaim memory itself before it gets any: <strong>direct reclaim</strong>. This is where latency spikes come from. The memory below min is kept for the kernel's own emergencies, such as allocations that can't sleep (<a href="kmalloc-vmalloc-gfp-flags.html"><code>GFP_ATOMIC</code></a>).</li>
+</ul>
+<p>The <code>min</code> values of all zones add up to <code>min_free_kbytes</code>: here 48 + 9790 + 7057 + 32 = 16927 pages, which is 67708 kB, matching 67584 kB to within rounding. <code>/proc/vmstat</code> shows whether reclaim has run at all; on this lightly loaded VM it never had:</p>
+```text
+pgscan_kswapd 0
+pgscan_direct 0
+pgsteal_kswapd 0
+pgsteal_direct 0
+```
+
+<h2>Overcommit: why malloc() rarely fails</h2>
+<p>With the default <code>vm.overcommit_memory = 0</code>, the kernel allows allocations that exceed the memory it has, refusing only obviously impossible ones. That works because programs reserve far more than they touch: <code>malloc()</code> and <code>fork()</code> cost no physical memory until pages are written (see <a href="page-faults-copy-on-write.html">page faults and copy-on-write</a>). The catch is when the memory is actually needed. A page fault can't return <code>NULL</code>. If there's no memory to give and reclaim can't find any, the kernel has only one way out: free memory by killing a process. Mode 2 (strict accounting) avoids this by refusing allocations up front, at the cost of failing programs that would never have used what they reserved.</p>
+
+<h2>Who gets killed: the badness score</h2>
+<p>The OOM killer picks the process whose death frees the most memory. Its score is roughly the process's resident memory plus its swap and page-table usage, as a fraction of the memory available. Then it's adjusted by <code>oom_score_adj</code> (−1000 to +1000), which an administrator sets per process. −1000 makes a process unkillable, which is how <code>sshd</code> and system daemons protect themselves; +1000 volunteers a process to die first. The value in <code>/proc/&lt;pid&gt;/oom_score</code> is that badness rescaled for display. In kernel 6.x it's:</p>
+```c
+/* fs/proc/base.c (6.x) */
+static int proc_oom_score(struct seq_file *m, struct pid_namespace *ns,
+                          struct pid *pid, struct task_struct *task)
+{
+        unsigned long totalpages = totalram_pages() + total_swap_pages;
+        unsigned long points = 0;
+        long badness;
+
+        badness = oom_badness(task, totalpages);   /* rss + swap + page tables, plus adj * totalpages / 1000 */
+        /* (comment paraphrased) OOM_SCORE_ADJ_MIN tasks report 0; all others are scaled */
+        if (badness != LONG_MIN)
+                points = (OOM_SCORE_ADJ_MAX +
+                          badness * OOM_SCORE_ADJ_MAX / (long)totalpages) * 2 / 3;
+
+        seq_printf(m, "%lu\n", points);
+        return 0;
+}
+```
+<p><code>OOM_SCORE_ADJ_MAX</code> is 1000, so a process using almost nothing scores (1000 + 0) × 2/3 = 666, and the score rises from there with memory use. On the test machine a small shell scored 666 (with <code>oom_score_adj</code> 0), and the largest process, at about 130 MB resident out of 8 GB, scored 676: (1000 + 16) × 2/3.</p>
+
+<h2>A demonstration in a cgroup</h2>
+<p>Exhausting the whole machine's memory is disruptive, but the same mechanism works inside a <a href="cgroups-v1-v2-resource-control.html">memory cgroup</a>, where the limit is small and the damage is contained. This test VM uses the cgroup v1 memory controller (the files differ slightly in v2: <code>memory.max</code>, <code>memory.events</code>). First, a cgroup limited to 64 MB, and a 1 GB file read inside it:</p>
+```bash
+M=/sys/fs/cgroup/memory
+mkdir $M/demo
+echo $((64 << 20)) > $M/demo/memory.limit_in_bytes
+( echo $BASHPID > $M/demo/cgroup.procs; cat data.bin > /dev/null; echo "cat exit $?" )
+cat $M/demo/memory.usage_in_bytes $M/demo/memory.failcnt
+grep -E "^(cache|rss) " $M/demo/memory.stat
+```
+```text
+cat exit 0
+memory.usage_in_bytes 66691072
+memory.failcnt 3846
+cache 66588672
+rss 0
+```
+<p>Reading 1 GB through a 64 MB cgroup <strong>succeeded</strong>. The cgroup hit its limit 3846 times (<code>failcnt</code>), and every time the kernel simply reclaimed the cgroup's own older page cache and carried on. All 64 MB in use is cache; <code>rss</code> (anonymous memory) is 0. Page cache is never a reason to kill anything.</p>
+<p>Now a program that allocates and touches anonymous memory 16 MB at a time:</p>
+```c
+/* hog.c: allocate and touch memory 16 MB at a time, reporting progress. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (int mb = 16; mb <= 512; mb += 16) {
+        char *p = malloc(16 << 20);
+        if (!p) { printf("malloc failed at %d MB\n", mb); return 1; }
+        memset(p, 1, 16 << 20);                  /* anonymous pages: no file to write them back to */
+        printf("touched %d MB\n", mb);
+    }
+    return 0;
+}
+```
+```text
+touched 16 MB
+touched 32 MB
+touched 48 MB
+Killed
+exit status: 137
+oom_kill 1
+```
+<p><code>malloc()</code> never failed; it would have kept succeeding. The program was killed while touching the fourth 16 MB block, because those pages had nowhere to go: no file behind them, and no swap. Exit status 137 is 128 + 9, death by <code>SIGKILL</code>, and the cgroup's <code>memory.oom_control</code> counts one OOM kill.</p>
+
+<h2>Reading the kernel log</h2>
+```text
+[  960.022852] hog invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+[  960.023040] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/demo,task_memcg=/demo,task=hog,pid=28672,uid=0
+[  960.023056] Memory cgroup out of memory: Killed process 28672 (hog) total-vm:68264kB, anon-rss:65292kB, file-rss:1500kB, shmem-rss:0kB, UID:0 pgtables:172kB oom_score_adj:0
+```
+<ul>
+<li><strong><code>hog invoked oom-killer</code>:</strong> the process that triggered the OOM, not necessarily the one killed. Here they're the same.</li>
+<li><strong><code>gfp_mask=0xcc0(GFP_KERNEL), order=0</code>:</strong> the failed allocation was an ordinary sleeping allocation of one page (order 0 = 2⁰ pages). A failed high-order allocation points to fragmentation instead.</li>
+<li><strong><code>constraint=CONSTRAINT_MEMCG</code>, <code>oom_memcg=/demo</code>:</strong> this was a cgroup limit, not the whole machine running out. Only tasks in <code>/demo</code> were candidates. A system-wide OOM says <code>CONSTRAINT_NONE</code>.</li>
+<li><strong><code>anon-rss:65292kB</code>:</strong> the victim held about 64 MB of anonymous memory, essentially the whole limit. Killing it freed exactly what was needed.</li>
+</ul>
+<p>A real system-wide OOM also prints a memory report and a table of every candidate task with its RSS and <code>oom_score_adj</code> before the kill line; read that table to see what was using the memory.</p>
+
+<h2>Doing better than the OOM killer</h2>
+<p>The kernel's OOM killer is a last resort, and it acts late: a machine can spend minutes thrashing (reclaiming, re-reading code pages, reclaiming again) before reclaim finally "fails". Practical defences:</p>
+<ul>
+<li><strong>Limit memory per service</strong> with cgroups (systemd's <code>MemoryMax=</code>, container limits), so one leak kills one service, not a random one.</li>
+<li><strong>Set <code>oom_score_adj</code></strong> to protect what must survive (<code>OOMScoreAdjust=</code> in a systemd unit).</li>
+<li><strong>Act earlier on pressure:</strong> pressure stall information in <code>/proc/pressure/memory</code> reports how much time tasks spend waiting for memory. <code>systemd-oomd</code> and Android's lmkd kill based on pressure, before thrashing sets in.</li>
+<li><strong>Consider some swap</strong>, or zram (compressed swap in RAM). It gives the kernel somewhere to put cold anonymous pages, so reclaim has choices besides killing.</li>
+<li><strong>On embedded systems</strong> without swap, budget memory and test the worst case. A device that hits OOM in the field may kill the one process that matters, so give it −1000 and let the <a href="watchdog-timers-embedded-linux.html">watchdog</a> handle the rest.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Linux fills spare RAM with page cache and reclaims it on demand: <code>kswapd</code> works in the background below the low watermark, and allocating tasks reclaim directly at min. File pages can always be dropped or written back; anonymous pages only go to swap. Overcommit lets <code>malloc()</code> succeed, so a shortage appears at page-fault time, and if reclaim finds nothing the OOM killer kills the process with the highest badness (memory used, adjusted by <code>oom_score_adj</code>). In a 64 MB cgroup with no swap, reading a 1 GB file worked fine (3846 limit hits, all absorbed by reclaiming cache), while a program touching anonymous memory was killed at about 64 MB with <code>CONSTRAINT_MEMCG</code> and exit status 137.</p></div>

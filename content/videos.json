@@ -745,6 +745,359 @@
           ]
         }
       ]
+    },
+    {
+      "id": "kernel-deep-dives",
+      "title": "Kernel deep dives: files, processes, containers and I/O",
+      "description": "Narrated walkthroughs of five core kernel mechanisms, each measured on a real machine: opening a file, fork and copy-on-write, containers from namespaces and cgroups, context switches, and the block I/O path.",
+      "videos": [
+        {
+          "slug": "what-happens-when-you-open-a-file",
+          "title": "What happens when you open() a file",
+          "description": "One open() call followed through the kernel: copying the path, the path walk, the dentry cache, inodes and hard links, struct file and the descriptor table, what dup() and fork() share, deleting a file that's still open, and why read() is short afterwards.",
+          "file": "assets/videos/what-happens-when-you-open-a-file.mp4",
+          "poster": "assets/videos/what-happens-when-you-open-a-file.jpg",
+          "seconds": 591,
+          "date": "2026-12-24",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "One line of C"
+            ],
+            [
+              35,
+              "openat and copying the path"
+            ],
+            [
+              76,
+              "The path walk"
+            ],
+            [
+              144,
+              "The dentry cache"
+            ],
+            [
+              205,
+              "Inodes and hard links"
+            ],
+            [
+              264,
+              "struct file and the fd table"
+            ],
+            [
+              321,
+              "dup, fork and offsets"
+            ],
+            [
+              382,
+              "Unlink while open"
+            ],
+            [
+              427,
+              "What read() does next"
+            ],
+            [
+              486,
+              "Devices, pipes and sockets"
+            ],
+            [
+              543,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "open() becomes openat(); the kernel copies the path in from user memory.",
+            "The path walk looks up each component in the dentry cache, mostly without taking locks.",
+            "An inode is the file itself; names are dentries, so two names can share one inode.",
+            "open() creates a struct file holding the offset and puts a pointer to it in the descriptor table.",
+            "dup() and fork() share one struct file and one offset; a second open() gets its own.",
+            "Unlinking an open file removes only the name; the data lives until the last descriptor closes."
+          ],
+          "related": [
+            "vfs-inodes-dentries-files",
+            "system-calls-arm64-x86-64",
+            "linux-page-cache-writeback",
+            "linux-character-device-read-write"
+          ]
+        },
+        {
+          "slug": "fork-and-copy-on-write",
+          "title": "fork() and copy-on-write: what really gets copied",
+          "description": "How fork() duplicates a 256 MB process in about 3 ms: copying page tables instead of memory, write-protecting shared pages, the kinds of page fault, the copy-on-write fault, measured fault counts and timings, fork plus exec, and where copy-on-write hurts.",
+          "file": "assets/videos/fork-and-copy-on-write.mp4",
+          "poster": "assets/videos/fork-and-copy-on-write.jpg",
+          "seconds": 521,
+          "date": "2026-12-24",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "A 256 MB copy in 3 ms?"
+            ],
+            [
+              33,
+              "What fork copies"
+            ],
+            [
+              77,
+              "Write-protecting shared pages"
+            ],
+            [
+              128,
+              "Reads after fork"
+            ],
+            [
+              165,
+              "Kinds of page fault"
+            ],
+            [
+              223,
+              "The copy-on-write fault"
+            ],
+            [
+              279,
+              "The numbers"
+            ],
+            [
+              327,
+              "fork + exec, vfork, posix_spawn"
+            ],
+            [
+              378,
+              "Threads vs processes"
+            ],
+            [
+              427,
+              "Pitfalls"
+            ],
+            [
+              471,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "fork() copies page tables and marks private pages read-only in both processes.",
+            "Reading shared pages afterwards costs nothing: 2 faults for 256 MB.",
+            "The first write to each page faults and copies just that 4 KB page: 65536 faults, about 140 ms.",
+            "PSS splits shared pages between processes; RSS counts them twice.",
+            "fork() followed by exec() copies almost nothing; vfork() and posix_spawn() skip even the page tables.",
+            "Huge pages, latency-sensitive code and multithreaded programs are where copy-on-write bites."
+          ],
+          "related": [
+            "page-faults-copy-on-write",
+            "linux-processes-fork-exec",
+            "virtual-memory-mmu-tlb",
+            "virtual-physical-memory-buddy-slab"
+          ]
+        },
+        {
+          "slug": "containers-from-scratch",
+          "title": "Containers from scratch: namespaces and cgroups",
+          "description": "A container is an ordinary process with its own view of the system. The eight namespaces, a 50-line C container made with clone(), PID 1, the /sys surprise, network namespaces and veth, user namespaces that make nobody root, cgroups, capabilities and seccomp, and containers vs VMs.",
+          "file": "assets/videos/containers-from-scratch.mp4",
+          "poster": "assets/videos/containers-from-scratch.jpg",
+          "seconds": 527,
+          "date": "2026-12-24",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "A container is a process"
+            ],
+            [
+              42,
+              "The eight namespaces"
+            ],
+            [
+              98,
+              "clone() with namespace flags"
+            ],
+            [
+              142,
+              "PID namespaces"
+            ],
+            [
+              194,
+              "Mount namespaces and /proc, /sys"
+            ],
+            [
+              252,
+              "Network namespaces and veth"
+            ],
+            [
+              292,
+              "User namespaces"
+            ],
+            [
+              336,
+              "Control groups"
+            ],
+            [
+              395,
+              "Capabilities and seccomp"
+            ],
+            [
+              439,
+              "Containers vs VMs"
+            ],
+            [
+              478,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Namespaces change what a process can see; cgroups limit how much it can use.",
+            "clone() with CLONE_NEW* flags starts a child in new namespaces; unshare() and setns() move between them.",
+            "Inside a new PID namespace the child is PID 1, with parent 0.",
+            "A new network namespace has only lo, but /sys has to be remounted before it shows that.",
+            "A user namespace maps uid 0 inside to an unprivileged uid outside.",
+            "All containers share one kernel, which is why untrusted tenants get VMs or gVisor."
+          ],
+          "related": [
+            "linux-namespaces-containers",
+            "cgroups-v1-v2-resource-control",
+            "seccomp-bpf-syscall-filtering",
+            "linux-processes-fork-exec"
+          ]
+        },
+        {
+          "slug": "how-a-context-switch-works",
+          "title": "How a context switch works, and what it costs",
+          "description": "Voluntary and involuntary switches, TIF_NEED_RESCHED and preemption points, picking the next task across the scheduling classes, switch_mm with PCID/ASID, switch_to swapping kernel stacks, measured costs, indirect cache costs, tracing with ftrace, and how to switch less.",
+          "file": "assets/videos/how-a-context-switch-works.mp4",
+          "poster": "assets/videos/how-a-context-switch-works.jpg",
+          "seconds": 492,
+          "date": "2026-12-24",
+          "topic": "linux",
+          "chapters": [
+            [
+              0,
+              "Two CPUs, hundreds of tasks"
+            ],
+            [
+              26,
+              "Voluntary and involuntary switches"
+            ],
+            [
+              67,
+              "need_resched and preemption points"
+            ],
+            [
+              110,
+              "Scheduling classes"
+            ],
+            [
+              159,
+              "switch_mm: page tables and the TLB"
+            ],
+            [
+              220,
+              "switch_to: stacks and registers"
+            ],
+            [
+              281,
+              "Measured on the test VM"
+            ],
+            [
+              334,
+              "Indirect costs"
+            ],
+            [
+              376,
+              "Tracing sched_switch"
+            ],
+            [
+              401,
+              "Reducing switches"
+            ],
+            [
+              443,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Tasks switch when they block (voluntary) or when they're preempted (involuntary).",
+            "The scheduler sets TIF_NEED_RESCHED; the switch happens at the next preemption point.",
+            "pick_next_task() asks stop, deadline, real-time, fair (EEVDF) and idle in order.",
+            "switch_mm() loads the new page tables; PCID and ASID keep TLB entries alive.",
+            "switch_to() swaps kernel stacks, so the new task returns from its own schedule() call.",
+            "Measured on a VM: a system call 60-100 ns, a same-CPU switch about 1 µs, a cross-CPU round trip about 21-23 µs."
+          ],
+          "related": [
+            "linux-context-switch-cost",
+            "linux-scheduler-eevdf-realtime",
+            "rtos-context-switch-cortex-m",
+            "ftrace-trace-events"
+          ]
+        },
+        {
+          "slug": "journey-of-a-block-io-request",
+          "title": "The journey of a block I/O request",
+          "description": "One 4 KB read followed from read() to the disk and back: the page cache and O_DIRECT, mapping a file offset to a sector, struct bio, blk-mq plugging, merging, schedulers, tags and hardware queues, the driver's queue_rq and doorbell, completion by interrupt and softirq, and measured throughput.",
+          "file": "assets/videos/journey-of-a-block-io-request.mp4",
+          "poster": "assets/videos/journey-of-a-block-io-request.jpg",
+          "seconds": 477,
+          "date": "2026-12-24",
+          "topic": "drivers",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              43,
+              "Page cache, readahead, O_DIRECT"
+            ],
+            [
+              89,
+              "Mapping file blocks to sectors"
+            ],
+            [
+              135,
+              "struct bio"
+            ],
+            [
+              169,
+              "Plugging, merging, scheduling"
+            ],
+            [
+              226,
+              "Software and hardware queues"
+            ],
+            [
+              266,
+              "queue_rq and the doorbell"
+            ],
+            [
+              310,
+              "Interrupt, softirq and wake-up"
+            ],
+            [
+              378,
+              "IOPS vs request size"
+            ],
+            [
+              434,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "A page-cache hit needs no I/O; O_DIRECT bypasses the cache entirely.",
+            "The filesystem maps file block 12345 to sector 28639688 through its extent map.",
+            "A bio describes the transfer: device, sector, size and a scatter-gather list of pages.",
+            "blk-mq plugs, merges and schedules requests, then assigns a tag and a hardware queue.",
+            "The driver's queue_rq() writes a descriptor and rings the doorbell; the device moves data by DMA.",
+            "ftrace shows the request issued in microseconds and completed in softirq context on another CPU."
+          ],
+          "related": [
+            "block-layer-blk-mq-io-schedulers",
+            "linux-page-cache-writeback",
+            "linux-kernel-dma-api",
+            "linux-workqueues-tasklets-softirqs"
+          ]
+        }
+      ]
     }
   ]
 }

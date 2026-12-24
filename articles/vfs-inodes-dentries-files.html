@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Linux VFS: Inodes, Dentries and Open Files | LowLevel Labs</title>
+<meta name="description" content="How Linux&#x27;s virtual filesystem layer turns a path and a file descriptor into data on any filesystem: the superblock, inode, dentry and file objects, the dentry cache and path walk, file descriptors vs open file descriptions, what dup(), fork() and a second open() share, hard links, deleting a file that is still open, and the file_operations table every filesystem fills in. With a test program and real counts from /proc and slabinfo.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/vfs-inodes-dentries-files.html">
+<meta property="og:title" content="The Linux VFS: Inodes, Dentries and Open Files"><meta property="og:description" content="How Linux&#x27;s virtual filesystem layer turns a path and a file descriptor into data on any filesystem: the superblock, inode, dentry and file objects, the dentry cache and path walk, file descriptors vs open file descriptions, what dup(), fork() and a second open() share, hard links, deleting a file that is still open, and the file_operations table every filesystem fills in. With a test program and real counts from /proc and slabinfo.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/vfs-inodes-dentries-files.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/vfs-inodes-dentries-files.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/vfs-inodes-dentries-files.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "The Linux VFS: Inodes, Dentries and Open Files", "description": "How Linux's virtual filesystem layer turns a path and a file descriptor into data on any filesystem: the superblock, inode, dentry and file objects, the dentry cache and path walk, file descriptors vs open file descriptions, what dup(), fork() and a second open() share, hard links, deleting a file that is still open, and the file_operations table every filesystem fills in. With a test program and real counts from /proc and slabinfo.", "datePublished": "2026-12-24", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>The Linux VFS: Inodes, Dentries and Open Files</h1>
+<p class="lede">ext4, XFS, tmpfs, /proc, a FAT USB stick, an NFS share: one open() and one read() work on all of them. The layer that makes that possible is the virtual filesystem, the VFS. It defines four kinds of objects that every filesystem fills in, and once you know them, a lot of Unix behaviour stops being mysterious: why a deleted file can still be read, why two processes can share a file offset, and why a file's name isn't part of the file.</p>
+<div class="byline"><span>14 min read</span><span>24 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/vfs-inodes-dentries-files.png" width="1600" height="840" alt="Cover diagram: The Linux VFS: Inodes, Dentries and Open Files" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#one-interface-many-filesystems">One interface, many filesystems</a></li><li><a href="#the-four-objects">The four objects</a></li><li><a href="#seeing-all-of-it-from-user-space">Seeing all of it from user space</a></li><li><a href="#what-each-step-proves">What each step proves</a></li><li><a href="#path-walk-and-the-dentry-cache">Path walk and the dentry cache</a></li><li><a href="#how-a-filesystem-plugs-in">How a filesystem plugs in</a></li><li><a href="#practical-consequences">Practical consequences</a></li></ol></aside>
+<article class="prose">
+<h2 id="one-interface-many-filesystems">One interface, many filesystems</h2>
+<p>A system call such as <code>read(fd, buf, n)</code> doesn't know which filesystem it's talking to. The VFS sits between the <a href="system-calls-arm64-x86-64.html">system call layer</a> and the filesystems. It does the work common to all of them (path lookup, permission checks, file descriptors, caching) and calls into the specific filesystem through tables of function pointers for the parts that differ.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Layers: user space system calls open, read, write and stat go into the VFS, which provides path lookup, the dentry and inode caches, file descriptors and the page cache. Below it, filesystems such as ext4, XFS, tmpfs, procfs and NFS implement operations tables. Disk filesystems use the block layer; NFS uses the network; procfs and tmpfs use memory only.">
+<g transform="translate(20,14)">
+<rect class="b" x="0" y="0" width="640" height="44" rx="8"/><text class="m" x="16" y="27">open()  read()  write()  stat()  rename()  mmap()</text>
+<rect class="cu" x="0" y="66" width="640" height="76" rx="8"/><text class="h" x="16" y="90">VFS</text><text class="s" x="16" y="112">path walk, dentry cache, inode cache, permission checks, file descriptor tables,</text><text class="s" x="16" y="130">page cache; calls the filesystem via inode_operations / file_operations</text>
+<rect class="b" x="0" y="164" width="112" height="44" rx="8"/><text class="h" x="14" y="191">ext4</text>
+<rect class="b" x="132" y="164" width="112" height="44" rx="8"/><text class="h" x="146" y="191">XFS</text>
+<rect class="b" x="264" y="164" width="112" height="44" rx="8"/><text class="h" x="278" y="191">tmpfs</text>
+<rect class="b" x="396" y="164" width="112" height="44" rx="8"/><text class="h" x="410" y="191">procfs</text>
+<rect class="b" x="528" y="164" width="112" height="44" rx="8"/><text class="h" x="542" y="191">NFS</text>
+<path class="ln" d="M320 44v22M56 142v22M188 142v22M320 142v22M452 142v22M584 142v22"/>
+<text class="s" x="0" y="236">block layer and disk</text><text class="s" x="264" y="236">just memory</text><text class="s" x="396" y="236">generated on read</text><text class="s" x="528" y="236">network</text>
+</g></svg><figcaption>The VFS does the common work and calls each filesystem through function-pointer tables.</figcaption></figure>
+
+<h2 id="the-four-objects">The four objects</h2>
+<table>
+<thead><tr><th>Object</th><th>Represents</th><th>Lives</th></tr></thead>
+<tbody>
+<tr><td><code>struct super_block</code></td><td>One mounted filesystem: its block size, root, and operations</td><td>From mount to unmount</td></tr>
+<tr><td><code>struct inode</code></td><td>One file's metadata: type, owner, permissions, size, timestamps, where its data is. <strong>Not its name.</strong></td><td>Cached while in use or recently used</td></tr>
+<tr><td><code>struct dentry</code></td><td>One name in one directory, linking it to an inode (or recording that the name doesn't exist)</td><td>In the dentry cache</td></tr>
+<tr><td><code>struct file</code></td><td>One <em>open</em> of a file: the current offset, the open flags, a pointer to the dentry and the operations</td><td>From <code>open()</code> until the last descriptor referring to it is closed</td></tr>
+</tbody>
+</table>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Process A's file descriptor table: fd 3 and fd 4 point to one struct file (offset 2), created by dup. fd 5 points to a second struct file (offset 0) from a second open. Both struct files point to the dentry a.txt. Dentries a.txt and b.txt both point to the same inode 892940 with link count 2, which points to the data blocks.">
+<g transform="translate(20,14)">
+<rect class="b" x="0" y="0" width="130" height="150" rx="8"/><text class="h" x="14" y="24">fd table</text>
+<text class="m" x="14" y="56">fd 3</text><text class="m" x="14" y="90">fd 4</text><text class="m" x="14" y="128">fd 5</text>
+<rect class="cu" x="180" y="40" width="150" height="56" rx="8"/><text class="h" x="192" y="62">struct file</text><text class="s" x="192" y="82">offset 2, O_RDWR</text>
+<rect class="cu" x="180" y="112" width="150" height="56" rx="8"/><text class="h" x="192" y="134">struct file</text><text class="s" x="192" y="154">offset 0, O_RDONLY</text>
+<path class="lc" d="M60 52h120M60 86h90v-20h30M60 124h120"/>
+<rect class="b" x="380" y="40" width="120" height="44" rx="8"/><text class="m" x="392" y="67">"a.txt"</text>
+<rect class="b" x="380" y="112" width="120" height="44" rx="8"/><text class="m" x="392" y="139">"b.txt"</text>
+<text class="s" x="380" y="32">dentries</text>
+<path class="ln" d="M330 68h50M330 140h20v-72"/>
+<rect class="sg" x="540" y="60" width="100" height="76" rx="8"/><text class="h" x="552" y="82">inode</text><text class="m" x="552" y="102">892940</text><text class="s" x="552" y="122">links 2</text>
+<path class="ln" d="M500 62h20v30h20M500 134h20v-30"/>
+<rect class="b" x="540" y="180" width="100" height="44" rx="8"/><text class="s" x="552" y="207">data blocks</text>
+<path class="ln" d="M590 136v44"/>
+<text class="s" x="0" y="250">dup() copies the descriptor: fd 3 and fd 4 share one struct file, so one offset.</text>
+<text class="s" x="0" y="270">A second open() creates a new struct file with its own offset. Both names lead to one inode.</text>
+</g></svg><figcaption>Descriptors point to open files, open files point to names, names point to inodes. Each arrow is a reference count.</figcaption></figure>
+<p>Three separate layers hide in "a file":</p>
+<ul>
+<li>A <strong>file descriptor</strong> is just an index into the process's descriptor table.</li>
+<li>Each table slot points to a <strong>struct file</strong>, which POSIX calls an <em>open file description</em>. The offset lives here, not in the descriptor and not in the inode.</li>
+<li>The struct file points to a <strong>dentry</strong> and through it to the <strong>inode</strong>, which is the file itself.</li>
+</ul>
+
+<h2 id="seeing-all-of-it-from-user-space">Seeing all of it from user space</h2>
+<pre><code class="language-c">/* vfs.c: inodes, dentries, open file descriptions and descriptors, seen from user space.
+   gcc -O2 vfs.c -o vfs */
+#include &lt;fcntl.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/stat.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+static void show(const char *tag, const char *path)
+{
+    struct stat st;
+    if (stat(path, &amp;st) == 0) printf("  %-10s inode %-8lu links %lu  size %ld\n", tag, (unsigned long)st.st_ino, (unsigned long)st.st_nlink, (long)st.st_size);
+    else                     printf("  %-10s (no such name)\n", tag);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    unlink("a.txt"); unlink("b.txt");
+    int fd = open("a.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd &lt; 0 || write(fd, "0123456789", 10) != 10) return 1;
+
+    printf("1. two names, one inode (hard link)\n");
+    if (link("a.txt", "b.txt") != 0) { perror("link"); return 1; }
+    show("a.txt", "a.txt"); show("b.txt", "b.txt");
+
+    printf("2. dup() shares one open file description (one offset)\n");
+    int fd2 = dup(fd);
+    lseek(fd, 2, SEEK_SET);
+    printf("  after lseek(fd, 2): offset via fd2 = %ld\n", (long)lseek(fd2, 0, SEEK_CUR));
+
+    printf("3. a second open() gets its own description (own offset)\n");
+    int fd3 = open("a.txt", O_RDONLY);
+    printf("  offset via fd3 = %ld\n", (long)lseek(fd3, 0, SEEK_CUR));
+
+    printf("4. fork() shares descriptions too\n");
+    if (fork() == 0) { lseek(fd, 7, SEEK_SET); _exit(0); }
+    wait(NULL);
+    printf("  child moved fd to 7; parent now sees offset %ld\n", (long)lseek(fd, 0, SEEK_CUR));
+
+    printf("5. unlink both names while still open\n");
+    unlink("a.txt"); unlink("b.txt");
+    show("a.txt", "a.txt");
+    char link_target[256], p[64]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(p, link_target, sizeof link_target - 1); link_target[n &gt; 0 ? n : 0] = 0;
+    char buf[11] = {0};
+    if (pread(fd3, buf, 10, 0) != 10) return 1;
+    struct stat st; fstat(fd, &amp;st);
+    printf("  /proc/self/fd/%d -&gt; %s\n", fd, strrchr(link_target, '/') + 1);
+    printf("  still readable: \"%s\", links now %lu\n", buf, (unsigned long)st.st_nlink);
+    close(fd); close(fd2); close(fd3);
+    printf("  closed all descriptors: the inode and its data are freed now\n");
+    return 0;
+}</code></pre>
+<p>Real output on ext4:</p>
+<pre><code class="language-text">1. two names, one inode (hard link)
+  a.txt      inode 892940   links 2  size 10
+  b.txt      inode 892940   links 2  size 10
+2. dup() shares one open file description (one offset)
+  after lseek(fd, 2): offset via fd2 = 2
+3. a second open() gets its own description (own offset)
+  offset via fd3 = 0
+4. fork() shares descriptions too
+  child moved fd to 7; parent now sees offset 7
+5. unlink both names while still open
+  a.txt      (no such name)
+  /proc/self/fd/3 -&gt; a.txt (deleted)
+  still readable: "0123456789", links now 0
+  closed all descriptors: the inode and its data are freed now</code></pre>
+<h2 id="what-each-step-proves">What each step proves</h2>
+<p><strong>1. Names are not part of the file.</strong> <code>a.txt</code> and <code>b.txt</code> are two dentries pointing to one inode, 892940, whose link count is 2. Neither name is the "real" one. <code>mv</code> within a filesystem just changes a dentry; the inode and its data don't move. Hard links can't cross filesystems because inode numbers are only unique within one.</p>
+<p><strong>2. <code>dup()</code> shares the offset.</strong> The descriptors are different numbers pointing to the same struct file, so moving one moves the other. Shell redirection such as <code>2&gt;&amp;1</code> is a <code>dup2()</code>, which is why stdout and stderr written to one file interleave instead of overwriting each other.</p>
+<p><strong>3. A second <code>open()</code> doesn't.</strong> It creates a new struct file with its own offset, even though it's the same inode. Two processes that each open a log file and write without <code>O_APPEND</code> will overwrite each other's output.</p>
+<p><strong>4. <code>fork()</code> shares too.</strong> The child gets a copy of the descriptor table, and every copied slot points to the same struct file as the parent's. The child moved the offset to 7, and the parent sees 7.</p>
+<p><strong>5. Deleting a file only removes a name.</strong> <code>unlink()</code> removes a dentry and decrements the inode's link count. The inode, and its data, are freed only when the link count is 0 <em>and</em> no struct file references it. Until then, the data is readable through any open descriptor, and <code>/proc/self/fd/3</code> shows it as <code>(deleted)</code>. This is why deleting a huge log file doesn't free disk space while a daemon still has it open (<code>lsof +L1</code> finds them), and it's the classic way to create a temporary file nobody else can open. <code>O_TMPFILE</code> creates one that never has a name at all.</p>
+
+<h2 id="path-walk-and-the-dentry-cache">Path walk and the dentry cache</h2>
+<p>Opening <code>/home/user/notes.txt</code> means looking up <code>home</code> in <code>/</code>, then <code>user</code> in that, then <code>notes.txt</code>, checking search permission on each directory and following any mount points and symbolic links on the way. Asking the filesystem (possibly the disk) for every component on every <code>open()</code> would be very slow, so the VFS keeps the <strong>dentry cache</strong>: a hash table keyed by (parent dentry, name).</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Path walk of /home/user/notes.txt: the root dentry, then lookup of home, user and notes.txt in the dentry cache. Each hit avoids the filesystem. A miss calls the filesystem's lookup operation, which may read the directory from disk, and adds the result to the cache, including negative entries for names that do not exist.">
+<g transform="translate(20,14)">
+<rect class="b" x="0" y="20" width="90" height="44" rx="8"/><text class="m" x="36" y="47">/</text>
+<rect class="sg" x="130" y="20" width="110" height="44" rx="8"/><text class="m" x="146" y="47">home</text>
+<rect class="sg" x="280" y="20" width="110" height="44" rx="8"/><text class="m" x="296" y="47">user</text>
+<rect class="cu" x="430" y="20" width="210" height="44" rx="8"/><text class="m" x="446" y="47">notes.txt</text>
+<path class="ln" d="M90 42h40M240 42h40M390 42h40"/>
+<text class="s" x="130" y="88">cache hit: no filesystem call</text>
+<text class="s" x="430" y="88">miss: call ->lookup(), maybe read</text><text class="s" x="430" y="104">the directory from disk, then cache</text>
+<text class="s" x="0" y="140">Most lookups run under RCU without taking any lock ("RCU walk"), falling back to a slower</text>
+<text class="s" x="0" y="160">locked walk only when something changes underneath. Misses are cached too: negative dentries.</text>
+</g></svg><figcaption>Each component is looked up in the dentry cache. Only misses reach the filesystem.</figcaption></figure>
+<p>Two details make it fast. Most lookups run under <a href="rcu-read-copy-update.html">RCU</a>, without taking any lock or even touching reference counts, so many CPUs can walk the same popular directories at once. And the cache records failures too: a <strong>negative dentry</strong> says "this name doesn't exist here", so a program that repeatedly checks for a missing config file doesn't hit the disk each time.</p>
+<p>The kernel shows the caches' size:</p>
+<pre><code class="language-text">$ cat /proc/sys/fs/dentry-state
+14605	12787	45	0	4667	0
+$ cat /proc/sys/fs/inode-nr
+9768	0
+$ cat /proc/sys/fs/file-nr
+492	0	9223372036854775807
+$ grep -E "^(dentry|filp|inode_cache|ext4_inode_cache) " /proc/slabinfo | awk '{print $1, $2, $4}'
+ext4_inode_cache 7848 1144
+inode_cache 494 624
+filp 674 192
+dentry 14653 192</code></pre>
+<p>14605 dentries are cached, 12787 of them unused (nobody holds a reference; they're kept for future lookups and freed under memory pressure), and 4667 negative. 9768 inodes are in memory. 492 struct files are open system-wide; the huge third number is the system-wide limit. The slab caches show the object sizes: a dentry is 192 bytes, a struct file (<code>filp</code>) 192, and an ext4 inode 1144 bytes, because ext4 embeds the generic <code>struct inode</code> inside its own larger structure. The objects come from the <a href="virtual-physical-memory-buddy-slab.html">slab allocator</a>.</p>
+
+<h2 id="how-a-filesystem-plugs-in">How a filesystem plugs in</h2>
+<p>A filesystem fills in operation tables, and the VFS calls through them:</p>
+<pre><code class="language-c">/* simplified from include/linux/fs.h (6.18) */
+struct inode_operations {
+    struct dentry *(*lookup)(struct inode *dir, struct dentry *d, unsigned int flags);
+    int (*create)(struct mnt_idmap *, struct inode *dir, struct dentry *, umode_t, bool);
+    int (*link)(struct dentry *old, struct inode *dir, struct dentry *new);
+    int (*unlink)(struct inode *dir, struct dentry *);
+    struct dentry *(*mkdir)(struct mnt_idmap *, struct inode *dir, struct dentry *, umode_t);  /* int before 6.15 */
+    int (*rename)(struct mnt_idmap *, struct inode *, struct dentry *,
+                  struct inode *, struct dentry *, unsigned int);
+    /* ... permission, getattr, setattr ... */
+};
+
+struct file_operations {
+    loff_t  (*llseek)(struct file *, loff_t, int);
+    ssize_t (*read_iter)(struct kiocb *, struct iov_iter *);
+    ssize_t (*write_iter)(struct kiocb *, struct iov_iter *);
+    int     (*mmap)(struct file *, struct vm_area_struct *);
+    int     (*open)(struct inode *, struct file *);
+    int     (*release)(struct inode *, struct file *);
+    long    (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
+    int     (*fsync)(struct file *, loff_t, loff_t, int datasync);
+    /* ... */
+};</code></pre>
+<p>A character driver fills in the same <code>file_operations</code>, which is why <code>read()</code> on <code>/dev/ttyS0</code> ends up in a driver (see <a href="linux-character-device-read-write.html">character devices</a>). Disk filesystems usually set <code>read_iter</code> to a generic function that reads through the <a href="linux-page-cache-writeback.html">page cache</a> and calls the filesystem only to map file offsets to disk blocks, which become requests to the <a href="block-layer-blk-mq-io-schedulers.html">block layer</a>.</p>
+
+<h2 id="practical-consequences">Practical consequences</h2>
+<ul>
+<li><strong>Disk full but <code>du</code> disagrees?</strong> Deleted files still held open. <code>lsof +L1</code> lists files with zero links.</li>
+<li><strong>Atomic file replacement:</strong> write a temporary file in the same directory, <code>fsync()</code> it, then <code>rename()</code> it over the old name. <code>rename()</code> swaps one dentry atomically, so readers see either the old file or the new one, never half of each.</li>
+<li><strong>Shared logs:</strong> open with <code>O_APPEND</code>. Each write then seeks to the end and writes as one step, even across separate struct files.</li>
+<li><strong>Descriptors leak into children.</strong> <code>fork()</code> and <code>exec()</code> keep them open unless they were opened with <code>O_CLOEXEC</code>. A leaked descriptor keeps a file, socket or pipe end alive.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The VFS gives every filesystem one interface built from four objects: the superblock (a mounted filesystem), the inode (the file itself, without a name), the dentry (a name pointing to an inode, cached and looked up mostly without locks) and the struct file (one open, holding the offset). A descriptor is an index pointing to a struct file. In our test, two names shared inode 892940; <code>dup()</code> and <code>fork()</code> shared an offset while a second <code>open()</code> didn't; and a file with both names unlinked was still readable until the last descriptor closed. Filesystems and drivers plug in by filling in <code>inode_operations</code> and <code>file_operations</code>.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="page-faults-copy-on-write.html"><small>Previous in Linux systems</small><span>Page Faults and Copy-on-Write: What fork() Really Copies</span></a><a class="pn next" href="linux-context-switch-cost.html"><small>Next in Linux systems</small><span>How a Linux Context Switch Works, and What It Costs</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

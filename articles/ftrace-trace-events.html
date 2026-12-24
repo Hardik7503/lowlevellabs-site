@@ -206,7 +206,7 @@ echo 1 &gt; $T/tracing_on</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>ftrace is the kernel's built-in tracer, driven by writing files under <code>/sys/kernel/tracing</code>. Trace events plus in-kernel filters gave a clean timeline of one program: four <code>openat</code> calls (two from the loader), three 10 ms sleeps that ran 66–110 µs long, and wake-to-run latencies of 13–20 µs, all read straight off the timestamps. Use <code>trace_marker</code> to line up your own code with kernel events, workqueue events to unmask busy kworkers, and always clean up after tracing.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="core-dumps-gdb-postmortem.html"><small>Previous in Linux systems</small><span>Core Dumps and GDB: Debugging a Crash After It Happened</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="core-dumps-gdb-postmortem.html"><small>Previous in Linux systems</small><span>Core Dumps and GDB: Debugging a Crash After It Happened</span></a><a class="pn next" href="linux-namespaces-containers.html"><small>Next in Linux systems</small><span>Linux Namespaces: Building a Container From Scratch</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">
