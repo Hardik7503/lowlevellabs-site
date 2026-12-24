@@ -1,0 +1,195 @@
+<!--meta
+title: Seqlocks and Per-CPU Variables: Fast Paths Without Locks
+description: Two kernel techniques for data that is read or updated constantly. Seqlocks let readers run without writing anything, retrying if a writer interfered: how the sequence counter works, the memory barriers it needs, its use in timekeeping and the vDSO, and its limits. Per-CPU variables avoid sharing altogether: DEFINE_PER_CPU, this_cpu_inc, preemption, and summing on read. With a working seqlock in C11 (150 million reads, 1.7% retries, zero torn reads) and a shared counter that ran 100 times slower than per-thread counters.
+topic: linux
+date: 2026-12-24
+read: 13 min read
+order: 140
+lede: The kernel reads the current time millions of times a second, on every CPU, while a timer interrupt updates it. It counts packets, page faults and system calls on every CPU at once. Ordinary locks would turn these hot paths into queues. Two simple ideas avoid that: let readers go ahead and check afterwards whether they were disturbed (seqlocks), and give every CPU its own copy (per-CPU variables).
+-->
+<h2>Why even a reader-writer lock is too slow</h2>
+<p>A <a href="linux-kernel-locking-spinlock-mutex.html">reader-writer lock</a> lets many readers in at once, but each reader still <em>writes</em> to the lock to record that it's there. On a multi-core machine, that write pulls the lock's cache line to the reader's core in exclusive state (see <a href="cache-coherence-mesi.html">cache coherence</a>), so readers on different cores keep stealing the line from each other. For data read constantly and updated occasionally, the lock itself becomes the bottleneck. And a writer can starve if readers never stop arriving.</p>
+<p><a href="rcu-read-copy-update.html">RCU</a> is one answer, for data reached through pointers. Seqlocks are another, for small pieces of plain data.</p>
+
+<h2>Seqlocks: read, then check</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Seqlock timeline: the sequence counter is even when no write is in progress. The writer increments it to odd, updates the data, and increments it to even again. Reader A reads seq 4, reads the data, reads seq 4 again: no change, so its copy is consistent. Reader B reads seq 4, the writer starts and changes seq to 5 then 6 while B is reading, B sees 6 at the end, which differs, so B retries and reads 6, then consistent data, then 6.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="16">sequence counter</text>
+<rect class="sg" x="130" y="0" width="140" height="28" rx="4"/><text class="m" x="190" y="19">4</text>
+<rect class="wn" x="270" y="0" width="170" height="28" rx="4"/><text class="m" x="320" y="19">5 (odd: writing)</text>
+<rect class="sg" x="440" y="0" width="200" height="28" rx="4"/><text class="m" x="530" y="19">6</text>
+<text class="h" x="0" y="72">writer</text><rect class="cu" x="270" y="54" width="170" height="30" rx="4"/><text class="s" x="282" y="74">seq++, update, seq++</text>
+<text class="h" x="0" y="128">reader A</text><rect class="b" x="130" y="110" width="130" height="30" rx="4"/><text class="s" x="140" y="130">4 … read … 4  ✓</text>
+<text class="h" x="0" y="184">reader B</text><rect class="b" x="200" y="166" width="190" height="30" rx="4"/><text class="s" x="210" y="186">4 … read (torn?) … 6  ✗</text>
+<rect class="sg" x="450" y="166" width="170" height="30" rx="4"/><text class="s" x="460" y="186">retry: 6 … read … 6  ✓</text>
+<path class="ln" d="M390 181h60"/>
+<text class="s" x="0" y="232">Readers never write to shared memory, so they don't slow each other down or the writer.</text>
+<text class="s" x="0" y="252">A reader that overlapped a write sees the counter change and simply reads again.</text>
+</g></svg><figcaption>The counter is even when stable and odd during a write. Readers compare it before and after.</figcaption></figure>
+<p>A seqlock is a sequence counter next to the data it protects:</p>
+<ul>
+<li>The <strong>writer</strong> increments the counter (making it odd), updates the data, then increments it again (making it even). Writers must also be serialised among themselves, usually with a spinlock; the kernel's <code>seqlock_t</code> bundles one in.</li>
+<li>A <strong>reader</strong> reads the counter, waiting while it's odd; copies the data; then reads the counter again. If it changed, a write overlapped the copy and the reader tries again.</li>
+</ul>
+<p>Readers never write shared memory, so any number of them run in parallel with no cache-line contention, and the writer never waits for them. The price is that a reader may have to repeat its work, and that what it copied <em>during</em> the failed attempt may be inconsistent garbage, which it must not act on until the check passes.</p>
+
+<h2>A working seqlock in C11</h2>
+<p>This user-space version uses C11 atomics with the same ordering the kernel uses. One thread writes a pair of values that must always match (<code>nsec == sec × 1000</code>) as fast as it can; another reads the pair and counts how often it had to retry and how often it got a mismatched ("torn") pair. The second half of the program compares two ways of counting from two threads.</p>
+```c
+/* seq.c: a seqlock (as the kernel uses for timekeeping) and per-CPU style counters.
+   gcc -O2 -pthread seq.c -o seq */
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---------- seqlock: one writer, many lock-free readers that retry ---------- */
+static _Atomic unsigned seq;                      /* odd = write in progress */
+static struct { _Atomic uint64_t sec, nsec; } tk; /* the two fields must be read as a pair */
+static atomic_int stop;
+static atomic_long reads, retries, torn;
+
+static void write_time(uint64_t s, uint64_t ns)
+{
+    atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed);   /* -> odd */
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&tk.sec, s, memory_order_relaxed);
+    atomic_store_explicit(&tk.nsec, ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&seq, 1, memory_order_release);   /* -> even */
+}
+
+static void read_time(uint64_t *s, uint64_t *ns, long *tries)
+{
+    unsigned start;
+    do {
+        while ((start = atomic_load_explicit(&seq, memory_order_acquire)) & 1)
+            ;                                                   /* writer active: wait */
+        *s  = atomic_load_explicit(&tk.sec, memory_order_relaxed);
+        *ns = atomic_load_explicit(&tk.nsec, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        (*tries)++;
+    } while (atomic_load_explicit(&seq, memory_order_relaxed) != start);   /* changed? read again */
+}
+
+static void *writer(void *a)
+{
+    (void)a;
+    for (uint64_t t = 1; !atomic_load(&stop); t++) write_time(t, t * 1000);   /* nsec always = sec*1000 */
+    return NULL;
+}
+static void *reader(void *a)
+{
+    (void)a; long n = 0, tries = 0, bad = 0; uint64_t s, ns;
+    while (!atomic_load(&stop)) { read_time(&s, &ns, &tries); if (ns != s * 1000) bad++; n++; }
+    atomic_fetch_add(&reads, n); atomic_fetch_add(&retries, tries - n); atomic_fetch_add(&torn, bad);
+    return NULL;
+}
+
+/* ---------- counters: one shared atomic vs one padded slot per thread ---------- */
+#define THREADS 2
+#define INCS 50000000L
+static _Atomic long shared;
+static struct { _Alignas(64) long v; } percpu[THREADS];
+static void *inc_shared(void *a) { (void)a; for (long i = 0; i < INCS; i++) atomic_fetch_add_explicit(&shared, 1, memory_order_relaxed); return NULL; }
+static void *inc_local(void *a)  { long *v = &percpu[(intptr_t)a].v; for (long i = 0; i < INCS; i++) { *v += 1; __asm__ volatile("" ::: "memory"); } return NULL; }
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static double run(void *(*f)(void *))
+{
+    pthread_t t[THREADS]; double s = now();
+    for (intptr_t i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, f, (void *)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+    return now() - s;
+}
+
+int main(void)
+{
+    pthread_t w, r; pthread_create(&w, NULL, writer, NULL); pthread_create(&r, NULL, reader, NULL);
+    sleep(2); atomic_store(&stop, 1); pthread_join(w, NULL); pthread_join(r, NULL);
+    printf("seqlock: %ld reads in 2 s, %ld retries (%.1f%%), torn reads: %ld\n",
+           reads, retries, 100.0 * retries / reads, torn);
+
+    double ts = run(inc_shared), tl = run(inc_local);
+    long sum = 0; for (int i = 0; i < THREADS; i++) sum += percpu[i].v;
+    printf("counter, one shared atomic : %.2f s  (total %ld)\n", ts, (long)shared);
+    printf("counter, per-thread slots  : %.2f s  (total %ld, summed on read)\n", tl, sum);
+    return 0;
+}
+```
+<p>Real output on a 2-vCPU x86-64 VM:</p>
+```text
+seqlock: 150108331 reads in 2 s, 2560061 retries (1.7%), torn reads: 0
+counter, one shared atomic : 2.33 s  (total 100000000)
+counter, per-thread slots  : 0.02 s  (total 100000000, summed on read)
+```
+<p>An earlier run gave 117,593,130 reads with 2.0% retries, again with zero torn reads, and 2.57 s against 0.02 s for the counters.</p>
+<p><strong>The seqlock:</strong> 150 million consistent reads in two seconds, while a writer on the other CPU was updating the pair as fast as it could. 1.7% of reads overlapped a write and were repeated, and not one torn pair was ever accepted. (The data fields are atomics with relaxed ordering only so the C11 program is free of data races; on x86-64 they compile to ordinary loads and stores.)</p>
+<p><strong>The barriers are essential.</strong> The writer's release fence keeps the CPU and compiler from making the data stores visible before the counter becomes odd; its final release increment keeps them from becoming visible after it becomes even. The reader's acquire load and fence keep the data loads between its two counter reads. Without them, a reader could see an even, unchanged counter around data that was half old and half new. See <a href="memory-ordering-barriers-atomics.html">memory ordering, barriers and atomics</a>.</p>
+
+<h2>Seqlocks in the kernel</h2>
+```c
+/* a sketch of the seqlock_t API (timekeeping itself uses a seqcount with its own raw spinlock) */
+/* writer */
+write_seqlock(&tk_lock);                 /* spinlock + counter becomes odd */
+tk->xtime_sec = ...; tk->xtime_nsec = ...;
+write_sequnlock(&tk_lock);               /* counter becomes even + unlock */
+
+/* reader: may run on any CPU at any time */
+unsigned int seq;
+do {
+    seq = read_seqbegin(&tk_lock);       /* waits while odd; acquire */
+    sec  = tk->xtime_sec;
+    nsec = tk->xtime_nsec;
+} while (read_seqretry(&tk_lock, seq));  /* changed? go round again */
+```
+<p>Real users include the timekeeping core (<code>ktime_get()</code> and friends use a <code>seqcount_raw_spinlock_t</code>), the 64-bit <code>jiffies_64</code> on 32-bit CPUs, where a 64-bit value can't be read in one instruction, and the global <code>rename_lock</code> that lets <a href="vfs-inodes-dentries-files.html">path walks</a> detect a concurrent rename. The <strong>vDSO</strong> takes the idea into user space: <code>clock_gettime()</code> reads the kernel's time data from a page mapped into every process, checking a sequence counter, with no system call at all. That's why reading the time is so much cheaper than the 80 ns system call measured in <a href="linux-context-switch-cost.html">the context-switch article</a>.</p>
+<p>Limits:</p>
+<ul>
+<li><strong>No pointers to freed memory.</strong> A reader may be in the middle of its copy when a writer frees what a pointer refers to. Seqlocks suit small, self-contained values; use RCU for linked structures.</li>
+<li><strong>Readers must have no side effects</strong> before the check passes, since they may run twice.</li>
+<li><strong>Writers must be rare and short.</strong> A busy writer makes readers retry over and over.</li>
+<li><strong>A writer can't be interrupted by a reader on the same CPU.</strong> If an interrupt handler reads the seqlock while the CPU's own code is mid-write, the reader waits forever for the count to become even. Writers that can be interrupted by readers use the <code>_irqsave</code> variants.</li>
+</ul>
+
+<h2>Per-CPU variables: don't share at all</h2>
+<p>The second result above is the bigger one. Two threads incrementing one shared atomic counter 50 million times each took 2.33 seconds. Two threads incrementing their own counters, each on its own cache line, took 0.02 seconds: over 100 times faster, with the same total of 100,000,000 once the two were added up. (The disassembly confirmed the per-thread loop really does 50 million memory increments, <code>addq $1,(%rdx)</code>, rather than being optimised away.)</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Shared counter: both CPUs increment one variable, so its cache line moves between their caches on every increment. Per-CPU counters: each CPU increments its own copy in its own cache line; a reader sums all copies when it needs the total.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="16">one shared counter</text>
+<rect class="b" x="0" y="30" width="120" height="44" rx="8"/><text class="h" x="14" y="57">CPU 0</text>
+<rect class="b" x="190" y="30" width="120" height="44" rx="8"/><text class="h" x="204" y="57">CPU 1</text>
+<rect class="wn" x="95" y="110" width="120" height="44" rx="8"/><text class="m" x="108" y="137">counter</text>
+<path class="lc" d="M60 74v18h75v18M250 74v18h-75v18"/>
+<text class="s" x="0" y="184">the cache line bounces between</text><text class="s" x="0" y="202">CPUs on every increment: 2.33 s</text>
+<text class="h" x="360" y="16">per-CPU counters</text>
+<rect class="b" x="360" y="30" width="120" height="44" rx="8"/><text class="h" x="374" y="57">CPU 0</text>
+<rect class="b" x="520" y="30" width="120" height="44" rx="8"/><text class="h" x="534" y="57">CPU 1</text>
+<rect class="sg" x="360" y="110" width="120" height="44" rx="8"/><text class="m" x="374" y="137">count[0]</text>
+<rect class="sg" x="520" y="110" width="120" height="44" rx="8"/><text class="m" x="534" y="137">count[1]</text>
+<path class="ls" d="M420 74v36M580 74v36"/>
+<text class="s" x="360" y="184">each line stays in its own cache;</text><text class="s" x="360" y="202">sum on read: 0.02 s</text>
+</g></svg><figcaption>A shared counter moves its cache line on every update. Per-CPU copies never leave their cache.</figcaption></figure>
+<p>The shared counter is slow because of cache coherence: each atomic increment needs the cache line in exclusive state, so it ping-pongs between the two cores. Per-CPU data avoids sharing entirely. The kernel's API:</p>
+```c
+DEFINE_PER_CPU(unsigned long, nr_widgets);      /* one copy per possible CPU */
+
+this_cpu_inc(nr_widgets);                       /* increment this CPU's copy: one instruction
+                                                   on x86 (gs-relative), safe against preemption */
+unsigned long total = 0;
+int cpu;
+for_each_possible_cpu(cpu)                      /* reading the total: sum every copy */
+    total += per_cpu(nr_widgets, cpu);
+
+/* longer per-CPU sections must not migrate halfway through */
+struct my_stats *s = get_cpu_ptr(&stats);       /* disables preemption */
+s->bytes += len; s->packets++;
+put_cpu_ptr(&stats);                            /* enables it again */
+```
+<p>The important rule: code touching "this CPU's" copy must not be moved to another CPU midway, or it will update the wrong copy, or race with the code that now runs on the original CPU. <code>this_cpu_*</code> operations are single instructions (or protected internally) and need no extra care; longer sequences disable preemption with <code>get_cpu_ptr()</code>/<code>put_cpu_ptr()</code>, and disable interrupts too if an interrupt handler touches the same data.</p>
+<p>The trade-off is that reading the total is expensive and only approximately current: you have to visit every CPU's copy, and they keep changing while you add. That's fine for statistics. <code>percpu_counter</code> adds a middle ground: per-CPU deltas folded into a global count once they pass a threshold, so an approximate total is cheap to read. Network device statistics, the counters in <code>/proc/vmstat</code>, the scheduler's run queues and the slab allocator's per-CPU caches all use per-CPU data.</p>
+<p>In user space, the same idea is "one counter per thread, padded to a cache line". The padding matters: two threads' counters in the same 64-byte line would still bounce (false sharing), which is why our program uses <code>_Alignas(64)</code>.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>For data that's read far more often than written, a seqlock lets readers proceed without writing anything: read the sequence counter, copy the data, check the counter, and retry if it changed or was odd. Our C11 version did 150 million reads in two seconds against a busy writer, with 1.7% retries and zero torn reads, thanks to the release/acquire barriers. The kernel uses seqlocks for timekeeping, and the vDSO reads the time the same way without a system call. For data that's updated everywhere, don't share it: per-CPU variables (<code>this_cpu_inc</code>, summed on read) avoid cache-line bouncing, and in our test that was over 100 times faster than one shared atomic counter.</p></div>

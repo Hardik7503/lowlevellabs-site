@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux Namespaces: Building a Container From Scratch | LowLevel Labs</title>
+<meta name="description" content="What a container really is: an ordinary process with its own view of PIDs, hostname, mounts, network and user IDs. The eight namespace types, clone(), unshare() and setns(), why PID 1 is special, why /sys still showed the host&#x27;s network until we remounted it, user namespaces that make an unprivileged user root, and how cgroups complete the picture. With a 50-line C container and its real output.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-namespaces-containers.html">
+<meta property="og:title" content="Linux Namespaces: Building a Container From Scratch"><meta property="og:description" content="What a container really is: an ordinary process with its own view of PIDs, hostname, mounts, network and user IDs. The eight namespace types, clone(), unshare() and setns(), why PID 1 is special, why /sys still showed the host&#x27;s network until we remounted it, user namespaces that make an unprivileged user root, and how cgroups complete the picture. With a 50-line C container and its real output.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-namespaces-containers.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-namespaces-containers.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-namespaces-containers.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Linux Namespaces: Building a Container From Scratch", "description": "What a container really is: an ordinary process with its own view of PIDs, hostname, mounts, network and user IDs. The eight namespace types, clone(), unshare() and setns(), why PID 1 is special, why /sys still showed the host's network until we remounted it, user namespaces that make an unprivileged user root, and how cgroups complete the picture. With a 50-line C container and its real output.", "datePublished": "2026-12-24", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/linux.html">Linux systems</a></div>
+<h1>Linux Namespaces: Building a Container From Scratch</h1>
+<p class="lede">There is no "container" object in the Linux kernel. Docker, Podman and Kubernetes start an ordinary process and ask the kernel to give it a private view of a few global things: the process list, the hostname, the mounts, the network. Those private views are namespaces. In this article we build a container in about 50 lines of C and watch each namespace do its job.</p>
+<div class="byline"><span>14 min read</span><span>24 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-namespaces-containers.png" width="1600" height="840" alt="Cover diagram: Linux Namespaces: Building a Container From Scratch" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#a-container-is-a-process-with-a-different-view">A container is a process with a different view</a></li><li><a href="#the-eight-namespaces">The eight namespaces</a></li><li><a href="#three-system-calls">Three system calls</a></li><li><a href="#a-container-in-50-lines">A container in 50 lines</a></li><li><a href="#two-lessons-from-getting-it-wrong">Two lessons from getting it wrong</a></li><li><a href="#pid-1-is-special">PID 1 is special</a></li><li><a href="#user-namespaces-root-without-root">User namespaces: root without root</a></li><li><a href="#from-namespaces-to-a-real-container">From namespaces to a real container</a></li><li><a href="#the-catch-one-kernel">The catch: one kernel</a></li></ol></aside>
+<article class="prose">
+<h2 id="a-container-is-a-process-with-a-different-view">A container is a process with a different view</h2>
+<p>Run <code>ps</code> on the host and you'll find every "containerised" process in the list, with a normal PID, owned by the normal kernel, scheduled like everything else. What makes it a container is that <em>from the inside</em> it sees something different: it thinks it is PID 1, it has its own hostname, its own root filesystem and its own network interfaces.</p>
+<p>The kernel gives each process a set of pointers to "views" of global resources. Two processes with the same pointers see the same world; give one a new view and it sees something else. That's a <strong>namespace</strong>. Limits on how much CPU and memory the process may use are a separate mechanism, <a href="cgroups-v1-v2-resource-control.html">cgroups</a>. Namespaces control what a process can <em>see</em>; cgroups control how much it can <em>use</em>.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Two processes: the host shell and a container process. Each task_struct points to an nsproxy holding pointers to PID, UTS, mount and network namespaces. The container's pointers lead to new namespaces, so it sees PID 1, hostname box, its own mounts and only the lo interface.">
+<g transform="translate(20,16)">
+<rect class="b" x="0" y="0" width="200" height="62" rx="8"/><text class="h" x="14" y="24">host shell</text><text class="s" x="14" y="44">task_struct → nsproxy</text>
+<rect class="cu" x="440" y="0" width="200" height="62" rx="8"/><text class="h" x="454" y="24">container process</text><text class="s" x="454" y="44">task_struct → nsproxy</text>
+<rect class="b" x="0" y="96" width="200" height="40" rx="6"/><text class="m" x="14" y="121">pid ns: host</text>
+<rect class="b" x="0" y="144" width="200" height="40" rx="6"/><text class="m" x="14" y="169">uts ns: "vm"</text>
+<rect class="b" x="0" y="192" width="200" height="40" rx="6"/><text class="m" x="14" y="217">mnt ns: host mounts</text>
+<rect class="b" x="0" y="240" width="200" height="40" rx="6"/><text class="m" x="14" y="265">net ns: lo eth0 ...</text>
+<rect class="cu" x="440" y="96" width="200" height="40" rx="6"/><text class="m" x="454" y="121">pid ns: new (PID 1)</text>
+<rect class="cu" x="440" y="144" width="200" height="40" rx="6"/><text class="m" x="454" y="169">uts ns: "box"</text>
+<rect class="cu" x="440" y="192" width="200" height="40" rx="6"/><text class="m" x="454" y="217">mnt ns: own copy</text>
+<rect class="cu" x="440" y="240" width="200" height="40" rx="6"/><text class="m" x="454" y="265">net ns: lo only</text>
+<path class="ln" d="M100 62v34"/><path class="lc" d="M540 62v34"/>
+<text class="s" x="232" y="150">same kernel, same scheduler,</text><text class="s" x="232" y="168">same physical memory.</text><text class="s" x="232" y="190">Only the pointers differ.</text>
+</g></svg><figcaption>Each process points at one namespace of each type. A container is a process whose pointers lead to new namespaces.</figcaption></figure>
+
+<h2 id="the-eight-namespaces">The eight namespaces</h2>
+<p>Every process's namespaces are visible as special files under <code>/proc/&lt;pid&gt;/ns</code>. The number in brackets is the namespace's identity: two processes in the same namespace show the same number. On our test machine (kernel 6.18):</p>
+<pre><code class="language-text">$ ls -l /proc/self/ns
+cgroup -&gt; cgroup:[4026531835]
+ipc -&gt; ipc:[4026531839]
+mnt -&gt; mnt:[4026531832]
+net -&gt; net:[4026531833]
+pid -&gt; pid:[4026531836]
+pid_for_children -&gt; pid:[4026531836]
+time -&gt; time:[4026531834]
+time_for_children -&gt; time:[4026531834]
+user -&gt; user:[4026531837]
+uts -&gt; uts:[4026531838]</code></pre>
+<table>
+<thead><tr><th>Namespace</th><th>clone flag</th><th>Isolates</th><th>Since</th></tr></thead>
+<tbody>
+<tr><td>Mount</td><td><code>CLONE_NEWNS</code></td><td>The mount table: which filesystems are mounted where</td><td>2.4.19</td></tr>
+<tr><td>UTS</td><td><code>CLONE_NEWUTS</code></td><td>Hostname and NIS domain name</td><td>2.6.19</td></tr>
+<tr><td>IPC</td><td><code>CLONE_NEWIPC</code></td><td>System V IPC and POSIX message queues</td><td>2.6.19</td></tr>
+<tr><td>PID</td><td><code>CLONE_NEWPID</code></td><td>Process IDs: the new namespace numbers from 1</td><td>2.6.24</td></tr>
+<tr><td>Network</td><td><code>CLONE_NEWNET</code></td><td>Interfaces, addresses, routes, firewall rules, sockets, ports</td><td>2.6.29</td></tr>
+<tr><td>User</td><td><code>CLONE_NEWUSER</code></td><td>User and group IDs, and capabilities</td><td>3.8</td></tr>
+<tr><td>Cgroup</td><td><code>CLONE_NEWCGROUP</code></td><td>Which part of the cgroup tree looks like the root</td><td>4.6</td></tr>
+<tr><td>Time</td><td><code>CLONE_NEWTIME</code></td><td>Offsets for <code>CLOCK_MONOTONIC</code> and <code>CLOCK_BOOTTIME</code></td><td>5.6</td></tr>
+</tbody>
+</table>
+<p>Mount was first and its flag is just <code>CLONE_NEWNS</code> ("new namespace"), because nobody expected there to be more. The <code>pid_for_children</code> and <code>time_for_children</code> entries exist because those two namespaces can't change for a running process: they take effect for the <em>children</em> it creates next.</p>
+
+<h2 id="three-system-calls">Three system calls</h2>
+<ul>
+<li><strong><code>clone(fn, stack, flags, arg)</code></strong> creates a child process. Add <code>CLONE_NEW*</code> flags and the child starts life in brand-new namespaces. (<code>fork()</code> is <code>clone</code> with no namespace flags; see <a href="linux-processes-fork-exec.html">fork and exec</a>.)</li>
+<li><strong><code>unshare(flags)</code></strong> moves the <em>calling</em> process into new namespaces. The <code>unshare</code> command is a thin wrapper.</li>
+<li><strong><code>setns(fd, type)</code></strong> joins an existing namespace, given an open file from <code>/proc/&lt;pid&gt;/ns/</code>. This is how <code>docker exec</code> and <code>nsenter</code> get a shell "inside" a running container.</li>
+</ul>
+
+<h2 id="a-container-in-50-lines">A container in 50 lines</h2>
+<p>This program clones a child into new PID, UTS, mount and network namespaces, then shows what the child sees:</p>
+<pre><code class="language-c">/* mini.c: a tiny "container" with clone() and namespace flags.
+   gcc -O2 mini.c -o mini &amp;&amp; sudo ./mini */
+#define _GNU_SOURCE
+#include &lt;dirent.h&gt;
+#include &lt;sched.h&gt;
+#include &lt;signal.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/mount.h&gt;
+#include &lt;sys/wait.h&gt;
+#include &lt;unistd.h&gt;
+
+static char stack[1 &lt;&lt; 20];
+
+static void list(const char *dir, const char *what)
+{
+    DIR *d = opendir(dir); struct dirent *e; printf("  %s:", what);
+    while (d &amp;&amp; (e = readdir(d)))
+        if (e-&gt;d_name[0] != '.' &amp;&amp; (strcmp(dir, "/proc") || (e-&gt;d_name[0] &gt;= '0' &amp;&amp; e-&gt;d_name[0] &lt;= '9')))
+            printf(" %s", e-&gt;d_name);
+    printf("\n"); if (d) closedir(d);
+}
+
+static int child(void *arg)
+{
+    (void)arg;
+    if (sethostname("box", 3) != 0) perror("sethostname");  /* UTS namespace: private hostname */
+    mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);       /* don't leak mounts to the host */
+    mount("proc", "/proc", "proc", 0, NULL);                 /* a /proc that shows only our PIDs */
+    umount2("/sys", MNT_DETACH);                             /* /sys still shows the host's network, */
+    mount("sysfs", "/sys", "sysfs", 0, NULL);                /* so remount it inside the new net ns */
+    char h[64]; gethostname(h, sizeof h);
+    printf("inside : pid %d, parent %d, hostname %s\n", getpid(), getppid(), h);
+    list("/proc", "processes");
+    list("/sys/class/net", "network interfaces");
+    return 0;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);                        /* the clone child exits with _exit(): no flush */
+    char h[64]; gethostname(h, sizeof h);
+    printf("outside: pid %d, hostname %s\n", getpid(), h);
+    int flags = CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWNET | SIGCHLD;
+    pid_t pid = clone(child, stack + sizeof stack, flags, NULL);
+    if (pid &lt; 0) { perror("clone"); return 1; }
+    printf("outside: child is pid %d in our namespace\n", pid);
+    waitpid(pid, NULL, 0);
+    gethostname(h, sizeof h);
+    printf("outside: hostname still %s\n", h);
+    return 0;
+}</code></pre>
+<p>Real output, run as root:</p>
+<pre><code class="language-text">outside: pid 28614, hostname vm
+outside: child is pid 28615 in our namespace
+inside : pid 1, parent 0, hostname box
+  processes: 1
+  network interfaces: lo
+outside: hostname still vm</code></pre>
+<p>Every line is a namespace at work:</p>
+<ul>
+<li><strong>PID:</strong> the same process is 28615 to the host and 1 to itself. Its parent lives in a namespace it can't see, so <code>getppid()</code> returns 0. Its <code>/proc</code> lists exactly one process: itself.</li>
+<li><strong>UTS:</strong> it renamed its host to <code>box</code>, and the host is still <code>vm</code> afterwards.</li>
+<li><strong>Network:</strong> a new network namespace starts with only a loopback interface, and that one is down. No <code>eth0</code>, no routes, no way out until someone adds an interface.</li>
+<li><strong>Mount:</strong> the <code>proc</code> and <code>sysfs</code> mounts happened only in the child's copy of the mount table. The host's <code>/proc</code> is untouched.</li>
+</ul>
+
+<h2 id="two-lessons-from-getting-it-wrong">Two lessons from getting it wrong</h2>
+<p><strong>Missing output.</strong> The first version printed nothing from the child when its output went to a pipe. A clone child that returns from its function exits with <code>_exit()</code>, which doesn't flush stdio buffers, and a pipe is fully buffered. Line buffering with <code>setvbuf</code> fixes it. It's the same trap as <code>fork()</code> followed by <code>_exit()</code>.</p>
+<p><strong>The "isolated" network showed the host's interfaces.</strong> Without the two <code>/sys</code> lines, the child listed <code>ifb1 lo eth0 ifb0</code>. The network namespace was new, but <code>/sys</code> had been mounted by the host, and sysfs shows the network namespace of whoever mounted it. The mount namespace had copied that mount as it was. Remounting sysfs from inside fixed it. A namespace changes what the kernel answers, but it doesn't rewrite views that were set up earlier. That's why container runtimes mount fresh <code>/proc</code> and <code>/sys</code> instances for every container.</p>
+
+<h2 id="pid-1-is-special">PID 1 is special</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Nested PID namespaces: the host namespace sees the container's first process as 28615; inside, it is PID 1 and its next child is PID 2. The container cannot see the host's processes.">
+<g transform="translate(20,14)">
+<rect class="b" x="0" y="0" width="640" height="200" rx="10"/><text class="h" x="16" y="24">host PID namespace</text>
+<rect class="b" x="16" y="44" width="150" height="40" rx="6"/><text class="m" x="28" y="69">1  systemd</text>
+<rect class="b" x="16" y="92" width="150" height="40" rx="6"/><text class="m" x="28" y="117">...  others</text>
+<rect class="b" x="16" y="140" width="150" height="40" rx="6"/><text class="m" x="28" y="165">28614  mini</text>
+<rect class="cu" x="230" y="44" width="394" height="140" rx="10"/><text class="h" x="246" y="68">container PID namespace</text>
+<rect class="b" x="246" y="84" width="362" height="40" rx="6"/><text class="m" x="258" y="109">host: 28615   inside: 1  (init)</text>
+<rect class="b" x="246" y="132" width="362" height="40" rx="6"/><text class="m" x="258" y="157">host: any free  inside: 2  (its child)</text>
+<path class="ln" d="M166 160h64"/>
+</g></svg><figcaption>A process has one PID in each namespace it's visible from. Visibility goes downward only: the host sees in, the container can't see out.</figcaption></figure>
+<p>PID namespaces nest, and a process has a PID at every level it is visible from. The first process in a new PID namespace becomes its <strong>init</strong> and takes on init's duties:</p>
+<ul>
+<li>Orphaned processes in the namespace are re-parented to it, and it must <code>wait()</code> for them or they stay as zombies.</li>
+<li>The kernel doesn't deliver signals to it from inside the namespace unless it has installed a handler. So <code>kill -TERM 1</code> inside a container does nothing to a program that never expected to be PID 1.</li>
+<li>When it exits, the kernel kills every other process in the namespace with <code>SIGKILL</code>.</li>
+</ul>
+<p>That's why containers often run a tiny init such as <code>tini</code> or <code>dumb-init</code> (Docker's <code>--init</code>): a normal application makes a poor PID 1.</p>
+
+<h2 id="user-namespaces-root-without-root">User namespaces: root without root</h2>
+<p>A user namespace maps user IDs inside to user IDs outside. A process can be uid 0, with a full set of capabilities, inside its user namespace, while it is an unprivileged user to the rest of the system. Here's the unprivileged user <code>nobody</code> creating one:</p>
+<pre><code class="language-text">before: uid=65534(nobody) gid=65534(nogroup) groups=65534(nogroup)
+inside: uid=0(root) gid=0(root) groups=0(root)
+uid_map: 0 65534 1
+touch: cannot touch '/etc/x': Permission denied</code></pre>
+<p>The map line <code>0 65534 1</code> reads "inside ID 0 is outside ID 65534, for a range of 1". The process is root inside, but <code>/etc</code> belongs to the real root of the parent namespace, so the write is refused. Its capabilities apply only to resources <em>owned by</em> its own user namespace: namespaces it created, mounts it made, its own hostname. That's what lets rootless Podman and unprivileged builds create all the other namespaces without being real root. It's also why user namespaces have been a steady source of kernel bugs: they expose code paths that used to be reachable only by root to every user, and some distributions restrict them.</p>
+
+<h2 id="from-namespaces-to-a-real-container">From namespaces to a real container</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Pieces of a container: namespaces for isolation of views, cgroups for resource limits, a root filesystem via pivot_root, capabilities dropped, seccomp filtering syscalls, and LSM profiles such as AppArmor or SELinux.">
+<g transform="translate(20,14)">
+<rect class="cu" x="0" y="0" width="200" height="80" rx="8"/><text class="h" x="14" y="26">namespaces</text><text class="s" x="14" y="48">what it can see</text>
+<rect class="sg" x="220" y="0" width="200" height="80" rx="8"/><text class="h" x="234" y="26">cgroups</text><text class="s" x="234" y="48">how much it can use</text>
+<rect class="b" x="440" y="0" width="200" height="80" rx="8"/><text class="h" x="454" y="26">root filesystem</text><text class="s" x="454" y="48">image + pivot_root()</text>
+<rect class="b" x="0" y="100" width="200" height="80" rx="8"/><text class="h" x="14" y="126">capabilities</text><text class="s" x="14" y="148">drop most of root's powers</text>
+<rect class="wn" x="220" y="100" width="200" height="80" rx="8"/><text class="h" x="234" y="126">seccomp</text><text class="s" x="234" y="148">filter system calls</text>
+<rect class="b" x="440" y="100" width="200" height="80" rx="8"/><text class="h" x="454" y="126">LSM</text><text class="s" x="454" y="148">AppArmor / SELinux</text>
+</g></svg><figcaption>Namespaces are one of six layers. All of them use the same shared kernel.</figcaption></figure>
+<p>A runtime such as <code>runc</code> does what our program does, plus:</p>
+<ol>
+<li>Creates all the namespaces, including user and IPC, often with a user namespace mapping a range of IDs.</li>
+<li>Places the process in a <a href="cgroups-v1-v2-resource-control.html">cgroup</a> with memory, CPU and PID limits.</li>
+<li>Mounts the image's root filesystem (usually overlayfs) and switches to it with <code>pivot_root()</code>, so the host's files are gone from view, not just hidden.</li>
+<li>Connects the network namespace to the host, typically with a <code>veth</code> pair: one end inside as <code>eth0</code>, the other on a bridge outside.</li>
+<li>Drops capabilities, sets <code>no_new_privs</code>, installs a <a href="seccomp-bpf-syscall-filtering.html">seccomp filter</a> and an LSM profile, then <code>execve()</code>s the application.</li>
+</ol>
+
+<h2 id="the-catch-one-kernel">The catch: one kernel</h2>
+<p>Every container on a host shares one kernel. A namespace changes what a system call answers, not who answers it. A kernel bug reachable from inside a container is a bug for the whole machine, and so is anything not namespaced: the kernel's own memory, the module list, the system clock (the time namespace only offsets two clocks), most of <code>/sys</code> and devices. That's why multi-tenant platforms run containers inside lightweight VMs (Kata Containers, Firecracker) or under a user-space kernel (gVisor) when the tenants don't trust each other.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A container is an ordinary process whose namespace pointers lead to private views of PIDs, hostname, mounts, network, IPC, users, cgroups and time. <code>clone()</code> with <code>CLONE_NEW*</code> flags creates them, <code>unshare()</code> moves into new ones, and <code>setns()</code> joins existing ones. In our 50-line container the child was PID 1 with parent 0, renamed its host to <code>box</code> without affecting the host, and saw only <code>lo</code>, but only after remounting <code>/sys</code>, because old mounts keep the view they were made with. Add cgroups, <code>pivot_root</code>, dropped capabilities and seccomp, and you have what Docker builds. It's all one shared kernel underneath.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="ftrace-trace-events.html"><small>Previous in Linux systems</small><span>ftrace and Trace Events: Watching the Linux Kernel Work</span></a><a class="pn next" href="page-faults-copy-on-write.html"><small>Next in Linux systems</small><span>Page Faults and Copy-on-Write: What fork() Really Copies</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

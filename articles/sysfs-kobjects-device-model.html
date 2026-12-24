@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sysfs and the Linux Device Model: kobjects, Buses, Drivers and uevents | LowLevel Labs</title>
+<meta name="description" content="How the kernel represents hardware as a tree of objects and shows it in /sys: kobjects, ksets and reference counts, devices, buses, drivers and classes, why /sys/block/vda is a symlink into /sys/devices, attributes as one-value files, MODALIAS and automatic module loading, and uevents that tell udev a device appeared. Walked through on a real virtio disk and network card, with a driver attribute example.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/sysfs-kobjects-device-model.html">
+<meta property="og:title" content="sysfs and the Linux Device Model: kobjects, Buses, Drivers and uevents"><meta property="og:description" content="How the kernel represents hardware as a tree of objects and shows it in /sys: kobjects, ksets and reference counts, devices, buses, drivers and classes, why /sys/block/vda is a symlink into /sys/devices, attributes as one-value files, MODALIAS and automatic module loading, and uevents that tell udev a device appeared. Walked through on a real virtio disk and network card, with a driver attribute example.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/sysfs-kobjects-device-model.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/sysfs-kobjects-device-model.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/sysfs-kobjects-device-model.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "sysfs and the Linux Device Model: kobjects, Buses, Drivers and uevents", "description": "How the kernel represents hardware as a tree of objects and shows it in /sys: kobjects, ksets and reference counts, devices, buses, drivers and classes, why /sys/block/vda is a symlink into /sys/devices, attributes as one-value files, MODALIAS and automatic module loading, and uevents that tell udev a device appeared. Walked through on a real virtio disk and network card, with a driver attribute example.", "datePublished": "2026-12-24", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/drivers.html">Linux device drivers</a></div>
+<h1>sysfs and the Linux Device Model: kobjects, Buses, Drivers and uevents</h1>
+<p class="lede">Plug in a USB stick and, within a second, a driver is loaded, /dev/sdb appears with the right permissions, and your desktop offers to open it. No program polled for it. The kernel built an object for the new device, published it in /sys, and announced it with a uevent. This article follows that chain on a real virtual machine, from a PCI address to the disk you use.</p>
+<div class="byline"><span>13 min read</span><span>24 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/sysfs-kobjects-device-model.png" width="1600" height="840" alt="Cover diagram: sysfs and the Linux Device Model: kobjects, Buses, Drivers and uevents" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#one-tree-of-objects">One tree of objects</a></li><li><a href="#following-a-real-disk">Following a real disk</a></li><li><a href="#buses-devices-drivers-and-classes">Buses, devices, drivers and classes</a></li><li><a href="#kobjects-underneath">kobjects underneath</a></li><li><a href="#attributes-one-value-per-file">Attributes: one value per file</a></li><li><a href="#uevents-and-modalias-how-drivers-load-themselves">uevents and MODALIAS: how drivers load themselves</a></li><li><a href="#exploring-on-your-own-system">Exploring on your own system</a></li></ol></aside>
+<article class="prose">
+<h2 id="one-tree-of-objects">One tree of objects</h2>
+<p>Every device the kernel knows about, every driver and every bus is an object in one big hierarchy: the <strong>device model</strong>. sysfs, mounted at <code>/sys</code>, is that hierarchy turned into directories and files. It's not a configuration store and nothing in it is saved on disk; every directory is a live kernel object and every file reads or writes a value inside one.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 310" role="img" aria-label="The device model: /sys/devices holds the real tree by physical connection: PCI root, PCI device 0000:00:02.0, virtio1, block vda. /sys/bus/virtio lists devices and drivers, with virtio_blk bound to virtio1. /sys/class/block and /sys/block contain symlinks to vda in the devices tree. Links point back and forth: device to driver and subsystem.">
+<g transform="translate(20,10)">
+<rect class="cu" x="0" y="0" width="330" height="200" rx="10"/><text class="h" x="14" y="24">/sys/devices: the real tree</text>
+<text class="m" x="14" y="54">pci0000:00/</text><text class="m" x="34" y="78">0000:00:02.0/</text><text class="s" x="160" y="78">PCI device</text>
+<text class="m" x="54" y="102">virtio1/</text><text class="s" x="160" y="102">virtio device</text>
+<text class="m" x="74" y="126">block/vda/</text><text class="s" x="180" y="126">the disk</text>
+<text class="m" x="34" y="156">0000:00:08.0/virtio7/</text><text class="m" x="54" y="180">net/eth0/</text>
+<rect class="b" x="380" y="0" width="260" height="96" rx="10"/><text class="h" x="394" y="24">/sys/bus/virtio</text><text class="m" x="394" y="50">devices/virtio1 →</text><text class="m" x="394" y="72">drivers/virtio_blk/</text>
+<rect class="b" x="380" y="112" width="260" height="88" rx="10"/><text class="h" x="394" y="136">/sys/class, /sys/block</text><text class="m" x="394" y="160">block/vda →</text><text class="m" x="394" y="182">net/eth0 →</text>
+<path class="lc dash" d="M380 46h-50M380 156h-50M380 178h-50"/>
+<text class="s" x="0" y="232">Each device appears once, under /sys/devices, where it sits physically. Everything else (by bus,</text>
+<text class="s" x="0" y="252">by class, /sys/block, /sys/dev/block/254:0) is a symlink into that tree. Inside each device:</text>
+<text class="s" x="0" y="272">driver → its driver, subsystem → its bus or class, and attribute files.</text>
+</g></svg><figcaption>One real tree arranged by physical connection, and several indexes made of symlinks.</figcaption></figure>
+
+<h2 id="following-a-real-disk">Following a real disk</h2>
+<p>The VM's root disk is <code>vda</code>. <code>/sys/block/vda</code> looks like a directory, but it's a symlink into the real tree:</p>
+<pre><code class="language-text">$ readlink -f /sys/block/vda
+/sys/devices/pci0000:00/0000:00:02.0/virtio1/block/vda
+$ cat /sys/block/vda/dev
+254:0</code></pre>
+<p>Read the path from left to right and you have the hardware topology: PCI host bridge <code>pci0000:00</code>, the device in slot 2 (<code>0000:00:02.0</code>), the virtio device on it (<code>virtio1</code>), and the block device it provides. <code>254:0</code> is the major and minor number that <code>/dev/vda</code> carries. The parent device's links show its bus and driver:</p>
+<pre><code class="language-text">$ ls -l /sys/block/vda/device/ | grep -E "driver|subsystem"
+lrwxrwxrwx 1 root root 0 Dec 24 17:58 driver -&gt; ../../../../bus/virtio/drivers/virtio_blk
+lrwxrwxrwx 1 root root 0 Dec 24 17:58 subsystem -&gt; ../../../../bus/virtio
+$ cat /sys/block/vda/device/uevent
+DRIVER=virtio_blk
+MODALIAS=virtio:d00000002v00001AF4
+$ ls /sys/bus/virtio/drivers/virtio_blk/
+uevent  virtio1  virtio2  virtio3  virtio4  virtio5  virtio6</code></pre>
+<p>One level up, the PCI device itself:</p>
+<pre><code class="language-text">$ P=/sys/devices/pci0000:00/0000:00:02.0
+$ cat $P/vendor $P/device
+0x1af4
+0x1042
+$ basename $(readlink $P/driver)
+virtio-pci</code></pre>
+<p>So there are two drivers stacked on one piece of virtual hardware. <code>virtio-pci</code> drives the PCI device with vendor 0x1af4 (Red Hat, the virtio vendor ID) and device 0x1042 (virtio type 2, a block device). It creates a virtio device, <code>virtio1</code>, on the virtio bus. <code>virtio_blk</code> drives <em>that</em>, and registers the disk. The same <code>virtio_blk</code> driver is bound to six devices: <code>vda</code> to <code>vdf</code>. The network card follows the same pattern:</p>
+<pre><code class="language-text">$ readlink -f /sys/class/net/eth0
+/sys/devices/pci0000:00/0000:00:08.0/virtio7/net/eth0
+$ cat /sys/class/net/eth0/{address,mtu,operstate}
+02:fc:00:00:00:01
+1400
+up</code></pre>
+<h2 id="buses-devices-drivers-and-classes">Buses, devices, drivers and classes</h2>
+<table>
+<thead><tr><th>Concept</th><th>Kernel type</th><th>In /sys</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>Bus</td><td><code>struct bus_type</code></td><td><code>/sys/bus/&lt;bus&gt;/</code></td><td>pci, usb, i2c, spi, platform, virtio</td></tr>
+<tr><td>Device</td><td><code>struct device</code></td><td>a directory under <code>/sys/devices/</code></td><td><code>0000:00:02.0</code>, <code>virtio1</code></td></tr>
+<tr><td>Driver</td><td><code>struct device_driver</code></td><td><code>/sys/bus/&lt;bus&gt;/drivers/&lt;name&gt;/</code></td><td><code>virtio_blk</code>, <code>virtio-pci</code></td></tr>
+<tr><td>Class</td><td><code>struct class</code></td><td><code>/sys/class/&lt;class&gt;/</code></td><td>block, net, tty, input: grouped by function, not by connection</td></tr>
+</tbody>
+</table>
+<p>The bus is the matchmaker. When a device is added, the bus compares it with every driver registered on that bus (by PCI IDs, USB IDs, a device-tree <code>compatible</code> string; see <a href="device-tree-driver-binding.html">device tree binding</a>), and when a driver is registered it's compared with every device without a driver. On a match, the bus calls the driver's <code>probe()</code> (see <a href="linux-driver-probe.html">driver probe</a>). You can trigger this by hand: writing a device name to a driver's <code>unbind</code> file detaches it, and writing it to <code>bind</code> attaches it again. That's how VFIO takes a PCI device away from its normal driver to pass it to a VM.</p>
+
+<h2 id="kobjects-underneath">kobjects underneath</h2>
+<p>Every directory in sysfs corresponds to a <strong><code>struct kobject</code></strong> embedded in some bigger structure (<code>struct device</code> contains one). A kobject provides three things:</p>
+<ul>
+<li><strong>A name and a parent</strong>, which become the directory and its position in the tree.</li>
+<li><strong>A reference count</strong> (<code>kobject_get()</code>/<code>kobject_put()</code>). When it drops to zero, the <code>release()</code> function from its <code>kobj_type</code> frees the containing structure. This is why you must never free a <code>struct device</code> directly: an open sysfs file or a hot-unplug in progress may still hold a reference.</li>
+<li><strong>Attributes</strong>, which become files, and <strong>uevents</strong>, announcements to user space.</li>
+</ul>
+<p>A <strong>kset</strong> is a collection of kobjects (all devices on a bus, all drivers) and is itself a kobject, so it's a directory too. Drivers rarely touch kobjects directly; they work with devices, and the driver core manages the kobjects.</p>
+
+<h2 id="attributes-one-value-per-file">Attributes: one value per file</h2>
+<p>sysfs has a firm rule: one value per file, in text. A driver exposes a value by defining a <code>show</code> function (and optionally <code>store</code>):</p>
+<pre><code class="language-c">/* example: a read-write "threshold" attribute on a device (not built on this VM) */
+static ssize_t threshold_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct my_priv *p = dev_get_drvdata(dev);
+    return sysfs_emit(buf, "%u\n", READ_ONCE(p-&gt;threshold));
+}
+
+static ssize_t threshold_store(struct device *dev, struct device_attribute *attr,
+                               const char *buf, size_t count)
+{
+    struct my_priv *p = dev_get_drvdata(dev);
+    unsigned int val;
+    int ret = kstrtouint(buf, 0, &amp;val);      /* parse and validate user input */
+    if (ret)
+        return ret;
+    if (val &gt; 1000)
+        return -EINVAL;
+    WRITE_ONCE(p-&gt;threshold, val);
+    return count;
+}
+static DEVICE_ATTR_RW(threshold);            /* mode 0644, ties threshold_show/_store together */
+
+static struct attribute *my_attrs[] = { &amp;dev_attr_threshold.attr, NULL };
+ATTRIBUTE_GROUPS(my);                        /* defines my_groups */
+
+/* in the driver: .driver = { .name = "mydev", .dev_groups = my_groups } */</code></pre>
+<p>Registering the attributes through <code>dev_groups</code> makes the driver core create the files before announcing the device, so udev never sees a device without them. <code>sysfs_emit()</code> knows the buffer is one page and refuses to overrun it. For anything that isn't a single value (a stream, a structure, a command), use a character device with <code>read</code>/<code>ioctl</code> (see <a href="ioctl-abi-design.html">ioctl design</a>), debugfs for debugging, or <a href="netlink-sockets.html">netlink</a>.</p>
+
+<h2 id="uevents-and-modalias-how-drivers-load-themselves">uevents and MODALIAS: how drivers load themselves</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Hotplug sequence: the bus finds a new device, the kernel creates its kobject and sysfs directory and sends an add uevent over netlink with MODALIAS. udev receives it, runs modprobe with the modalias, which loads the matching module from modules.alias; the driver registers, the bus matches and probes, the driver creates the disk, which sends another add uevent; udev creates /dev/vda with permissions and symlinks.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="200" height="56" rx="8"/><text class="h" x="14" y="22">bus finds a device</text><text class="s" x="14" y="42">kobject + /sys directory</text>
+<rect class="cu" x="230" y="0" width="190" height="56" rx="8"/><text class="h" x="244" y="22">uevent "add"</text><text class="s" x="244" y="42">MODALIAS=virtio:d...</text>
+<rect class="sg" x="450" y="0" width="190" height="56" rx="8"/><text class="h" x="464" y="22">udev</text><text class="s" x="464" y="42">modprobe $MODALIAS</text>
+<rect class="b" x="450" y="86" width="190" height="56" rx="8"/><text class="h" x="464" y="108">module loads</text><text class="s" x="464" y="128">driver registers</text>
+<rect class="b" x="230" y="86" width="190" height="56" rx="8"/><text class="h" x="244" y="108">bus matches,</text><text class="s" x="244" y="128">probe() → disk vda</text>
+<rect class="cu" x="0" y="86" width="200" height="56" rx="8"/><text class="h" x="14" y="108">uevent "add" (block)</text><text class="s" x="14" y="128">DEVNAME=vda</text>
+<rect class="sg" x="0" y="172" width="640" height="44" rx="8"/><text class="h" x="14" y="199">udev: create /dev/vda, set owner and mode, add /dev/disk/by-id/... symlinks, run rules</text>
+<path class="ln" d="M200 28h30M420 28h30M545 56v30M450 114h-30M230 114h-30M100 142v30"/>
+</g></svg><figcaption>Two uevents per new disk: one makes the driver load, the next makes the device node appear.</figcaption></figure>
+<p>When a device is added or removed, the kernel sends a <strong>uevent</strong>: a set of <code>KEY=value</code> strings broadcast on a <a href="netlink-sockets.html">netlink</a> socket, which is what udev (or mdev on small systems) listens to. The key that makes autoloading work is <code>MODALIAS</code>. Each driver module declares the IDs it supports (<code>MODULE_DEVICE_TABLE</code>), and at install time <code>depmod</code> turns them into wildcard patterns in <code>modules.alias</code>. On a new device, udev runs <code>modprobe</code> with the device's modalias; the pattern that matches names the module to load (see <a href="linux-kernel-modules-loading.html">loading modules</a>).</p>
+<p>You can make the kernel resend a device's uevent by writing to its <code>uevent</code> file. Listening with a small netlink program (from the <a href="netlink-sockets.html">netlink article</a>) while running <code>echo change &gt; /sys/block/vda/uevent</code> printed:</p>
+<pre><code class="language-text">event (224 bytes):
+  change@/devices/pci0000:00/0000:00:02.0/virtio1/block/vda
+  ACTION=change
+  DEVPATH=/devices/pci0000:00/0000:00:02.0/virtio1/block/vda
+  SUBSYSTEM=block
+  SYNTH_UUID=0
+  MAJOR=254
+  MINOR=0
+  DEVNAME=vda
+  DEVTYPE=disk
+  DISKSEQ=9
+  SEQNUM=791</code></pre>
+<p>Everything udev needs is there: what happened, the sysfs path, the subsystem, the device numbers and the name for the node in <code>/dev</code>. <code>SYNTH_UUID</code> marks it as a synthetic event we requested, and <code>SEQNUM</code> orders all events since boot. <code>udevadm trigger</code> uses exactly this mechanism to replay "add" events for devices that existed before udev started. (<code>udevadm</code> itself wasn't installed on this VM, so we listened directly.)</p>
+
+<h2 id="exploring-on-your-own-system">Exploring on your own system</h2>
+<pre><code class="language-bash">ls /sys/bus/                         # every bus type
+ls /sys/class/                       # devices grouped by function
+ls -l /sys/class/net/                # which hardware each interface is
+cat /sys/bus/pci/devices/*/uevent    # PCI IDs and modaliases
+udevadm info -a /sys/class/net/eth0  # attributes up the parent chain (where installed)
+udevadm monitor --kernel --property  # watch uevents live (where installed)</code></pre>
+<div class="key"><strong>Key takeaway</strong>
+<p>The device model is one tree of kobjects, with buses that match devices to drivers and classes that group devices by function, and sysfs shows it as directories and files. Every device lives once under <code>/sys/devices</code> by physical connection; <code>/sys/block</code>, <code>/sys/class</code> and <code>/sys/bus</code> are symlinks into it. On our VM, <code>vda</code> sat under PCI device <code>0000:00:02.0</code> (0x1af4:0x1042, driven by virtio-pci) and virtio device <code>virtio1</code> (driven by virtio_blk). Drivers expose single values as attributes, and uevents carrying <code>MODALIAS</code> and <code>DEVNAME</code> are how drivers load and <code>/dev</code> nodes appear without anything polling.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="block-layer-blk-mq-io-schedulers.html"><small>Previous in Linux device drivers</small><span>The Linux Block Layer: bios, blk-mq and I/O Schedulers</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

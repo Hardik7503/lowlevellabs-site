@@ -1,0 +1,193 @@
+<!--meta
+title: Netlink Sockets: How User Space Talks to the Kernel's Networking and Devices
+description: Netlink is the socket-based interface behind ip, iw, udev, ss and ethtool. Why it replaced ioctl for networking, socket families, the nlmsghdr header and TLV attributes, request/dump/multicast patterns, generic netlink families such as nl80211, and two small C programs: one lists network interfaces with RTM_GETLINK like ip link does, the other receives the kernel's device events like udev. With real output and an strace of the exchange.
+topic: linux
+date: 2026-12-24
+read: 13 min read
+order: 135
+lede: When you type ip link, no file is read and no ioctl is called. The ip command opens a socket to the kernel, sends a 32-byte request, and reads back a batch of messages describing every interface. The same kind of socket tells udev a disk appeared and tells your Wi-Fi manager a scan finished. That socket is netlink, and it's how most modern kernel subsystems talk to user space.
+-->
+<h2>Why a socket?</h2>
+<p>The older ways for user space to talk to a driver or subsystem have limits:</p>
+<ul>
+<li><strong><code>ioctl()</code></strong> is a function call through a file descriptor: one request, one reply, with a fixed binary structure that can't grow without breaking old programs (see <a href="ioctl-abi-design.html">ioctl ABI design</a>). And the kernel can't use it to tell you something happened.</li>
+<li><strong>sysfs and procfs</strong> hold one value per file (see <a href="sysfs-kobjects-device-model.html">sysfs</a>). Reading the full state of 500 network routes that way is slow, and changing several values at once isn't atomic.</li>
+</ul>
+<p>Netlink is a datagram socket family (<code>AF_NETLINK</code>) whose other end is the kernel. It supports requests and replies, bulk "dump" replies too large for one message, extensible messages made of typed attributes, and <strong>multicast groups</strong> the kernel can send notifications to at any time. Many processes can listen at once.</p>
+
+<figure class="fig"><svg class="dg" viewBox="0 0 680 266" role="img" aria-label="Netlink: user-space programs such as ip, udev, iw and ss open AF_NETLINK sockets of different protocols. Requests go to the kernel and replies come back unicast; notifications are multicast to every socket subscribed to a group. In the kernel, rtnetlink, the kobject uevent sender, and generic netlink families such as nl80211 and devlink handle them.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="140" height="44" rx="8"/><text class="m" x="14" y="27">ip</text>
+<rect class="b" x="166" y="0" width="140" height="44" rx="8"/><text class="m" x="180" y="27">udevd</text>
+<rect class="b" x="333" y="0" width="140" height="44" rx="8"/><text class="m" x="347" y="27">iw / wpa_supp.</text>
+<rect class="b" x="500" y="0" width="140" height="44" rx="8"/><text class="m" x="514" y="27">ss</text>
+<rect class="ink" x="0" y="88" width="640" height="40" rx="8"/><text class="h" x="16" y="113">AF_NETLINK sockets</text><text class="s" x="190" y="113">request → unicast reply;  events → multicast to subscribed groups</text>
+<path class="ln" d="M70 44v44M236 44v44M403 44v44M570 44v44"/>
+<rect class="cu" x="0" y="170" width="140" height="56" rx="8"/><text class="h" x="14" y="194">NETLINK_ROUTE</text><text class="s" x="14" y="214">links, addrs, routes</text>
+<rect class="cu" x="166" y="170" width="140" height="56" rx="8"/><text class="h" x="180" y="194">KOBJECT_UEVENT</text><text class="s" x="180" y="214">device add/remove</text>
+<rect class="cu" x="333" y="170" width="140" height="56" rx="8"/><text class="h" x="347" y="194">GENERIC</text><text class="s" x="347" y="214">nl80211, devlink, ...</text>
+<rect class="cu" x="500" y="170" width="140" height="56" rx="8"/><text class="h" x="514" y="194">SOCK_DIAG</text><text class="s" x="514" y="214">socket listings</text>
+<path class="ln" d="M70 128v42M236 128v42M403 128v42M570 128v42"/>
+<text class="s" x="0" y="244">kernel</text>
+</g></svg><figcaption>Each netlink protocol is a separate kernel service. Programs talk to the one they need.</figcaption></figure>
+
+<h2>Netlink protocols</h2>
+<p>The third argument to <code>socket(AF_NETLINK, type, protocol)</code> picks which kernel service you're talking to:</p>
+<table>
+<thead><tr><th>Protocol</th><th>Used for</th><th>User-space tools</th></tr></thead>
+<tbody>
+<tr><td><code>NETLINK_ROUTE</code></td><td>Interfaces, addresses, routes, neighbours, qdiscs ("rtnetlink")</td><td><code>ip</code>, <code>tc</code>, NetworkManager, systemd-networkd</td></tr>
+<tr><td><code>NETLINK_KOBJECT_UEVENT</code></td><td>Device hotplug events</td><td>udev, mdev</td></tr>
+<tr><td><code>NETLINK_GENERIC</code></td><td>A multiplexer for named families: nl80211 (Wi-Fi), devlink, ethtool, taskstats, team, wireguard ...</td><td><code>iw</code>, <code>wpa_supplicant</code>, <code>ethtool</code>, <code>devlink</code></td></tr>
+<tr><td><code>NETLINK_SOCK_DIAG</code></td><td>Listing sockets with their state</td><td><code>ss</code></td></tr>
+<tr><td><code>NETLINK_NETFILTER</code></td><td>nftables, conntrack</td><td><code>nft</code>, <code>conntrack</code></td></tr>
+<tr><td><code>NETLINK_AUDIT</code></td><td>The audit subsystem</td><td><code>auditd</code></td></tr>
+</tbody>
+</table>
+
+<h2>The message format</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="A netlink message: a 16-byte nlmsghdr with length, type, flags, sequence number and port ID; then a family-specific header such as the 16-byte ifinfomsg; then a list of attributes, each with a 2-byte length, a 2-byte type and a value padded to 4 bytes, for example IFLA_IFNAME eth0 and IFLA_MTU 1400. Attributes can nest.">
+<g transform="translate(20,14)">
+<rect class="ink" x="0" y="0" width="210" height="96" rx="8"/><text class="h" x="12" y="22">nlmsghdr (16 B)</text><text class="m s" x="12" y="44">len  type  flags</text><text class="m s" x="12" y="62">seq  pid</text><text class="s" x="12" y="84">RTM_NEWLINK, NLM_F_MULTI</text>
+<rect class="cu" x="220" y="0" width="170" height="96" rx="8"/><text class="h" x="232" y="22">ifinfomsg (16 B)</text><text class="m s" x="232" y="44">family  type</text><text class="m s" x="232" y="62">index  flags</text><text class="s" x="232" y="84">fixed, per message type</text>
+<rect class="sg" x="400" y="0" width="240" height="96" rx="8"/><text class="h" x="412" y="22">attributes (TLV)</text><text class="m s" x="412" y="44">[len|IFLA_IFNAME|"eth0\0"]</text><text class="m s" x="412" y="62">[len|IFLA_MTU|1400]</text><text class="s" x="412" y="84">... each padded to 4 bytes</text>
+<text class="s" x="0" y="130">New kernel versions add attributes; old programs skip types they don't know. That's how netlink</text>
+<text class="s" x="0" y="150">messages grow without breaking anyone, which a fixed ioctl structure can't do. Attributes can</text>
+<text class="s" x="0" y="170">nest (a list inside an attribute), and many messages can be packed into one datagram.</text>
+</g></svg><figcaption>Header, fixed family header, then type-length-value attributes.</figcaption></figure>
+<p>Every message starts with <code>struct nlmsghdr</code>: total length, message type, flags, a sequence number to match replies to requests, and a port ID. The flags matter:</p>
+<ul>
+<li><code>NLM_F_REQUEST</code> marks a request to the kernel.</li>
+<li><code>NLM_F_DUMP</code> asks for "all of them": the reply is a series of messages, possibly across several <code>recv()</code> calls, ended by a message of type <code>NLMSG_DONE</code>.</li>
+<li><code>NLM_F_ACK</code> asks for an acknowledgement: an <code>NLMSG_ERROR</code> message whose error code is 0 on success. Errors come back the same way, as a negative errno, often with an extended-ACK text message explaining what was wrong.</li>
+<li><code>NLM_F_CREATE</code>, <code>NLM_F_EXCL</code>, <code>NLM_F_REPLACE</code> control "new" requests, like file open flags.</li>
+</ul>
+
+<h2>Example 1: list interfaces like <code>ip link</code></h2>
+```c
+/* links.c: list network interfaces by asking the kernel over rtnetlink (what `ip link` does).
+   gcc -O2 links.c -o links */
+#include <linux/if.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (s < 0) { perror("socket"); return 1; }
+
+    struct { struct nlmsghdr nh; struct ifinfomsg ifi; } req = {
+        .nh  = { .nlmsg_len = sizeof req, .nlmsg_type = RTM_GETLINK,
+                 .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 1 },
+        .ifi = { .ifi_family = AF_UNSPEC },
+    };
+    if (send(s, &req, sizeof req, 0) < 0) { perror("send"); return 1; }
+
+    char buf[32768]; int done = 0, msgs = 0;
+    while (!done) {
+        ssize_t n = recv(s, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        for (struct nlmsghdr *nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, n); nh = NLMSG_NEXT(nh, n)) {
+            if (nh->nlmsg_type == NLMSG_DONE) { done = 1; break; }
+            if (nh->nlmsg_type != RTM_NEWLINK) continue;
+            msgs++;
+            struct ifinfomsg *ifi = NLMSG_DATA(nh);
+            const char *name = "?"; unsigned mtu = 0;
+            int len = nh->nlmsg_len - NLMSG_LENGTH(sizeof *ifi);
+            for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len); a = RTA_NEXT(a, len)) {   /* TLV attributes */
+                if (a->rta_type == IFLA_IFNAME) name = RTA_DATA(a);
+                if (a->rta_type == IFLA_MTU)    mtu = *(unsigned *)RTA_DATA(a);
+            }
+            printf("  index %d  %-6s mtu %-5u %s%s\n", ifi->ifi_index, name, mtu,
+                   ifi->ifi_flags & IFF_UP ? "UP" : "DOWN", ifi->ifi_flags & IFF_LOOPBACK ? " LOOPBACK" : "");
+        }
+    }
+    printf("%d RTM_NEWLINK messages, then NLMSG_DONE\n", msgs);
+    return 0;
+}
+```
+<p>Real output, and the system calls it made:</p>
+```text
+  index 1  lo     mtu 65536 UP LOOPBACK
+  index 2  ifb0   mtu 1500  DOWN
+  index 3  ifb1   mtu 1500  DOWN
+  index 4  eth0   mtu 1400  UP
+4 RTM_NEWLINK messages, then NLMSG_DONE
+
+$ strace -e trace=socket,sendto,recvfrom ./links
+socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) = 3
+sendto(3, ..., 32, 0, NULL, 0) = 32
+recvfrom(3, ..., 32768, 0, NULL, NULL) = 3260
+recvfrom(3, ..., 32768, 0, NULL, NULL) = 20
+```
+<ul>
+<li>The request is 32 bytes: a 16-byte <code>nlmsghdr</code> and a 16-byte <code>ifinfomsg</code>. It's a <code>RTM_GETLINK</code> with <code>NLM_F_DUMP</code>: "every link".</li>
+<li>The first <code>recv</code> returned 3260 bytes holding four <code>RTM_NEWLINK</code> messages, about 800 bytes each, because each carries dozens of attributes (statistics, queue counts, addresses). We read just two.</li>
+<li>The second returned 20 bytes: a 16-byte header of type <code>NLMSG_DONE</code> plus a 4-byte status.</li>
+</ul>
+<p>The replies use the same message type as notifications (<code>RTM_NEWLINK</code>), so one parser handles both. A program that subscribes to the <code>RTNLGRP_LINK</code> multicast group gets an <code>RTM_NEWLINK</code> whenever an interface changes and <code>RTM_DELLINK</code> when one disappears. That's how <code>ip monitor</code> works, and how NetworkManager notices a cable being plugged in without polling.</p>
+
+<h2>Example 2: receive device events like udev</h2>
+<p>The kernel broadcasts every device uevent (see <a href="sysfs-kobjects-device-model.html">sysfs and the device model</a>) to multicast group 1 of <code>NETLINK_KOBJECT_UEVENT</code>. The format is different here: not TLV attributes, just NUL-separated <code>KEY=value</code> strings.</p>
+```c
+/* uevent.c: receive the kernel's device events (what udev listens to) over netlink.
+   gcc -O2 uevent.c -o uevent && sudo ./uevent */
+#include <linux/netlink.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void)
+{
+    int s = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl a = { .nl_family = AF_NETLINK, .nl_pid = getpid(), .nl_groups = 1 };  /* group 1: kernel events */
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) < 0) { perror("netlink"); return 1; }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char buf[4096];
+    for (int ev = 0; ev < 1; ev++) {
+        ssize_t n = recv(s, buf, sizeof buf - 1, 0);
+        if (n <= 0) break;
+        buf[n] = 0;
+        printf("event (%zd bytes):\n", n);
+        for (char *p = buf; p < buf + n; p += strlen(p) + 1)    /* NUL-separated KEY=value strings */
+            printf("  %s\n", p);
+    }
+    return 0;
+}
+```
+<p>With it running, <code>echo change &gt; /sys/block/vda/uevent</code> in another shell produced:</p>
+```text
+event (224 bytes):
+  change@/devices/pci0000:00/0000:00:02.0/virtio1/block/vda
+  ACTION=change
+  DEVPATH=/devices/pci0000:00/0000:00:02.0/virtio1/block/vda
+  SUBSYSTEM=block
+  SYNTH_UUID=0
+  MAJOR=254
+  MINOR=0
+  DEVNAME=vda
+  DEVTYPE=disk
+  DISKSEQ=9
+  SEQNUM=791
+```
+<p>udev listens on exactly this socket, applies its rules, creates device nodes, and then re-broadcasts its own enriched version of the event on group 2, which is what <code>libudev</code> applications receive. Group 1 is raw kernel events; programs other than udev should normally use group 2 so they don't race ahead of udev's processing.</p>
+
+<h2>Generic netlink</h2>
+<p>There are only 32 netlink protocol numbers, so new subsystems don't get their own. They register a named family on <code>NETLINK_GENERIC</code> instead. A program first asks the "nlctrl" controller to resolve the name ("nl80211", "devlink", "ethtool") to a numeric family ID, then sends messages of that type, each with a small <code>genlmsghdr</code> holding a command number. The kernel side declares its commands, attribute types and validation policy, and the core rejects malformed attributes before the subsystem sees them. The YAML specs under <code>Documentation/netlink/specs</code> describe many families in a machine-readable way, and a generic Python client in the kernel tree (<code>tools/net/ynl</code>) can talk to them.</p>
+
+<h2>Using it in practice</h2>
+<ul>
+<li>Use a library rather than raw structures: <strong>libmnl</strong> (minimal, used by iproute2's newer code and nftables) or <strong>libnl</strong> (higher level, with route and genl helpers). Both handle alignment, attribute nesting and multi-part replies.</li>
+<li>Always check for <code>NLMSG_ERROR</code>, and request <code>NLM_F_ACK</code> for changes so you know they succeeded.</li>
+<li>Multicast listeners can fall behind. If the socket buffer fills, <code>recv()</code> fails with <code>ENOBUFS</code>: events were lost, so re-dump the full state and continue.</li>
+<li>Netlink sockets respect network namespaces: a process in a <a href="linux-namespaces-containers.html">container</a> sees and changes only its own namespace's interfaces and routes.</li>
+<li>Most operations that change state need <code>CAP_NET_ADMIN</code>; reading usually doesn't.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Netlink is a socket family whose other end is the kernel. Messages are a 16-byte <code>nlmsghdr</code>, a fixed family header, and type-length-value attributes that let the format grow without breaking old programs. Requests get unicast replies (with <code>NLM_F_DUMP</code> for whole tables, ended by <code>NLMSG_DONE</code>), and the kernel multicasts notifications to anyone subscribed. Our <code>RTM_GETLINK</code> dump was a 32-byte request answered by 3260 bytes holding four interfaces, then a 20-byte <code>NLMSG_DONE</code>; a listener on <code>NETLINK_KOBJECT_UEVENT</code> group 1 received the same 224-byte device event udev does. <code>ip</code>, <code>udev</code>, <code>iw</code>, <code>ss</code> and <code>ethtool</code> are all built on it.</p></div>
