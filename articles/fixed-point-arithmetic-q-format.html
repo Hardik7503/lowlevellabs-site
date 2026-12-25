@@ -160,7 +160,7 @@ q15_t y = (q15_t)((acc + (1 &lt;&lt; 14)) &gt;&gt; 15);            /* one roundi
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Fixed point is integer math with a scale you track yourself: Q15 for values in [-1, 1), Q16.16 when you need range too. Add with saturation, multiply in a wider type, round by adding half an LSB before shifting, and accumulate wide. Measured here, rounding cut the multiply error from 1 to 0.5 LSB, and an 8-tap filter stayed within 0.8 LSB of double precision, using a single-cycle <code>SMLABB</code> per tap on a Cortex-M4.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="watchdog-timers-embedded-linux.html"><small>Previous in Embedded firmware</small><span>Watchdog Timers: Keeping Embedded Systems Alive</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="watchdog-timers-embedded-linux.html"><small>Previous in Embedded firmware</small><span>Watchdog Timers: Keeping Embedded Systems Alive</span></a><a class="pn next" href="bare-metal-uart-driver.html"><small>Next in Embedded firmware</small><span>A Bare-Metal UART Driver from the Register Map</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

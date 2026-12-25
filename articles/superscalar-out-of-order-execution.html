@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Superscalar and Out-of-Order Execution, Measured | LowLevel Labs</title>
+<meta name="description" content="How a modern core runs hundreds of instructions at once: the front end, register renaming, the scheduler, execution ports and in-order retirement through the reorder buffer. Measured with inline assembly on an Intel Xeon: a dependent add gives a 3.18 GHz clock, independent adds run 3.4 per cycle, imul has 3-cycle latency and 1-per-cycle throughput, an add-immediate chain runs at 0.19 cycles per add because the renamer folds it, and 16 independent cache misses deliver 14x the throughput of one.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/superscalar-out-of-order-execution.html">
+<meta property="og:title" content="Superscalar and Out-of-Order Execution, Measured"><meta property="og:description" content="How a modern core runs hundreds of instructions at once: the front end, register renaming, the scheduler, execution ports and in-order retirement through the reorder buffer. Measured with inline assembly on an Intel Xeon: a dependent add gives a 3.18 GHz clock, independent adds run 3.4 per cycle, imul has 3-cycle latency and 1-per-cycle throughput, an add-immediate chain runs at 0.19 cycles per add because the renamer folds it, and 16 independent cache misses deliver 14x the throughput of one.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/superscalar-out-of-order-execution.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/superscalar-out-of-order-execution.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/superscalar-out-of-order-execution.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Superscalar and Out-of-Order Execution, Measured", "description": "How a modern core runs hundreds of instructions at once: the front end, register renaming, the scheduler, execution ports and in-order retirement through the reorder buffer. Measured with inline assembly on an Intel Xeon: a dependent add gives a 3.18 GHz clock, independent adds run 3.4 per cycle, imul has 3-cycle latency and 1-per-cycle throughput, an add-immediate chain runs at 0.19 cycles per add because the renamer folds it, and 16 independent cache misses deliver 14x the throughput of one.", "datePublished": "2026-12-25", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/cpu.html">CPU internals</a></div>
+<h1>Superscalar and Out-of-Order Execution, Measured</h1>
+<p class="lede">Read a program and it looks like a list of steps done one after another. A modern CPU core doesn't work that way. It fetches far ahead, finds the instructions that don't depend on each other, and runs them at the same time, often hundreds in flight. In this article we measure that machinery directly, with a small assembly-language test program, and run into one result that looks impossible.</p>
+<div class="byline"><span>14 min read</span><span>25 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/superscalar-out-of-order-execution.png" width="1600" height="840" alt="Cover diagram: Superscalar and Out-of-Order Execution, Measured" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#from-in-order-to-out-of-order">From in-order to out-of-order</a></li><li><a href="#the-test-program">The test program</a></li><li><a href="#a-clock-made-of-additions">A clock made of additions</a></li><li><a href="#instruction-level-parallelism">Instruction-level parallelism</a></li><li><a href="#register-renaming">Register renaming</a></li><li><a href="#an-impossible-result-0-19-cycles-per-dependent-add">An impossible result: 0.19 cycles per dependent add</a></li><li><a href="#memory-level-parallelism">Memory-level parallelism</a></li><li><a href="#what-limits-the-window">What limits the window</a></li><li><a href="#writing-code-the-core-can-overlap">Writing code the core can overlap</a></li></ol></aside>
+<article class="prose">
+<h2 id="from-in-order-to-out-of-order">From in-order to out-of-order</h2>
+<p>A simple <a href="cpu-pipeline-hazards.html">pipeline</a> overlaps the stages of consecutive instructions, but executes them in program order. When one instruction waits, for example for a cache miss, everything behind it waits too. An <strong>out-of-order</strong> core lets later instructions that don't depend on the stalled one go ahead. A <strong>superscalar</strong> core also has several execution units, so it can start more than one instruction per cycle. Every desktop, server and phone application processor today is both.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="Out-of-order core: fetch and decode several instructions per cycle, rename architectural registers to physical registers and allocate reorder buffer entries, a scheduler holds instructions until their inputs are ready, several execution ports run ALU, multiply, load and store operations in parallel, and instructions retire in program order from the reorder buffer.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="120" height="70" rx="8"/><text class="h" x="12" y="26">fetch +</text><text class="h" x="12" y="46">decode</text><text class="s" x="12" y="62">~6 / cycle</text>
+<rect class="cu" x="134" y="0" width="120" height="70" rx="8"/><text class="h" x="146" y="26">rename</text><text class="s" x="146" y="46">arch → phys</text><text class="s" x="146" y="62">registers</text>
+<rect class="wn" x="268" y="0" width="120" height="70" rx="8"/><text class="h" x="280" y="26">schedule</text><text class="s" x="280" y="46">wait for</text><text class="s" x="280" y="62">inputs</text>
+<rect class="sg" x="402" y="0" width="120" height="70" rx="8"/><text class="h" x="414" y="26">execute</text><text class="s" x="414" y="46">many ports</text><text class="s" x="414" y="62">in parallel</text>
+<rect class="b" x="536" y="0" width="104" height="70" rx="8"/><text class="h" x="548" y="26">retire</text><text class="s" x="548" y="46">in program</text><text class="s" x="548" y="62">order</text>
+<path class="ln" d="M120 35h14M254 35h14M388 35h14M522 35h14"/>
+<rect class="ink" x="134" y="100" width="506" height="50" rx="8"/><text class="h" x="150" y="122">reorder buffer (ROB)</text><text class="s" x="150" y="140">a slot from rename to retire; a few hundred slots = a few hundred instructions in flight</text>
+<rect class="sg" x="402" y="176" width="56" height="34" rx="4"/><text class="s" x="408" y="198">ALU</text>
+<rect class="sg" x="464" y="176" width="56" height="34" rx="4"/><text class="s" x="470" y="198">ALU</text>
+<rect class="sg" x="526" y="176" width="56" height="34" rx="4"/><text class="s" x="532" y="198">ALU</text>
+<rect class="sg" x="588" y="176" width="52" height="34" rx="4"/><text class="s" x="592" y="198">MUL</text>
+<rect class="cu" x="402" y="218" width="116" height="34" rx="4"/><text class="s" x="410" y="240">load units</text>
+<rect class="cu" x="526" y="218" width="114" height="34" rx="4"/><text class="s" x="534" y="240">store units</text>
+<text class="s" x="0" y="196">execution ports (simplified)</text>
+<text class="s" x="0" y="278">Out of order in the middle; in order at both ends. Results become visible only at retirement.</text>
+</g></svg><figcaption>The front end and retirement keep program order. Everything in between runs whenever its inputs are ready.</figcaption></figure>
+<ol>
+<li><strong>Fetch and decode</strong> turn instructions into internal micro-operations, several per cycle, following the <a href="branch-prediction-speculative-execution.html">branch predictor</a>'s guesses.</li>
+<li><strong>Rename</strong> maps the 16 architectural integer registers of x86-64 onto a much larger physical register file, and gives each instruction a slot in the reorder buffer.</li>
+<li><strong>Schedule</strong>: each micro-op waits in a reservation station until its inputs are available.</li>
+<li><strong>Execute</strong> on one of many ports: several ALUs, multipliers, load and store units, vector units.</li>
+<li><strong>Retire</strong> strictly in program order. Only now are results committed. If a branch was mispredicted, or an instruction faulted, everything younger is thrown away here, so the program never sees work done out of order.</li>
+</ol>
+
+<h2 id="the-test-program">The test program</h2>
+<p>To measure the core rather than the compiler, the loops are written in inline assembly. Each runs 200 million iterations. The memory test chases random pointers through 1 GB backed by 2 MB pages, to keep TLB misses out of the picture (see <a href="memory-hierarchy-latency-bandwidth.html">measuring the memory hierarchy</a>).</p>
+<pre><code class="language-c">/* ilp.c: instruction-level and memory-level parallelism on an out-of-order x86-64 core.
+   gcc -O2 ilp.c -o ilp */
+#define _GNU_SOURCE
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;sys/mman.h&gt;
+#include &lt;time.h&gt;
+
+#define N 200000000L                          /* loop iterations */
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+/* 8 adds per iteration, all into one register: each add waits for the previous one */
+static double add_1chain(void)
+{
+    uint64_t a = 0, one = 1, n = N; double t = now();
+    __asm__ volatile("1:\n\t"
+        "add %2,%0\n\tadd %2,%0\n\tadd %2,%0\n\tadd %2,%0\n\t"
+        "add %2,%0\n\tadd %2,%0\n\tadd %2,%0\n\tadd %2,%0\n\t"
+        "dec %1\n\tjnz 1b" : "+r"(a), "+r"(n) : "r"(one));
+    return (now() - t) / (N * 8.0);
+}
+/* the same chain, but adding an immediate constant instead of a register */
+static double addimm_1chain(void)
+{
+    uint64_t a = 0, n = N; double t = now();
+    __asm__ volatile("1:\n\t"
+        "add $1,%0\n\tadd $1,%0\n\tadd $1,%0\n\tadd $1,%0\n\t"
+        "add $1,%0\n\tadd $1,%0\n\tadd $1,%0\n\tadd $1,%0\n\t"
+        "dec %1\n\tjnz 1b" : "+r"(a), "+r"(n));
+    return (now() - t) / (N * 8.0);
+}
+/* the same 8 adds spread over 4 independent registers */
+static double add_4chains(void)
+{
+    uint64_t a = 0, b = 0, c = 0, d = 0, one = 1, n = N; double t = now();
+    __asm__ volatile("1:\n\t"
+        "add %5,%0\n\tadd %5,%1\n\tadd %5,%2\n\tadd %5,%3\n\t"
+        "add %5,%0\n\tadd %5,%1\n\tadd %5,%2\n\tadd %5,%3\n\t"
+        "dec %4\n\tjnz 1b" : "+r"(a), "+r"(b), "+r"(c), "+r"(d), "+r"(n) : "r"(one));
+    return (now() - t) / (N * 8.0);
+}
+/* 4 multiplies per iteration, one chain: latency */
+static double mul_1chain(void)
+{
+    uint64_t a = 3, n = N / 4; double t = now();
+    __asm__ volatile("1:\n\t"
+        "imul %0,%0\n\timul %0,%0\n\timul %0,%0\n\timul %0,%0\n\t"
+        "dec %1\n\tjnz 1b" : "+r"(a), "+r"(n));
+    return (now() - t) / (N / 4 * 4.0);
+}
+/* 4 multiplies per iteration, 4 independent chains: throughput */
+static double mul_4chains(void)
+{
+    uint64_t a = 3, b = 3, c = 3, d = 3, n = N / 4; double t = now();
+    __asm__ volatile("1:\n\t"
+        "imul %0,%0\n\timul %1,%1\n\timul %2,%2\n\timul %3,%3\n\t"
+        "dec %4\n\tjnz 1b" : "+r"(a), "+r"(b), "+r"(c), "+r"(d), "+r"(n));
+    return (now() - t) / (N / 4 * 4.0);
+}
+
+/* k independent random pointer chases through 1 GB: how many cache misses overlap? */
+static void **build(char *buf, size_t bytes, size_t start)
+{
+    size_t n = bytes / 64; size_t *o = malloc(n * sizeof *o);
+    for (size_t i = 0; i &lt; n; i++) o[i] = i;
+    for (size_t i = n - 1; i &gt; 0; i--) { size_t j = (size_t)rand() % (i + 1); size_t t = o[i]; o[i] = o[j]; o[j] = t; }
+    for (size_t i = 0; i &lt; n; i++) *(void **)(buf + o[i] * 64) = buf + o[(i + 1) % n] * 64;
+    void **p = (void **)(buf + o[start % n] * 64); free(o); return p;
+}
+static double chase(void **p[], int k, long steps)
+{
+    double t = now();
+    for (long s = 0; s &lt; steps; s++)
+        for (int j = 0; j &lt; k; j++) p[j] = *p[j];      /* k loads, independent of each other */
+    t = now() - t;
+    for (int j = 0; j &lt; k; j++) if (!p[j]) puts("");
+    return t / (steps * (double)k);                    /* time per load */
+}
+
+int main(void)
+{
+    double c = add_1chain();                           /* add has 1-cycle latency: this is one clock cycle */
+    printf("dependent adds   : %.3f ns each = 1 cycle -&gt; clock about %.2f GHz\n", c * 1e9, 1 / c / 1e9);
+    double ai = addimm_1chain();
+    printf("dependent add-immediate: %.3f ns each = %.2f cycles (!)\n", ai * 1e9, ai / c);
+    double a4 = add_4chains();
+    printf("independent adds : %.3f ns each = %.2f cycles -&gt; %.1f adds per cycle\n", a4 * 1e9, a4 / c, c / a4);
+    double m1 = mul_1chain(), m4 = mul_4chains();
+    printf("dependent imul   : %.2f cycles each (latency)\n", m1 / c);
+    printf("independent imul : %.2f cycles each (throughput)\n", m4 / c);
+
+    size_t bytes = 1UL &lt;&lt; 30;
+    char *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    madvise(buf, bytes, MADV_HUGEPAGE);                /* keep TLB misses out of the picture */
+    srand(7);
+    void **p[16]; void **first = build(buf, bytes, 0);
+    for (int j = 0; j &lt; 16; j++) { p[j] = first; for (long s = 0; s &lt; 1000003L * (j + 1); s++) p[j] = *p[j]; }  /* spread out along the cycle */
+    printf("\npointer chases in 1 GB (random, 2 MB pages):\n");
+    int ks[] = { 1, 2, 4, 8, 12, 16 };
+    double base = 0;
+    for (int i = 0; i &lt; 6; i++) {
+        double t = chase(p, ks[i], 4000000 / ks[i]);
+        if (i == 0) base = t;
+        printf("  %2d chains at once: %6.1f ns per load  (%.1fx the throughput of one chain)\n", ks[i], t * 1e9, base / t);
+    }
+    return 0;
+}</code></pre>
+<p>Real output on the test machine, with nothing else running. It's a 2-vCPU virtual machine on an Intel Xeon reporting CPU model 207: the Emerald Rapids generation, whose Raptor Cove cores are a refinement of Golden Cove.</p>
+<pre><code class="language-text">dependent adds   : 0.315 ns each = 1 cycle -&gt; clock about 3.18 GHz
+dependent add-immediate: 0.058 ns each = 0.19 cycles (!)
+independent adds : 0.093 ns each = 0.30 cycles -&gt; 3.4 adds per cycle
+dependent imul   : 2.88 cycles each (latency)
+independent imul : 0.96 cycles each (throughput)
+
+pointer chases in 1 GB (random, 2 MB pages):
+   1 chains at once:  171.3 ns per load  (1.0x the throughput of one chain)
+   2 chains at once:   87.4 ns per load  (2.0x the throughput of one chain)
+   4 chains at once:   43.7 ns per load  (3.9x the throughput of one chain)
+   8 chains at once:   22.5 ns per load  (7.6x the throughput of one chain)
+  12 chains at once:   15.8 ns per load  (10.9x the throughput of one chain)
+  16 chains at once:   12.1 ns per load  (14.1x the throughput of one chain)</code></pre>
+<p>Two earlier runs gave the same picture: clocks of 3.15–3.31 GHz, 2.7–3.4 independent adds per cycle, <code>imul</code> latency 3.02–3.12 cycles and throughput 1.01–1.05, and 14–14.3× for sixteen chains.</p>
+
+<h2 id="a-clock-made-of-additions">A clock made of additions</h2>
+<p>An integer add has a latency of exactly one cycle on every modern core. A chain of adds into the same register, where each needs the previous result, therefore runs at one add per cycle, whatever else the core could do. That makes it a clock: 0.315 ns per add means one cycle is 0.315 ns, a frequency of 3.18 GHz. The VM reported its CPU as "2.10GHz"; that's the base frequency, and the core was running at its turbo frequency. Every other result can now be converted into cycles.</p>
+
+<h2 id="instruction-level-parallelism">Instruction-level parallelism</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 236" role="img" aria-label="One chain: eight adds into rax take eight cycles, one after another. Four chains: adds into rax, rbx, rcx and rsi are independent, so four can execute in the same cycle and eight adds take about two cycles.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">one chain: 8 cycles</text>
+<rect class="wn" x="0" y="26" width="70" height="30" rx="4"/><rect class="wn" x="74" y="26" width="70" height="30" rx="4"/><rect class="wn" x="148" y="26" width="70" height="30" rx="4"/><rect class="wn" x="222" y="26" width="70" height="30" rx="4"/><rect class="wn" x="296" y="26" width="70" height="30" rx="4"/><rect class="wn" x="370" y="26" width="70" height="30" rx="4"/><rect class="wn" x="444" y="26" width="70" height="30" rx="4"/><rect class="wn" x="518" y="26" width="70" height="30" rx="4"/>
+<text class="m" x="10" y="46">rax</text><text class="m" x="84" y="46">rax</text><text class="m" x="158" y="46">rax</text><text class="m" x="232" y="46">rax</text><text class="m" x="306" y="46">rax</text><text class="m" x="380" y="46">rax</text><text class="m" x="454" y="46">rax</text><text class="m" x="528" y="46">rax</text>
+<text class="h" x="0" y="96">four chains: ~2 cycles</text>
+<rect class="sg" x="0" y="108" width="70" height="26" rx="4"/><rect class="sg" x="74" y="108" width="70" height="26" rx="4"/><text class="m" x="10" y="126">rax</text><text class="m" x="84" y="126">rax</text>
+<rect class="sg" x="0" y="138" width="70" height="26" rx="4"/><rect class="sg" x="74" y="138" width="70" height="26" rx="4"/><text class="m" x="10" y="156">rbx</text><text class="m" x="84" y="156">rbx</text>
+<rect class="sg" x="0" y="168" width="70" height="26" rx="4"/><rect class="sg" x="74" y="168" width="70" height="26" rx="4"/><text class="m" x="10" y="186">rcx</text><text class="m" x="84" y="186">rcx</text>
+<rect class="sg" x="0" y="198" width="70" height="20" rx="4"/><rect class="sg" x="74" y="198" width="70" height="20" rx="4"/><text class="m" x="10" y="213">rsi</text><text class="m" x="84" y="213">rsi</text>
+<text class="s" x="180" y="140">same 8 adds, no dependencies between chains:</text><text class="s" x="180" y="160">measured 0.30 cycles per add = 3.4 per cycle</text>
+</g></svg><figcaption>The core finds independent work by itself. The limit with four chains is four adds per cycle.</figcaption></figure>
+<p>Spread the same eight adds over four registers and the core runs the four chains side by side: 0.30 cycles per add, or 3.4 additions per cycle. The theoretical limit here is four per cycle, since each chain still needs one cycle per add; the loop counter (<code>dec</code>/<code>jnz</code>) competes for the same ALUs and takes some of the difference. The program didn't change; only the dependencies did.</p>
+<p>Multiplication separates <strong>latency</strong> from <strong>throughput</strong>. In one chain, each <code>imul</code> took about 3 cycles: that's how long one multiply takes from inputs to result. With four independent chains, one completed every 0.96 cycles. The multiplier is pipelined: it accepts a new multiply every cycle while earlier ones are still working their way through. To keep it busy you need at least three independent multiplies in flight. Most long-latency units, floating-point included, work the same way.</p>
+
+<h2 id="register-renaming">Register renaming</h2>
+<p>x86-64 has 16 general-purpose registers, so compilers reuse them constantly. Without renaming, these two independent computations would be serialised just because they both use <code>rax</code>:</p>
+<pre><code class="language-asm">mov  (%rsi), %rax        # p17 = load [rsi]
+add  $1, %rax            # p18 = p17 + 1
+mov  %rax, (%rdi)        # store p18
+mov  8(%rsi), %rax       # p19 = load [rsi+8]   -- new physical register: no wait
+add  $2, %rax            # p20 = p19 + 2</code></pre>
+<p>The renamer gives every new value its own physical register (shown in the comments), so the second load can start before the first <code>add</code> has even executed. These "false" dependencies (write-after-read and write-after-write) disappear; only true data dependencies remain. The ROB remembers which physical register holds the official value of <code>rax</code> at each point in program order, so an exception or a mispredicted branch can roll back to the right one.</p>
+
+<h2 id="an-impossible-result-0-19-cycles-per-dependent-add">An impossible result: 0.19 cycles per dependent add</h2>
+<p>The first version of the test program used <code>add $1, %rax</code>, a constant, for the dependent chain, and reported a clock of 20 GHz. The program above keeps that variant: a chain of dependent add-immediates ran at <strong>0.19 cycles per add</strong>, about five per cycle, while the same chain with a register operand ran at exactly one per cycle.</p>
+<p>A dependent chain running faster than its instructions' latency should be impossible. It isn't a measurement error. Intel's Golden Cove family of cores (Alder Lake and Sapphire Rapids P-cores, and their Raptor Cove derivative) can execute adds of small constants in the renamer itself, folding them into the register mapping without sending them to an ALU at all. Agner Fog's microarchitecture manual notes that integer addition with a small constant can have zero latency on these cores, and <a href="https://www.complang.tuwien.ac.at/anton/additions/">Anton Ertl's measurements</a> found chains of them running at more than five per cycle, more than the core has ALUs. Our Raptor Cove core behaves the same way, and 0.19 cycles fits those reports. The lesson is a general one: a microbenchmark measures the machine you actually have, and modern cores have more tricks than the textbook model. Always sanity-check a result against what's physically possible.</p>
+
+<h2 id="memory-level-parallelism">Memory-level parallelism</h2>
+<p>The biggest payoff of out-of-order execution isn't arithmetic; it's memory. The last test chases <em>k</em> independent random pointer chains through 1 GB at the same time. Within a chain every load depends on the previous one; between chains there are no dependencies.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 262" role="img" aria-label="Time per load for 1, 2, 4, 8, 12 and 16 independent pointer chains through 1 GB: 171.3, 87.4, 43.7, 22.5, 15.8 and 12.1 ns. Sixteen chains give 14.1 times the throughput of one.">
+<g transform="translate(40,10)">
+<path class="ln" d="M0 200h600"/>
+<rect class="wn" x="20" y="20" width="60" height="180"/><text class="s" x="22" y="14">171.3</text>
+<rect class="wn" x="120" y="108" width="60" height="92"/><text class="s" x="126" y="102">87.4</text>
+<rect class="wn" x="220" y="154" width="60" height="46"/><text class="s" x="226" y="148">43.7</text>
+<rect class="wn" x="320" y="176" width="60" height="24"/><text class="s" x="326" y="170">22.5</text>
+<rect class="wn" x="420" y="183" width="60" height="17"/><text class="s" x="426" y="177">15.8</text>
+<rect class="wn" x="520" y="187" width="60" height="13"/><text class="s" x="526" y="181">12.1</text>
+<text class="s" x="30" y="220">1</text><text class="s" x="130" y="220">2</text><text class="s" x="230" y="220">4</text><text class="s" x="330" y="220">8</text><text class="s" x="430" y="220">12</text><text class="s" x="530" y="220">16 chains</text>
+<text class="s" x="0" y="242">ns per load; each chain's own loads are still fully dependent</text>
+</g></svg><figcaption>Independent misses overlap. Sixteen chains: 14 times the throughput, same latency per load.</figcaption></figure>
+<p>One chain costs 171 ns per load: the full DRAM latency. Two chains halve the time per load, four quarter it, and sixteen bring it down to 12.1 ns: 14 times the throughput. Each individual load still takes about 170 ns; the core simply has many of them outstanding at once, in its load buffers and in the L1's miss-handling ("fill") buffers. The scaling flattens beyond about 12 chains as those buffers, and the memory system behind them, approach their limits.</p>
+
+<h2 id="what-limits-the-window">What limits the window</h2>
+<ul>
+<li><strong>True dependencies.</strong> A linked list is a single chain. No hardware can load node <em>n</em>+1 before it knows its address.</li>
+<li><strong>Window size.</strong> A 171 ns miss is about 540 cycles. At three or four instructions per cycle, the reorder buffer (a few hundred entries on current cores) fills up long before the data returns, and the core stalls, unless other independent misses were started before it filled.</li>
+<li><strong>Branch mispredictions</strong> flush everything fetched after the wrong guess, and the window has to refill.</li>
+<li><strong>Front-end and port limits.</strong> The decoders, the renamer and each type of execution unit have a maximum rate per cycle.</li>
+</ul>
+
+<h2 id="writing-code-the-core-can-overlap">Writing code the core can overlap</h2>
+<p>Break long dependency chains. A floating-point sum with one accumulator is a single chain, each add waiting several cycles for the last:</p>
+<pre><code class="language-c">double sum1(const double *a, size_t n)            /* one chain */
+{
+    double s = 0;
+    for (size_t i = 0; i &lt; n; i++) s += a[i];
+    return s;
+}
+
+double sum4(const double *a, size_t n)            /* four independent chains */
+{
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    size_t i = 0;
+    for (; i + 4 &lt;= n; i += 4) { s0 += a[i]; s1 += a[i + 1]; s2 += a[i + 2]; s3 += a[i + 3]; }
+    for (; i &lt; n; i++) s0 += a[i];
+    return (s0 + s1) + (s2 + s3);
+}</code></pre>
+<p>Compilers do this for integers, but not for floating point by default, because reordering the additions changes the rounding. Do it by hand, or allow it with <code>-ffast-math</code> or the narrower <code>-fassociative-math</code> if the different rounding is acceptable.</p>
+<p>For memory, give the core several independent misses to work on: process lookups in batches, interleave several traversals, and prefer arrays (whose addresses are known in advance) to pointer-linked structures. <a href="hardware-prefetching-access-patterns.html">Hardware prefetching</a> does the rest for regular patterns.</p>
+<p>Microcontrollers are different. A Cortex-M3 or M4 is a short in-order pipeline: there's no reordering to exploit, and code runs much closer to the "one instruction after another" model, which is one reason its timing is so predictable.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>An out-of-order core fetches and renames instructions in order, executes them whenever their inputs are ready, and retires them in order, with a few hundred in flight. A dependent chain of register adds measured one cycle as 0.315 ns (3.18 GHz). Independent adds ran 3.4 per cycle; <code>imul</code> took about 3 cycles of latency but started one per cycle. Renaming removes false dependencies, and on this Golden Cove-family (Raptor Cove) core even folds small-constant adds, which ran at an "impossible" 0.19 cycles each. For memory, sixteen independent chains of DRAM misses delivered 14 times the throughput of one. Give the core independent work and it finds the parallelism; give it one long chain and it waits.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="memory-hierarchy-latency-bandwidth.html"><small>Previous in CPU internals</small><span>Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB</span></a><a class="pn next" href="hardware-prefetching-access-patterns.html"><small>Next in CPU internals</small><span>Hardware Prefetching and Memory Access Patterns</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

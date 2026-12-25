@@ -193,7 +193,7 @@ void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Canaries catch a buffer overflow inside one frame; guard pages and MPU regions stop a stack the moment it grows too far; painting measures the real high-water mark; <code>-fstack-usage</code> predicts frame sizes at build time. Here the canary aborted a 32-byte write into a 16-byte buffer, a guard page faulted a 64 KB thread at depth 212, and painting measured exactly the 544 bytes per frame that the compiler predicted. On Cortex-M, prefer hardware: PSPLIM on Armv8-M, MPU guards elsewhere.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-context-switch-cortex-m.html"><small>Previous in RTOS & VxWorks</small><span>How an RTOS Context Switch Works on ARM Cortex-M</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-context-switch-cortex-m.html"><small>Previous in RTOS & VxWorks</small><span>How an RTOS Context Switch Works on ARM Cortex-M</span></a><a class="pn next" href="rtos-isr-deferred-processing.html"><small>Next in RTOS & VxWorks</small><span>From ISR to Task: Deferred Interrupt Processing in FreeRTOS</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

@@ -1,0 +1,335 @@
+<!--meta
+title: A Bare-Metal UART Driver from the Register Map
+description: Writing a serial driver for Arm's CMSDK UART with no OS and no vendor library: the register map as a volatile struct, baud-rate divisor, polled transmit and receive, then an interrupt-driven receiver feeding a ring buffer. Run on a Cortex-M3 board in QEMU, including a real bug where reading before clearing the interrupt lost four of six characters, and the one-line fix.
+topic: firmware
+date: 2026-12-25
+read: 13 min read
+order: 100
+lede: Every embedded project starts the same way: get a character out of the serial port. With no operating system and no vendor library, that means reading the peripheral's register map and writing to memory addresses. In this article we write a complete UART driver for a Cortex-M3 board in about fifty lines, make it interrupt-driven, and hit a classic bug that silently drops data.
+-->
+<h2>The setup</h2>
+<p>All the code here runs on the <strong>Arm MPS2 AN385</strong> board, a Cortex-M3 at 25 MHz, emulated by QEMU (<code>qemu-system-arm -M mps2-an385</code>). Emulation means anyone can reproduce every result, and that QEMU's serial port appears on your terminal. The UART on this board is Arm's <strong>CMSDK APB UART</strong>, one of the simplest real UARTs around, which makes it ideal for learning; the steps are exactly the ones you'd follow for an STM32 USART or an NXP LPUART, with a longer register list.</p>
+<p>The project has four files: a linker script, startup code with the vector table, the driver, and <code>main()</code>. The first two are explained in detail in <a href="cortex-m-reset-to-main.html">from reset to main()</a> and <a href="linker-scripts-memory-layout.html">linker scripts</a>; the full listings are at the end of this article.</p>
+
+<h2>Step 1: read the register map</h2>
+<p>UART0 sits at address <code>0x40004000</code>. Its registers, from Arm's CMSDK documentation:</p>
+<table>
+<thead><tr><th>Offset</th><th>Register</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>0x00</td><td>DATA</td><td>write: transmit a byte; read: the received byte</td></tr>
+<tr><td>0x04</td><td>STATE</td><td>bit 0: TX buffer full; bit 1: RX buffer full; bits 2–3: overrun</td></tr>
+<tr><td>0x08</td><td>CTRL</td><td>bit 0: TX enable; bit 1: RX enable; bit 2: TX interrupt; bit 3: RX interrupt</td></tr>
+<tr><td>0x0C</td><td>INTSTATUS / INTCLEAR</td><td>read: pending interrupts; write 1: clear (bit 0 TX, bit 1 RX)</td></tr>
+<tr><td>0x10</td><td>BAUDDIV</td><td>clock divided by baud rate; at least 16</td></tr>
+</tbody>
+</table>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="The CMSDK UART register block at 0x40004000 mapped onto a C struct: DATA at offset 0, STATE at 4, CTRL at 8, INTSTATUS at 12, BAUDDIV at 16. A pointer to the struct at the base address gives named access to each register; volatile makes every access a real bus transaction.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">memory at 0x40004000</text>
+<rect class="b" x="0" y="26" width="250" height="34" rx="4"/><text class="m" x="10" y="48">+0x00  DATA</text>
+<rect class="b" x="0" y="62" width="250" height="34" rx="4"/><text class="m" x="10" y="84">+0x04  STATE</text>
+<rect class="b" x="0" y="98" width="250" height="34" rx="4"/><text class="m" x="10" y="120">+0x08  CTRL</text>
+<rect class="b" x="0" y="134" width="250" height="34" rx="4"/><text class="m" x="10" y="156">+0x0C  INTSTATUS</text>
+<rect class="b" x="0" y="170" width="250" height="34" rx="4"/><text class="m" x="10" y="192">+0x10  BAUDDIV</text>
+<rect class="cu" x="330" y="26" width="310" height="178" rx="8"/><text class="h" x="346" y="50">typedef struct {</text>
+<text class="m" x="360" y="74">volatile uint32_t DATA;</text><text class="m" x="360" y="96">volatile uint32_t STATE;</text><text class="m" x="360" y="118">volatile uint32_t CTRL;</text><text class="m" x="360" y="140">volatile uint32_t INTSTATUS;</text><text class="m" x="360" y="162">volatile uint32_t BAUDDIV;</text><text class="h" x="346" y="190">} cmsdk_uart_t;</text>
+<path class="lc" d="M250 43h80M250 187h80"/>
+</g></svg><figcaption>A struct whose layout matches the register block, placed at the peripheral's address.</figcaption></figure>
+<p>The usual C idiom is a struct whose members match the registers' offsets, and a pointer to it at the base address. Every member is <code>volatile</code>, so the compiler performs each read and write exactly as written, in order: reading STATE twice really reads the hardware twice (see <a href="c-volatile-memory-mapped-io.html">volatile and memory-mapped I/O</a>).</p>
+
+<h2>Step 2: the driver</h2>
+```c
+/* uart.c: a polled driver for the ARM CMSDK APB UART (UART0 on the MPS2 AN385 board). */
+#include <stdint.h>
+#include "uart.h"
+
+#define UART0_BASE 0x40004000u
+typedef struct {
+    volatile uint32_t DATA;      /* 0x00: write = transmit a byte, read = received byte   */
+    volatile uint32_t STATE;     /* 0x04: bit0 TX buffer full, bit1 RX buffer full         */
+    volatile uint32_t CTRL;      /* 0x08: bit0 TX enable, bit1 RX enable, bit2/3 TX/RX IRQ */
+    volatile uint32_t INTSTATUS; /* 0x0C: read = pending interrupts, write 1 = clear       */
+    volatile uint32_t BAUDDIV;   /* 0x10: clock divider, at least 16                        */
+} cmsdk_uart_t;
+#define UART0 ((cmsdk_uart_t *)UART0_BASE)
+
+#define STATE_TXFULL  (1u << 0)
+#define STATE_RXFULL  (1u << 1)
+#define CTRL_TXEN     (1u << 0)
+#define CTRL_RXEN     (1u << 1)
+#define CTRL_RXIRQEN  (1u << 3)
+
+void uart_init(uint32_t sysclk_hz, uint32_t baud)
+{
+    UART0->BAUDDIV = sysclk_hz / baud;            /* 25 MHz / 115200 = 217 */
+    UART0->CTRL = CTRL_TXEN | CTRL_RXEN;
+}
+
+void uart_putc(char c)
+{
+    while (UART0->STATE & STATE_TXFULL) ;         /* wait for room in the transmit buffer */
+    UART0->DATA = (uint8_t)c;
+}
+
+void uart_puts(const char *s) { while (*s) { if (*s == '\n') uart_putc('\r'); uart_putc(*s++); } }
+
+int uart_getc_nonblock(void)
+{
+    if (!(UART0->STATE & STATE_RXFULL)) return -1;
+    return (int)(UART0->DATA & 0xFF);
+}
+
+void uart_enable_rx_irq(void) { UART0->CTRL |= CTRL_RXIRQEN; }
+void uart_clear_rx_irq(void)  { UART0->INTSTATUS = 1u << 1; }   /* bit1 = RX interrupt */
+
+void uart_puthex(uint32_t v)
+{
+    static const char h[] = "0123456789abcdef";
+    uart_puts("0x");
+    for (int i = 28; i >= 0; i -= 4) uart_putc(h[(v >> i) & 0xF]);
+}
+
+void uart_putdec(uint32_t v)
+{
+    char b[11]; int i = 10; b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    uart_puts(&b[i]);
+}
+```
+<p>Three details:</p>
+<ul>
+<li><strong>Baud rate.</strong> BAUDDIV is just the peripheral clock divided by the bit rate: 25,000,000 / 115,200 = 217 (217.01, so the real rate is 0.006% off, far inside a UART's tolerance of a few percent). On other UARTs the formula includes oversampling (often 16) and a fractional part, but the idea is the same.</li>
+<li><strong>Polled transmit.</strong> <code>uart_putc()</code> waits while the TX buffer is full, then writes the byte. At 115,200 baud a byte takes about 87 µs on the wire, so printing a long message this way keeps the CPU busy-waiting. That's fine for start-up messages and debugging; for heavy output, use an interrupt-driven TX buffer or DMA (see <a href="interrupts-polling-dma.html">interrupts, polling and DMA</a>).</li>
+<li><strong>Line endings.</strong> Terminals expect <code>\r\n</code>, so <code>uart_puts()</code> sends a carriage return before each newline.</li>
+</ul>
+
+<h2>Step 3: first light</h2>
+```c
+/* main_uart.c: prove the startup code ran, then echo received characters. */
+#include <stdint.h>
+#include "uart.h"
+
+uint32_t initialised = 0xC0FFEE;     /* .data: needs its value copied from flash */
+uint32_t zeroed;                     /* .bss: must be zero */
+extern uint32_t _sdata, _edata, _sbss, _ebss, _sidata, _estack;
+extern void (*const vectors[])(void);
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    uart_puts("hello from bare metal\n");
+    uart_puts("vector table at "); uart_puthex((uint32_t)vectors);
+    uart_puts(": SP "); uart_puthex((uint32_t)vectors[0]);
+    uart_puts(", reset "); uart_puthex((uint32_t)vectors[1]); uart_puts("\n");
+    uart_puts(".data "); uart_puthex((uint32_t)&_sdata); uart_puts("-"); uart_puthex((uint32_t)&_edata);
+    uart_puts(" copied from "); uart_puthex((uint32_t)&_sidata); uart_puts("\n");
+    uart_puts(".bss  "); uart_puthex((uint32_t)&_sbss); uart_puts("-"); uart_puthex((uint32_t)&_ebss); uart_puts("\n");
+    uart_puts("initialised = "); uart_puthex(initialised);
+    uart_puts(", zeroed = "); uart_puthex(zeroed); uart_puts("\n");
+    uint32_t sp; __asm__ volatile("mov %0, sp" : "=r"(sp));
+    uart_puts("current SP = "); uart_puthex(sp); uart_puts("\n");
+
+    uart_puts("echo (polling): ");
+    int got = 0;
+    for (uint32_t spins = 0; got < 5; spins++) {
+        int c = uart_getc_nonblock();
+        if (c >= 0) { uart_putc((char)c); got++; }
+        if (spins > 50000000) break;
+    }
+    uart_puts("\ndone\n");
+    return 0;
+}
+```
+<p>Build and run, sending "hello" into the UART from the shell:</p>
+```bash
+arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -g -Wall -ffreestanding -nostdlib -T link.ld \
+    startup.c uart.c main_uart.c -o uart.elf -lgcc
+printf "hello" | qemu-system-arm -M mps2-an385 -nographic -kernel uart.elf -serial stdio -monitor none
+```
+```text
+hello from bare metal
+vector table at 0x00000000: SP 0x20400000, reset 0x000000c5
+.data 0x20000000-0x20000004 copied from 0x00000448
+.bss  0x20000004-0x20000008
+initialised = 0x00c0ffee, zeroed = 0x00000000
+current SP = 0x203fffe8
+echo (polling): hello
+done
+```
+<p>Every line confirms one piece of the bring-up: the vector table at address 0 with the initial stack pointer at the top of RAM and the reset handler at an odd (Thumb) address, <code>.data</code> copied from flash, <code>.bss</code> zeroed, a stack pointer just below the top of RAM, and the polled receiver echoing "hello". The whole program is 1,096 bytes of code.</p>
+
+<h2>Step 4: receive by interrupt</h2>
+<p>Polling the receiver only works if the program checks it often enough: this UART holds a single received byte, and the next one overwrites it (setting the RX overrun bit). A real driver receives by interrupt, and the interrupt handler does as little as possible: move bytes from the hardware into a <strong>ring buffer</strong> that the main code empties at its own pace.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Interrupt-driven receive: a byte arrives, the UART raises its RX interrupt (IRQ 0 on this board), the NVIC runs UART0RX_Handler, which copies the byte into a ring buffer at the head index. Main code reads from the tail index whenever convenient.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="20" width="130" height="60" rx="8"/><text class="h" x="14" y="46">UART RX</text><text class="s" x="14" y="66">byte arrives</text>
+<rect class="wn" x="170" y="20" width="150" height="60" rx="8"/><text class="h" x="184" y="46">IRQ 0</text><text class="s" x="184" y="66">NVIC → handler</text>
+<rect class="cu" x="360" y="20" width="280" height="60" rx="8"/><text class="h" x="374" y="46">UART0RX_Handler</text><text class="s" x="374" y="66">clear flag, copy bytes to ring</text>
+<path class="ln" d="M130 50h40M320 50h40"/>
+<g transform="translate(150,110)">
+<rect class="b" x="0" y="0" width="40" height="40"/><rect class="sg" x="40" y="0" width="40" height="40"/><rect class="sg" x="80" y="0" width="40" height="40"/><rect class="sg" x="120" y="0" width="40" height="40"/><rect class="b" x="160" y="0" width="40" height="40"/><rect class="b" x="200" y="0" width="40" height="40"/><rect class="b" x="240" y="0" width="40" height="40"/><rect class="b" x="280" y="0" width="40" height="40"/>
+<text class="s" x="44" y="60">tail (main reads)</text><text class="s" x="164" y="60">head (ISR writes)</text>
+</g>
+<path class="lc" d="M500 80v20h-150v10"/>
+</g></svg><figcaption>The ISR only writes the head; main only advances the tail. With one producer and one consumer, no lock is needed.</figcaption></figure>
+<p>With exactly one writer (the ISR) and one reader (main), the ring buffer needs no lock, as long as each index is written by only one side (see <a href="lock-free-spsc-ring-buffer.html">the lock-free SPSC ring buffer</a>). Enabling it takes three steps: set the RX interrupt enable bit in the UART's CTRL register, enable IRQ 0 in the NVIC, and provide a handler whose name matches the vector table entry. On this board, UART0's receive interrupt is IRQ 0, vector table entry 16.</p>
+
+<h2>The bug: four of six characters lost</h2>
+<p>The first version of the handler looked natural: copy out every byte that's available, then clear the interrupt.</p>
+```c
+void UART0RX_Handler(void)          /* version 1: read, then clear */
+{
+    int c;
+    while ((c = uart_getc_nonblock()) >= 0) { rx[rx_head % 32] = (char)c; rx_head++; }
+    uart_clear_rx_irq();
+}
+```
+<p>We sent "typed!" into the UART. The program printed:</p>
+```text
+received by interrupt: "ty"
+```
+<p>Two characters arrived; the other four vanished and the receiver went silent. Here's the sequence that causes it:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Timeline of the bug: the handler reads t and y, the loop finds no more data, then p arrives and sets the RX interrupt flag again, then the handler clears the flag. The interrupt for p has been cleared without p being read, so the handler never runs again and every following byte is lost because the receive register stays full.">
+<g transform="translate(20,10)">
+<path class="ln" d="M0 60h640"/>
+<rect class="cu" x="0" y="30" width="150" height="60" rx="6"/><text class="s" x="10" y="54">ISR reads 't', 'y'</text><text class="s" x="10" y="74">loop: no more data</text>
+<rect class="wn" x="190" y="30" width="170" height="60" rx="6"/><text class="s" x="200" y="54">'p' arrives:</text><text class="s" x="200" y="74">RX flag set again</text>
+<rect class="wn" x="400" y="30" width="240" height="60" rx="6"/><text class="s" x="410" y="54">ISR clears the RX flag</text><text class="s" x="410" y="74">→ the interrupt for 'p' is gone</text>
+<text class="s" x="0" y="130">'p' now sits in the receive register with no interrupt pending, so the handler never runs again.</text>
+<text class="s" x="0" y="150">The register stays full, the UART can't accept anything more, and the sender's bytes are lost.</text>
+<text class="s" x="0" y="180">Fix: clear first, then drain. Anything that arrives after the clear raises the flag again.</text>
+</g></svg><figcaption>Clearing after draining wipes out the notification for a byte that arrived in between.</figcaption></figure>
+<p>The interrupt flag records "something arrived since you last cleared me". Clearing it <em>after</em> draining erases the record of any byte that arrived during the drain, and since this UART only interrupts on a new arrival, nothing will ever run the handler for it. On QEMU the window is easy to hit because input from a pipe arrives as fast as the UART will accept it; on real hardware at 115,200 baud the window is narrow, so the bug shows up as a rare, unreproducible lock-up of the serial console.</p>
+<p>The fix is to swap two lines: acknowledge first, then drain.</p>
+```c
+void UART0RX_Handler(void)          /* version 2: clear, then read */
+{
+    int c;
+    uart_clear_rx_irq();                     /* clear FIRST, then drain: a byte arriving while we */
+    while ((c = uart_getc_nonblock()) >= 0) { rx[rx_head % 32] = (char)c; rx_head++; }  /* drain re-raises it */
+}
+```
+```text
+received by interrupt: "typed!"
+```
+<p>All six characters arrived. If a byte comes in after the clear, the flag is set again and the handler simply runs once more. "Acknowledge, then service" is the right order for any edge-style interrupt flag; for level-style sources, where the flag stays set while data is waiting, the order matters less, so read the peripheral's documentation for which kind you have.</p>
+
+<h2>Turning it into a real driver</h2>
+<ul>
+<li><strong>Handle errors.</strong> Check and clear overrun bits (STATE bits 2–3 here; framing, parity and noise errors on richer UARTs), and count them: a rising overrun count means the ISR is being delayed too long.</li>
+<li><strong>Transmit by interrupt or DMA.</strong> Put outgoing bytes in a second ring buffer, enable the TX interrupt, and refill the UART from the handler.</li>
+<li><strong>Bound the ring buffer.</strong> Decide what happens when it's full: drop the new byte and count it, or apply flow control (RTS/CTS).</li>
+<li><strong>Use the FIFO</strong> if your UART has one, with a receive timeout interrupt, so the CPU handles several bytes per interrupt instead of one.</li>
+<li><strong>Keep the ISR short.</strong> Parsing commands belongs in the main loop or a task; see <a href="rtos-isr-deferred-processing.html">deferring work from ISRs to tasks</a>.</li>
+</ul>
+
+<h2>Full listings</h2>
+<p><code>uart.h</code>:</p>
+```c
+#pragma once
+#include <stdint.h>
+void uart_init(uint32_t sysclk_hz, uint32_t baud);
+void uart_putc(char c);
+void uart_puts(const char *s);
+int  uart_getc_nonblock(void);
+void uart_enable_rx_irq(void);
+void uart_clear_rx_irq(void);
+void uart_puthex(uint32_t v);
+void uart_putdec(uint32_t v);
+```
+<p><code>startup.c</code> (vector table and reset handler; explained in <a href="cortex-m-reset-to-main.html">from reset to main()</a>):</p>
+```c
+/* startup.c: vector table and reset handler for a Cortex-M3, no libraries needed. */
+#include <stdint.h>
+
+extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
+int main(void);
+
+void Reset_Handler(void)
+{
+    uint32_t *src = &_sidata, *dst = &_sdata;
+    while (dst < &_edata) *dst++ = *src++;           /* copy .data's initial values from flash to RAM */
+    for (dst = &_sbss; dst < &_ebss; ) *dst++ = 0;   /* zero .bss */
+    main();
+    for (;;) __asm__ volatile("wfi");                /* main returned: sleep forever */
+}
+
+static void Default_Handler(void) { for (;;) ; }
+
+/* Weak aliases: a handler defined anywhere else in the program replaces these. */
+void NMI_Handler(void)        __attribute__((weak, alias("Default_Handler")));
+void HardFault_Handler(void)  __attribute__((weak, alias("Default_Handler")));
+void MemManage_Handler(void)  __attribute__((weak, alias("Default_Handler")));
+void BusFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+void UsageFault_Handler(void) __attribute__((weak, alias("Default_Handler")));
+void SVC_Handler(void)        __attribute__((weak, alias("Default_Handler")));
+void PendSV_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+void SysTick_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+void UART0RX_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+void UART0TX_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+void IRQ8_Handler(void)       __attribute__((weak, alias("Default_Handler")));
+
+/* The vector table: word 0 is the initial stack pointer, word 1 the reset address, then handlers.
+   Bit 0 of every handler address is 1 (Thumb), which the compiler sets for function pointers. */
+__attribute__((section(".vectors"), used))
+void (*const vectors[16 + 32])(void) = {
+    (void (*)(void))&_estack,   /*  0: initial SP          */
+    Reset_Handler,              /*  1: reset               */
+    NMI_Handler,                /*  2                      */
+    HardFault_Handler,          /*  3                      */
+    MemManage_Handler,          /*  4                      */
+    BusFault_Handler,           /*  5                      */
+    UsageFault_Handler,         /*  6                      */
+    0, 0, 0, 0,                 /*  7-10: reserved         */
+    SVC_Handler,                /* 11                      */
+    0, 0,                       /* 12-13: reserved         */
+    PendSV_Handler,             /* 14                      */
+    SysTick_Handler,            /* 15                      */
+    UART0RX_Handler,            /* 16: IRQ 0, UART0 receive  (AN385) */
+    UART0TX_Handler,            /* 17: IRQ 1, UART0 transmit */
+    0, 0, 0, 0, 0, 0,           /* IRQ 2-7 */
+    IRQ8_Handler,               /* 24: IRQ 8, used here as a software-triggered interrupt */
+};
+```
+<p><code>link.ld</code>:</p>
+```text
+/* link.ld: memory layout for the MPS2 AN385 board (Cortex-M3) as QEMU models it */
+MEMORY
+{
+    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 4M     /* ZBT SRAM 1, used as code memory */
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 4M     /* ZBT SRAM 2 */
+}
+ENTRY(Reset_Handler)
+_estack = ORIGIN(RAM) + LENGTH(RAM);                    /* initial stack pointer: top of RAM */
+
+SECTIONS
+{
+    .text : {
+        KEEP(*(.vectors))                               /* vector table must be first, at address 0 */
+        *(.text*) *(.rodata*)
+        . = ALIGN(4);
+    } > FLASH
+
+    .data : {                                           /* initialised variables: live in RAM ...   */
+        _sdata = .;
+        *(.data*)
+        . = ALIGN(4);
+        _edata = .;
+    } > RAM AT > FLASH                                  /* ... but their initial values are stored in FLASH */
+    _sidata = LOADADDR(.data);
+
+    .bss (NOLOAD) : {                                   /* zero-initialised variables */
+        _sbss = .;
+        *(.bss*) *(COMMON)
+        . = ALIGN(4);
+        _ebss = .;
+    } > RAM
+
+    . = ALIGN(8);
+    _heap_start = .;                                    /* everything between here and the stack */
+    _heap_end = _estack - 0x4000;                       /* (minus 16 KB for the stack) is heap */
+}
+```
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A bare-metal driver starts from the register map: describe the registers as a <code>volatile</code> struct at the peripheral's address, set the baud divisor (25 MHz / 115,200 = 217), enable the transmitter and receiver, and poll the status bits. That 1 KB program printed its own memory layout and echoed input on a Cortex-M3 in QEMU. For reception, an interrupt handler moves bytes into a single-producer, single-consumer ring buffer. Order matters there: reading first and clearing the interrupt afterwards lost four of the six characters of "typed!", because a byte arriving mid-drain had its notification erased. Clearing first and then draining received all six.</p></div>

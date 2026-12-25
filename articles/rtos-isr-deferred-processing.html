@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From ISR to Task: Deferred Interrupt Processing in FreeRTOS | LowLevel Labs</title>
+<meta name="description" content="How an interrupt hands work to an RTOS task, measured on a Cortex-M3 running FreeRTOS in QEMU with a hardware timer as the event source: a task notification plus portYIELD_FROM_ISR starts the handler task 7 µs after the event; a queue takes 10 µs; forgetting the yield makes it wait for the next tick (average 479 µs, up to 971 µs); a handler below a busy task&#x27;s priority waits up to 2.9 ms. Plus configMAX_SYSCALL_INTERRUPT_PRIORITY and the configASSERT that catches a wrong interrupt priority.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rtos-isr-deferred-processing.html">
+<meta property="og:title" content="From ISR to Task: Deferred Interrupt Processing in FreeRTOS"><meta property="og:description" content="How an interrupt hands work to an RTOS task, measured on a Cortex-M3 running FreeRTOS in QEMU with a hardware timer as the event source: a task notification plus portYIELD_FROM_ISR starts the handler task 7 µs after the event; a queue takes 10 µs; forgetting the yield makes it wait for the next tick (average 479 µs, up to 971 µs); a handler below a busy task&#x27;s priority waits up to 2.9 ms. Plus configMAX_SYSCALL_INTERRUPT_PRIORITY and the configASSERT that catches a wrong interrupt priority.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rtos-isr-deferred-processing.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rtos-isr-deferred-processing.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rtos-isr-deferred-processing.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "From ISR to Task: Deferred Interrupt Processing in FreeRTOS", "description": "How an interrupt hands work to an RTOS task, measured on a Cortex-M3 running FreeRTOS in QEMU with a hardware timer as the event source: a task notification plus portYIELD_FROM_ISR starts the handler task 7 \u00b5s after the event; a queue takes 10 \u00b5s; forgetting the yield makes it wait for the next tick (average 479 \u00b5s, up to 971 \u00b5s); a handler below a busy task's priority waits up to 2.9 ms. Plus configMAX_SYSCALL_INTERRUPT_PRIORITY and the configASSERT that catches a wrong interrupt priority.", "datePublished": "2026-12-25", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>From ISR to Task: Deferred Interrupt Processing in FreeRTOS</h1>
+<p class="lede">The rule every RTOS developer learns early is: keep interrupt handlers short and do the real work in a task. The hand-off between the two is only a couple of lines of code, but how you write them changes the response time by a factor of four hundred. We measured four variations with FreeRTOS on a Cortex-M3, using a hardware timer as a stopwatch.</p>
+<div class="byline"><span>14 min read</span><span>25 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rtos-isr-deferred-processing.png" width="1600" height="840" alt="Cover diagram: From ISR to Task: Deferred Interrupt Processing in FreeRTOS" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#why-defer-at-all">Why defer at all?</a></li><li><a href="#interrupt-priorities-in-freertos-on-cortex-m">Interrupt priorities in FreeRTOS on Cortex-M</a></li><li><a href="#the-experiment">The experiment</a></li><li><a href="#result-1-the-yield-is-the-whole-story">Result 1: the yield is the whole story</a></li><li><a href="#result-2-notifications-are-lighter-than-queues">Result 2: notifications are lighter than queues</a></li><li><a href="#result-3-task-priority-decides-when-the-work-runs">Result 3: task priority decides when the work runs</a></li><li><a href="#result-4-the-assert-that-saves-you">Result 4: the assert that saves you</a></li><li><a href="#rules-for-isr-to-task-hand-off">Rules for ISR-to-task hand-off</a></li></ol></aside>
+<article class="prose">
+<h2 id="why-defer-at-all">Why defer at all?</h2>
+<p>An interrupt handler runs at a higher priority than any task, with (some) other interrupts blocked behind it, and it can't block, wait for a mutex or call most RTOS functions. Long handlers make every other interrupt and every task late. So the standard design splits the work:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Deferred interrupt processing: the hardware event triggers an ISR that acknowledges the peripheral, grabs urgent data and wakes a handler task with a FromISR call and a yield; the handler task then does the processing at a chosen task priority, where it may block, lock and call any API.">
+<g transform="translate(20,10)">
+<rect class="wn" x="0" y="20" width="160" height="80" rx="8"/><text class="h" x="14" y="46">hardware event</text><text class="s" x="14" y="68">timer, UART, ADC,</text><text class="s" x="14" y="86">DMA complete...</text>
+<rect class="cu" x="200" y="20" width="200" height="80" rx="8"/><text class="h" x="214" y="46">ISR (microseconds)</text><text class="s" x="214" y="68">acknowledge, grab data,</text><text class="s" x="214" y="86">...FromISR() + yield</text>
+<rect class="sg" x="440" y="20" width="200" height="80" rx="8"/><text class="h" x="454" y="46">handler task</text><text class="s" x="454" y="68">the real work, at a task</text><text class="s" x="454" y="86">priority; may block, lock</text>
+<path class="ln" d="M160 60h40M400 60h40"/>
+<text class="s" x="0" y="140">The question this article measures: how long from the event until the handler task is running?</text>
+<text class="s" x="0" y="160">That is the latency the rest of the system sees.</text>
+</g></svg><figcaption>A short ISR hands off to a task. The hand-off is what we measure.</figcaption></figure>
+<p>For the Linux kernel's version of the same idea, see <a href="linux-workqueues-tasklets-softirqs.html">softirqs, tasklets and workqueues</a>.</p>
+
+<h2 id="interrupt-priorities-in-freertos-on-cortex-m">Interrupt priorities in FreeRTOS on Cortex-M</h2>
+<p>On a Cortex-M, interrupt priority numbers run from 0 (most urgent) upward; this Cortex-M3 implements 3 priority bits, so the levels are 0x00, 0x20 ... 0xE0 (see <a href="cortex-m-nvic-interrupt-priorities.html">NVIC priorities</a>). FreeRTOS splits them in two with one setting:</p>
+<pre><code class="language-c">#define configKERNEL_INTERRUPT_PRIORITY         (7 &lt;&lt; (8 - configPRIO_BITS))   /* 0xE0: lowest  */
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY    (5 &lt;&lt; (8 - configPRIO_BITS))   /* 0xA0          */</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Priorities 0x00 to 0x80 are above configMAX_SYSCALL_INTERRUPT_PRIORITY: never masked by FreeRTOS, lowest latency, must not call FreeRTOS functions. Priorities 0xA0 to 0xE0 may call FromISR functions and are masked briefly by BASEPRI inside kernel critical sections. The kernel's own SysTick and PendSV run at 0xE0.">
+<g transform="translate(20,10)">
+<rect class="wn" x="0" y="0" width="310" height="120" rx="8"/><text class="h" x="14" y="26">0x00 … 0x80</text><text class="s" x="14" y="50">never masked by the kernel</text><text class="s" x="14" y="70">lowest, most predictable latency</text><text class="s" x="14" y="94">must NOT call any FreeRTOS function</text>
+<rect class="sg" x="330" y="0" width="310" height="120" rx="8"/><text class="h" x="344" y="26">0xA0 … 0xE0</text><text class="s" x="344" y="50">may call ...FromISR() functions</text><text class="s" x="344" y="70">masked briefly (BASEPRI) while the</text><text class="s" x="344" y="90">kernel updates its lists; SysTick and</text><text class="s" x="344" y="110">PendSV run at 0xE0</text>
+<text class="s" x="0" y="150">configMAX_SYSCALL_INTERRUPT_PRIORITY = 0xA0 is the boundary. Interrupts default to priority 0,</text>
+<text class="s" x="0" y="170">which is on the wrong side: an ISR that uses FreeRTOS must have its priority set explicitly.</text>
+</g></svg><figcaption>The FreeRTOS Cortex-M port masks only interrupts at or below the syscall limit.</figcaption></figure>
+<p>Inside its critical sections the kernel raises BASEPRI to 0xA0, masking only the lower half. Interrupts above it (numerically below) keep running even while the scheduler's lists are half-updated, which is exactly why they mustn't touch those lists.</p>
+
+<h2 id="the-experiment">The experiment</h2>
+<p>FreeRTOS V11.1 runs on QEMU's MPS2 AN385 board (Cortex-M3, 25 MHz), using the startup code and UART driver from <a href="bare-metal-uart-driver.html">the bare-metal UART driver</a>. The event source is real hardware: the board's CMSDK Timer0, which counts down at 25 MHz and interrupts (IRQ 8) when it reaches zero. Because it counts down from a known reload value, <code>RELOAD - VALUE</code> is the time since the event, in 40 ns steps: the timer is its own stopwatch.</p>
+<ul>
+<li>The timer period is 10.37 ms, deliberately not a multiple of the 1 ms tick, so events land at every phase of the tick.</li>
+<li>A priority-1 task spins forever, so the CPU is never idle.</li>
+<li>QEMU runs with <code>-icount shift=5</code>: emulated time advances 32 ns per instruction, so the results repeat exactly. QEMU doesn't model the M3's cycle-level timing (for example, the 12-cycle exception entry), so treat the absolute numbers as belonging to this emulated core. The <em>comparisons</em> are the point.</li>
+</ul>
+<pre><code class="language-c">/* rtos_isr.c: from a hardware interrupt to a task, under FreeRTOS on a Cortex-M3.
+   Timer0 (CMSDK APB timer, IRQ 8) fires every 10.37 ms. The ISR timestamps its own entry, then
+   wakes a handler task; the task timestamps when it actually starts running. */
+#include &lt;stdint.h&gt;
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "cm3.h"
+#include "uart.h"
+
+#define T0_CTRL      REG(0x40000000)   /* bit0 enable, bit3 interrupt enable */
+#define T0_VALUE     REG(0x40000004)   /* counts down at 25 MHz */
+#define T0_RELOAD    REG(0x40000008)
+#define T0_INTCLEAR  REG(0x4000000C)
+#define RELOAD       (259250 - 1)      /* 10.37 ms: not a multiple of the 1 ms tick, so events land at every phase */
+#define US(cycles)   ((cycles) / 25)   /* 25 timer cycles per microsecond */
+
+enum { NOTIFY_YIELD, NOTIFY_NO_YIELD, QUEUE_YIELD, BUSY_HIGHER, N_MODES };
+static const char *mode_name[] = {
+    "task notification + portYIELD_FROM_ISR",
+    "task notification, no yield          ",
+    "queue send + portYIELD_FROM_ISR      ",
+    "handler below a busy task's priority ",
+};
+static volatile int mode;
+static TaskHandle_t h_notify, h_queue;
+static QueueHandle_t q;
+static volatile uint32_t task_sum, task_max, task_min, task_n;
+
+void IRQ8_Handler(void)
+{
+    uint32_t elapsed = RELOAD - T0_VALUE;          /* cycles since the timer reached zero */
+    T0_INTCLEAR = 1;                               /* acknowledge the peripheral */
+    BaseType_t woken = pdFALSE;
+    if (mode == QUEUE_YIELD) {
+        xQueueSendFromISR(q, &amp;elapsed, &amp;woken);
+        portYIELD_FROM_ISR(woken);                 /* switch straight to the woken task on exit */
+    } else {
+        vTaskNotifyGiveFromISR(h_notify, &amp;woken);
+        if (mode != NOTIFY_NO_YIELD) portYIELD_FROM_ISR(woken);
+    }
+}
+
+static void record(void)
+{
+    uint32_t lat = RELOAD - T0_VALUE;              /* cycles from timer event to task running */
+    task_n++; task_sum += lat; if (lat &gt; task_max) task_max = lat; if (lat &lt; task_min) task_min = lat;
+}
+static void notify_handler(void *arg) { (void)arg; for (;;) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); record(); } }
+static void queue_handler(void *arg)  { (void)arg; for (;;) { uint32_t v; xQueueReceive(q, &amp;v, portMAX_DELAY); record(); } }
+
+static void busy_low(void *arg) { (void)arg; for (;;) { __asm__ volatile("nop"); } }   /* priority 1: always runnable */
+
+static void busy_mid(void *arg)                    /* priority 3: 3 ms of work, then 2 ms asleep */
+{
+    (void)arg;
+    for (;;) {
+        if (mode == BUSY_HIGHER) { TickType_t t = xTaskGetTickCount(); while (xTaskGetTickCount() - t &lt; 3) ; }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+static void control(void *arg)
+{
+    (void)arg;
+    uart_puts("Timer0 every 10.37 ms; a priority-1 task keeps the CPU busy the whole time\n");
+    for (int m = 0; m &lt; N_MODES; m++) {
+        mode = m;
+        vTaskPrioritySet(h_notify, m == BUSY_HIGHER ? 2 : 4);
+        task_sum = task_max = task_n = 0; task_min = 0xFFFFFFFF;
+        T0_RELOAD = RELOAD; T0_CTRL = 1 | 8;       /* run with interrupt */
+        vTaskDelay(pdMS_TO_TICKS(505));
+        T0_CTRL = 0;
+        vTaskDelay(pdMS_TO_TICKS(20));
+        uart_puts(mode_name[m]); uart_puts(": "); uart_putdec(task_n); uart_puts(" events; task starts after min ");
+        uart_putdec(US(task_min)); uart_puts(" us, avg "); uart_putdec(US(task_sum / task_n));
+        uart_puts(" us, max "); uart_putdec(US(task_max)); uart_puts(" us\n");
+    }
+    uart_puts("now raising Timer0's priority above configMAX_SYSCALL_INTERRUPT_PRIORITY...\n");
+    mode = NOTIFY_YIELD;
+    NVIC_IPR(8) = 0x40;                            /* 0x40 is more urgent than 0xA0: not allowed to call FreeRTOS */
+    T0_CTRL = 1 | 8;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    uart_puts("no assert?\n");
+    qemu_exit();
+}
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    q = xQueueCreate(4, sizeof(uint32_t));
+    NVIC_IPR(8) = 0xC0;                            /* Timer0: below the syscall limit, may use FromISR */
+    NVIC_ISER0 = 1u &lt;&lt; 8;
+    xTaskCreate(notify_handler, "h_notify", 256, NULL, 4, &amp;h_notify);
+    xTaskCreate(queue_handler, "h_queue", 256, NULL, 4, &amp;h_queue);
+    xTaskCreate(busy_low, "busy_low", 256, NULL, 1, NULL);
+    xTaskCreate(busy_mid, "busy_mid", 256, NULL, 3, NULL);
+    xTaskCreate(control, "control", 512, NULL, 5, NULL);
+    vTaskStartScheduler();
+    return 0;
+}</code></pre>
+<p>The configuration and build:</p>
+<pre><code class="language-c">/* FreeRTOSConfig.h for the MPS2 AN385 (Cortex-M3, 25 MHz) under QEMU */
+#pragma once
+#include &lt;stdint.h&gt;
+
+#define configUSE_PREEMPTION                    1
+#define configCPU_CLOCK_HZ                      25000000UL
+#define configTICK_RATE_HZ                      1000
+#define configMAX_PRIORITIES                    6
+#define configMINIMAL_STACK_SIZE                256
+#define configTOTAL_HEAP_SIZE                   (64 * 1024)
+#define configMAX_TASK_NAME_LEN                 12
+#define configTICK_TYPE_WIDTH_IN_BITS           TICK_TYPE_WIDTH_32_BITS
+#define configIDLE_SHOULD_YIELD                 1
+#define configUSE_MUTEXES                       1
+#define configUSE_TASK_NOTIFICATIONS            1
+#define configQUEUE_REGISTRY_SIZE               0
+#define configUSE_TRACE_FACILITY                1
+#define configCHECK_FOR_STACK_OVERFLOW          2
+#define configUSE_MALLOC_FAILED_HOOK            0
+#define configUSE_IDLE_HOOK                     0
+#define configUSE_TICK_HOOK                     0
+#define configSUPPORT_DYNAMIC_ALLOCATION         1
+#define configSUPPORT_STATIC_ALLOCATION         0
+#define configKERNEL_PROVIDED_STATIC_MEMORY     0
+
+#define configUSE_TIMERS                        1
+#define configTIMER_TASK_PRIORITY               (configMAX_PRIORITIES - 1)
+#define configTIMER_QUEUE_LENGTH                10
+#define configTIMER_TASK_STACK_DEPTH            512
+
+#ifndef configUSE_TICKLESS_IDLE
+#define configUSE_TICKLESS_IDLE                 0
+#endif
+
+/* Cortex-M interrupt priorities: the M3 in QEMU implements 3 priority bits (8 levels). */
+#define configPRIO_BITS                         3
+#define configKERNEL_INTERRUPT_PRIORITY         (7 &lt;&lt; (8 - configPRIO_BITS))   /* 0xE0: lowest  */
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY    (5 &lt;&lt; (8 - configPRIO_BITS))   /* 0xA0          */
+/* ISRs that call FreeRTOS "FromISR" functions must have priority 0xA0..0xE0 (numerically &gt;= 0xA0).
+   ISRs at 0x00..0x80 are never masked by the kernel, but must not call FreeRTOS at all. */
+
+#define INCLUDE_vTaskDelay                      1
+#define INCLUDE_vTaskDelayUntil                 1
+#define INCLUDE_xTaskGetIdleTaskHandle          1
+#define INCLUDE_uxTaskGetStackHighWaterMark     1
+#define INCLUDE_xTimerPendFunctionCall          1
+#define INCLUDE_vTaskSuspend                    1
+#define INCLUDE_vTaskPrioritySet                1
+
+void rtos_assert(const char *file, int line);
+#define configASSERT(x) do { if (!(x)) rtos_assert(__FILE__, __LINE__); } while (0)
+
+/* map the port's handlers onto the names in our vector table */
+#define vPortSVCHandler     SVC_Handler
+#define xPortPendSVHandler  PendSV_Handler
+#ifndef RTOS_COUNT_TICKS
+#define xPortSysTickHandler SysTick_Handler
+#endif</code></pre>
+<pre><code class="language-bash">#!/bin/sh
+# build.sh &lt;main.c&gt; &lt;out.elf&gt; [extra flags]: FreeRTOS + our startup/UART for the AN385
+K=../ext/FreeRTOS-Kernel; BM=../bm
+arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -g -Wall -ffreestanding -nostdlib -T $BM/link.ld \
+  -I. -I$BM -I$K/include -I$K/portable/GCC/ARM_CM3 $3 \
+  $BM/startup.c $BM/uart.c rtos_common.c $1 \
+  $K/tasks.c $K/queue.c $K/list.c $K/timers.c $K/portable/GCC/ARM_CM3/port.c $K/portable/MemMang/heap_4.c \
+  -lc_nano -lgcc -o $2</code></pre>
+<p><code>rtos_common.c</code> provides <code>rtos_assert()</code>, which prints the file and line and exits QEMU, and a stack-overflow hook. Run with <code>qemu-system-arm -M mps2-an385 -icount shift=5 -nographic -kernel isr.elf -serial stdio -monitor none -semihosting-config enable=on,target=native</code>:</p>
+<pre><code class="language-text">Timer0 every 10.37 ms; a priority-1 task keeps the CPU busy the whole time
+task notification + portYIELD_FROM_ISR: 48 events; task starts after min 7 us, avg 7 us, max 8 us
+task notification, no yield          : 48 events; task starts after min 11 us, avg 479 us, max 971 us
+queue send + portYIELD_FROM_ISR      : 48 events; task starts after min 10 us, avg 10 us, max 11 us
+handler below a busy task's priority : 48 events; task starts after min 7 us, avg 955 us, max 2861 us
+now raising Timer0's priority above configMAX_SYSCALL_INTERRUPT_PRIORITY...
+configASSERT failed: port.c line 803</code></pre>
+<h2 id="result-1-the-yield-is-the-whole-story">Result 1: the yield is the whole story</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="With portYIELD_FROM_ISR, the ISR returns directly into the woken handler task: 7 µs. Without it, the ISR returns to the busy task that was interrupted, and the handler waits for the next 1 ms tick interrupt to be scheduled: average 479 µs, up to 971 µs.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">with portYIELD_FROM_ISR: 7 µs</text>
+<rect class="wn" x="0" y="26" width="60" height="34" rx="4"/><text class="s" x="8" y="48">ISR</text>
+<rect class="sg" x="64" y="26" width="200" height="34" rx="4"/><text class="s" x="72" y="48">handler task runs</text>
+<text class="h" x="0" y="100">without it: avg 479 µs, max 971 µs</text>
+<rect class="wn" x="0" y="112" width="60" height="34" rx="4"/><text class="s" x="8" y="134">ISR</text>
+<rect class="b" x="64" y="112" width="330" height="34" rx="4"/><text class="s" x="72" y="134">busy task resumes (handler is ready, waiting)</text>
+<rect class="cu" x="398" y="112" width="60" height="34" rx="4"/><text class="s" x="404" y="134">tick</text>
+<rect class="sg" x="462" y="112" width="178" height="34" rx="4"/><text class="s" x="470" y="134">handler runs</text>
+<text class="s" x="0" y="184">The woken task is ready either way. The yield asks for a context switch on the way out of the</text>
+<text class="s" x="0" y="204">interrupt (PendSV); without it, the next scheduling decision is at the next tick.</text>
+</g></svg><figcaption>One line decided between 7 µs and up to a millisecond.</figcaption></figure>
+<p>With the notification followed by <code>portYIELD_FROM_ISR(woken)</code>, the handler task was running 7 µs after the timer fired, on every one of 48 events (min 7, max 8). Remove the yield and the same task took 11 µs to 971 µs, average 479 µs.</p>
+<p>The reason: <code>vTaskNotifyGiveFromISR</code> makes the handler task <em>ready</em> and sets <code>woken</code> to <code>pdTRUE</code> because it outranks the task that was interrupted. But only <code>portYIELD_FROM_ISR</code> actually requests a context switch, by pending the PendSV exception, which runs as soon as the ISR returns and switches straight to the handler task (see <a href="rtos-context-switch-cortex-m.html">RTOS context switching on Cortex-M</a>). Without it, the ISR returns to the busy task, and the scheduler next looks at the ready list at the following tick interrupt, which is on average half a tick away and at most a whole tick. The average of 479 µs and maximum of 971 µs are exactly that. (FreeRTOS also notes the missed yield in a flag and switches at the next kernel call or tick.) Nothing breaks without the yield, which is what makes this bug so common: the system works, just a millisecond late.</p>
+
+<h2 id="result-2-notifications-are-lighter-than-queues">Result 2: notifications are lighter than queues</h2>
+<p>Sending the timer value through a queue with <code>xQueueSendFromISR</code> (plus the yield) took 10 µs instead of 7. A queue copies the item in and out and manages lists of waiting senders and receivers; a direct-to-task notification just updates a counter inside the target task's control block. Under QEMU's instruction-count timing, the difference is about 3 µs of extra instructions: roughly 90 more instructions per hand-off.</p>
+<p>Use a notification when one interrupt wakes one task and the "message" is a count or a few event bits. Use a queue when there are several producers or consumers, or real data to pass; a stream buffer when the data is a byte stream (see <a href="rtos-semaphore-mutex-queue.html">semaphores, mutexes and queues</a>).</p>
+
+<h2 id="result-3-task-priority-decides-when-the-work-runs">Result 3: task priority decides when the work runs</h2>
+<p>In the fourth run, a task at priority 3 alternates 3 ms of busy work with 2 ms of sleep, and the handler is lowered to priority 2. When an event arrived while the priority-3 task was sleeping, the handler still started in 7 µs. When it arrived during a busy burst, the handler waited for the burst to end: average 955 µs, maximum 2861 µs, just under the 3 ms burst.</p>
+<p><code>portYIELD_FROM_ISR</code> switches only if the woken task is the highest-priority ready task. Interrupt priority determines how quickly the ISR runs; task priority determines when the deferred work runs. Real-time analysis of an RTOS design is largely about the second one, with techniques like <a href="rate-monotonic-scheduling-analysis.html">rate-monotonic analysis</a> to check every task meets its deadline.</p>
+
+<h2 id="result-4-the-assert-that-saves-you">Result 4: the assert that saves you</h2>
+<p>Finally, the program raised Timer0's NVIC priority to 0x40, more urgent than <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code>, while its ISR kept calling <code>vTaskNotifyGiveFromISR</code>. The very first interrupt stopped the system:</p>
+<pre><code class="language-text">configASSERT failed: port.c line 803</code></pre>
+<p>That line is in <code>vPortValidateInterruptPriority()</code>, which every <code>...FromISR</code> function calls when <code>configASSERT</code> is defined. It reads the active interrupt's priority from the NVIC and asserts that it's at or below the limit:</p>
+<pre><code class="language-c">configASSERT( ucCurrentPriority &gt;= ucMaxSysCallPriority );</code></pre>
+<p>Without this check, the ISR would run even inside the kernel's critical sections and modify the ready lists while the kernel was halfway through changing them. The symptom would be a corrupted list and a crash minutes or days later, somewhere completely unrelated. The FreeRTOS source comments point out the most common way to get here: leaving an interrupt at its reset default of 0, which is the most urgent priority there is. Always set the priority of every interrupt that uses FreeRTOS, and always develop with <code>configASSERT</code> enabled.</p>
+
+<h2 id="rules-for-isr-to-task-hand-off">Rules for ISR-to-task hand-off</h2>
+<ul>
+<li><strong>Acknowledge first.</strong> Clear the peripheral's interrupt flag before draining its data, or you can lose events (see the bug in <a href="bare-metal-uart-driver.html">the bare-metal UART driver</a>).</li>
+<li><strong>Do the minimum</strong> in the ISR: capture timestamps and data that won't wait, then wake a task.</li>
+<li><strong>Always pass <code>&amp;woken</code> and call <code>portYIELD_FROM_ISR(woken)</code></strong> at the end of the ISR.</li>
+<li><strong>Set interrupt priorities explicitly</strong>, numerically ≥ <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code> for any ISR that calls FreeRTOS. Use the more urgent levels only for ISRs that never touch the kernel.</li>
+<li><strong>Give the handler task a priority that matches its deadline</strong>, not "whatever is free".</li>
+<li><strong>Prefer task notifications</strong> for one-to-one wake-ups; queues and stream buffers for data.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Interrupt handlers should acknowledge the hardware, capture what can't wait, and wake a task with a <code>FromISR</code> call. On a Cortex-M3 under FreeRTOS, a hardware timer measured the hand-off. A task notification plus <code>portYIELD_FROM_ISR</code> started the handler task 7 µs after the event; a queue took 10 µs. Leaving out the yield made the task wait for the next tick: 479 µs on average and up to 971 µs. A handler task below a busy task's priority waited up to 2.9 ms. And an ISR more urgent than <code>configMAX_SYSCALL_INTERRUPT_PRIORITY</code> calling a <code>FromISR</code> function was stopped immediately by <code>configASSERT</code> in <code>vPortValidateInterruptPriority()</code>.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="stack-overflow-detection.html"><small>Previous in RTOS & VxWorks</small><span>Stack Overflows: Canaries, Guard Pages, Painting and the MPU</span></a><a class="pn next" href="rtos-software-timers-tickless-idle.html"><small>Next in RTOS & VxWorks</small><span>RTOS Software Timers and Tickless Idle</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
