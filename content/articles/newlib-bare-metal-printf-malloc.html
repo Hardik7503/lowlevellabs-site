@@ -1,0 +1,205 @@
+<!--meta
+title: printf and malloc on Bare Metal: Retargeting newlib
+description: How the embedded C library newlib reaches your hardware: the _write and _sbrk hooks, newlib-nano vs full newlib, why %f prints nothing without -u _printf_float, and what each choice costs in flash, measured (1.1 KB with no library, 7.7 KB with nano printf, 21.8 KB with float support, 28.8 KB with full newlib). Plus how malloc grows the heap with _sbrk, the 1 KB stdout buffer printf allocates behind your back, and what changes under an RTOS.
+topic: firmware
+date: 2026-12-25
+read: 13 min read
+order: 110
+lede: On a microcontroller, printf has nowhere to go. There's no terminal, no file descriptor, no operating system, just a C library waiting for someone to tell it how to output a character. That someone is you, through a handful of functions called syscall stubs. Here we connect newlib's printf and malloc to a Cortex-M3's UART and RAM, and measure exactly what the convenience costs.
+-->
+<h2>Who implements printf?</h2>
+<p>The GNU Arm toolchain (<code>arm-none-eabi-gcc</code>) ships with <strong>newlib</strong>, a C library designed for systems without an operating system. It implements <code>printf</code>'s formatting, <code>malloc</code>'s bookkeeping, <code>string.h</code> and the rest, but whenever it needs the outside world, it calls a small set of functions with fixed names that the application must provide:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="Layers: your code calls printf and malloc; newlib formats text and manages the heap; at the bottom newlib calls _write to output bytes and _sbrk to get more heap memory; you implement those to drive the UART and hand out RAM between the end of bss and the stack.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="640" height="44" rx="8"/><text class="m" x="16" y="27">printf("%d", x);     p = malloc(100);</text>
+<rect class="cu" x="0" y="64" width="640" height="54" rx="8"/><text class="h" x="16" y="88">newlib</text><text class="s" x="90" y="88">formatting, stdio buffering, malloc's free lists, string functions</text><text class="s" x="90" y="106">no hardware knowledge at all</text>
+<rect class="sg" x="0" y="138" width="310" height="54" rx="8"/><text class="m" x="16" y="162">_write(fd, buf, len)</text><text class="s" x="16" y="182">you: send bytes to the UART</text>
+<rect class="sg" x="330" y="138" width="310" height="54" rx="8"/><text class="m" x="346" y="162">_sbrk(increment)</text><text class="s" x="346" y="182">you: hand out RAM for the heap</text>
+<path class="ln" d="M320 44v20M155 118v20M485 118v20"/>
+<text class="s" x="0" y="222">plus _read, _close, _lseek, _fstat, _isatty, _exit, _kill, _getpid: mostly trivial</text>
+</g></svg><figcaption>newlib does the work; a few functions you write connect it to the hardware.</figcaption></figure>
+<p>These are named after the Unix system calls they replace, which is why they're called <strong>syscall stubs</strong>. A toolchain option, <code>--specs=nosys.specs</code>, supplies do-nothing versions of all of them, which is useful for getting a program to link. To make output appear, you write at least <code>_write</code> yourself.</p>
+
+<h2>The stubs</h2>
+<p>This runs on the QEMU MPS2 AN385 (Cortex-M3) project from <a href="bare-metal-uart-driver.html">the bare-metal UART driver</a>, whose linker script defines <code>_heap_start</code> (just after <code>.bss</code>) and <code>_heap_end</code> (16 KB below the top of RAM, leaving that for the stack):</p>
+```c
+/* syscalls.c: the hooks newlib calls when there is no operating system underneath. */
+#include <errno.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include "uart.h"
+
+int _write(int fd, const char *buf, int len)          /* printf, puts, fwrite end up here */
+{
+    (void)fd;
+    for (int i = 0; i < len; i++) { if (buf[i] == '\n') uart_putc('\r'); uart_putc(buf[i]); }
+    return len;
+}
+
+extern char _heap_start, _heap_end;                    /* from the linker script */
+static char *brk = &_heap_start;
+unsigned sbrk_calls;
+
+void *_sbrk(int incr)                                  /* malloc asks for more memory here */
+{
+    sbrk_calls++;
+    if (brk + incr > &_heap_end) { errno = ENOMEM; return (void *)-1; }   /* would hit the stack */
+    char *old = brk;
+    brk += incr;
+    return old;
+}
+
+int _read(int fd, char *buf, int len) { (void)fd; (void)buf; (void)len; return 0; }
+int _close(int fd) { (void)fd; return -1; }
+int _lseek(int fd, int off, int whence) { (void)fd; (void)off; (void)whence; return 0; }
+int _fstat(int fd, struct stat *st) { (void)fd; st->st_mode = S_IFCHR; return 0; }   /* a terminal: line buffered */
+int _isatty(int fd) { (void)fd; return 1; }
+void _exit(int code) { (void)code; for (;;) ; }
+int _kill(int pid, int sig) { (void)pid; (void)sig; errno = EINVAL; return -1; }
+int _getpid(void) { return 1; }
+```
+<ul>
+<li><strong><code>_write</code></strong> receives already-formatted bytes and sends them out. It ignores <code>fd</code>, so stdout and stderr both go to the UART; a richer version could send stderr elsewhere.</li>
+<li><strong><code>_sbrk</code></strong> is the heap's only source of memory. <code>malloc</code> calls it to extend the heap, and it moves a "break" pointer upward through free RAM, refusing (with <code>ENOMEM</code>) once it would run into the area reserved for the stack. Without that check, the heap silently grows into the stack, and the program corrupts itself.</li>
+<li><strong><code>_fstat</code></strong> reporting a character device (<code>S_IFCHR</code>) and <code>_isatty</code> returning 1 make newlib treat stdout as a terminal, so output is line-buffered: it appears at each newline instead of when a buffer fills.</li>
+</ul>
+
+<h2>The test program</h2>
+```c
+/* main_newlib.c: printf and malloc on bare metal through newlib, retargeted to the UART. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "cm3.h"
+#include "uart.h"
+
+extern char _heap_start, _heap_end;
+extern unsigned sbrk_calls;
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    printf("printf works: %d %s 0x%08lx\n", 42, "bytes", (unsigned long)0xDEADBEEF);
+#ifdef WITH_FLOAT
+    printf("float: %.3f\n", 3.14159);
+#else
+    printf("float without _printf_float: [%.3f]\n", 3.14159);
+#endif
+    printf("heap: %p - %p (%lu KB)\n", (void *)&_heap_start, (void *)&_heap_end,
+           (unsigned long)(&_heap_end - &_heap_start) / 1024);
+    char *a = malloc(100), *b = malloc(1000), *c = malloc(10000);
+    printf("malloc(100)   = %p\nmalloc(1000)  = %p\nmalloc(10000) = %p\n", (void *)a, (void *)b, (void *)c);
+    printf("_sbrk called %u times so far\n", sbrk_calls);
+    free(b);
+    char *d = malloc(900);
+    printf("free(1000 B block), then malloc(900) = %p (reused: %s)\n", (void *)d, d == b ? "yes" : "no");
+    size_t total = 0; void *p;
+    while ((p = malloc(256 * 1024)) != NULL) total += 256 * 1024;
+    printf("allocated another %lu KB in 256 KB blocks before malloc returned NULL\n", (unsigned long)total / 1024);
+    printf("_sbrk called %u times in total\n", sbrk_calls);
+    qemu_exit();
+    return 0;
+}
+```
+<p>We built it three ways. With <code>-nostartfiles</code> our own startup code is used, and the library comes from the spec file:</p>
+```bash
+B="-mcpu=cortex-m3 -mthumb -O2 -g -Wall -T link.ld -nostartfiles"
+arm-none-eabi-gcc $B --specs=nano.specs startup.c uart.c syscalls.c main_newlib.c -o nl_nano.elf
+arm-none-eabi-gcc $B --specs=nano.specs -u _printf_float -DWITH_FLOAT startup.c uart.c syscalls.c main_newlib.c -o nl_nanof.elf -lm
+arm-none-eabi-gcc $B -DWITH_FLOAT startup.c uart.c syscalls.c main_newlib.c -o nl_full.elf -lm
+```
+
+<h2>The bill</h2>
+```text
+$ arm-none-eabi-size uart.elf irq.elf nl_nano.elf nl_nanof.elf nl_full.elf
+   text	   data	    bss	    dec	    hex	filename
+   1096	      4	      4	   1104	    450	uart.elf
+   1948	      0	    152	   2100	    834	irq.elf
+   7740	     96	    332	   8168	   1fe8	nl_nano.elf
+  21760	    460	    336	  22556	   581c	nl_nanof.elf
+  28832	   1724	    380	  30936	   78d8	nl_full.elf
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Flash used: UART-only program 1,096 bytes; with newlib-nano printf 7,740 bytes; nano with floating-point printf 21,760 bytes; full newlib 28,832 bytes.">
+<g transform="translate(20,10)">
+<rect class="sg" x="180" y="10" width="13" height="34"/><text class="s" x="0" y="32">no C library</text><text class="m" x="205" y="32">1 096 B</text>
+<rect class="cu" x="180" y="56" width="90" height="34"/><text class="s" x="0" y="78">newlib-nano printf</text><text class="m" x="282" y="78">7 740 B</text>
+<rect class="wn" x="180" y="102" width="254" height="34"/><text class="s" x="0" y="124">nano + float printf</text><text class="m" x="446" y="124">21 760 B</text>
+<rect class="wn" x="180" y="148" width="337" height="34"/><text class="s" x="0" y="170">full newlib</text><text class="m" x="530" y="170">28 832 B</text>
+<text class="s" x="0" y="208">.text, the same program each time</text>
+</g></svg><figcaption>The same "hello, printf and malloc" program with different library choices.</figcaption></figure>
+<p>The UART-only program from the earlier article, which prints with its own <code>uart_puts</code>, is 1.1 KB. Using newlib-nano's <code>printf</code> and <code>malloc</code> costs 7.7 KB. Where does it go? The largest functions in each build (<code>arm-none-eabi-nm --size-sort -S</code>):</p>
+```text
+newlib-nano:        _vfprintf_r 600, _vfiprintf_r 600, _printf_i 644, __sfvwrite_r 748, _printf_common 290, __sflush_r 276
+nano + float:       _dtoa_r 3764, __aeabi_dadd 630, __aeabi_dsub 634, _printf_i 644, __sfvwrite_r 748
+full newlib:        _vfprintf_r 5236, _dtoa_r 3736, _vfiprintf_r 2760, _malloc_r 1370, _realloc_r 842
+```
+<ul>
+<li><strong>newlib-nano</strong> (<code>--specs=nano.specs</code>) is a size-optimised variant: a simpler <code>printf</code>, a smaller <code>malloc</code>, and stdio without wide characters and other rarely used features. It's the right default for microcontrollers.</li>
+<li><strong>Floating-point printf</strong> adds 14 KB. <code>_dtoa_r</code>, which converts a double to decimal digits, is 3.7 KB by itself, and since the Cortex-M3 has no FPU, every double operation it uses comes from the software floating-point library (<code>__aeabi_dadd</code> and friends).</li>
+<li><strong>Full newlib</strong> is 28.8 KB, with a 5.2 KB <code>printf</code> engine supporting everything in the standard, and also needs 1.7 KB of initialised data (its larger reentrancy structure).</li>
+</ul>
+
+<h2>The silent trap: %f prints nothing</h2>
+<p>Here's the output of the nano build, without float support:</p>
+```text
+printf works: 42 bytes 0xdeadbeef
+float without _printf_float: []
+heap: 0x200001b0 - 0x203fc000 (4079 KB)
+malloc(100)   = 0x200005c0
+malloc(1000)  = 0x20000628
+malloc(10000) = 0x20000a18
+_sbrk called 5 times so far
+free(1000 B block), then malloc(900) = 0x20000628 (reused: yes)
+allocated another 3840 KB in 256 KB blocks before malloc returned NULL
+_sbrk called 22 times in total
+```
+<p>Line 2: <code>printf("[%.3f]", 3.14159)</code> printed <code>[]</code>. No warning at compile time, no error at run time; the value simply isn't there. newlib-nano leaves floating-point formatting out unless you force the linker to include it with <code>-u _printf_float</code> (and <code>-u _scanf_float</code> for <code>scanf</code>). With it, the same line printed <code>float: 3.142</code>. If you only need a few decimals, printing a scaled integer (<code>printf("%ld.%03ld", v / 1000, v % 1000)</code>) avoids the 14 KB entirely; see <a href="fixed-point-arithmetic-q-format.html">fixed-point arithmetic</a>.</p>
+
+<h2>Watching the heap</h2>
+<p>All three builds behaved the same way in the heap tests (addresses differ only because the libraries' data sizes differ):</p>
+```text
+printf works: 42 bytes 0xdeadbeef
+float: 3.142
+heap: 0x20000838 - 0x203fc000 (4077 KB)
+malloc(100)   = 0x20000d10
+malloc(1000)  = 0x20000d78
+malloc(10000) = 0x20001168
+_sbrk called 4 times so far
+free(1000 B block), then malloc(900) = 0x20000d78 (reused: yes)
+allocated another 3840 KB in 256 KB blocks before malloc returned NULL
+_sbrk called 20 times in total
+```
+<ul>
+<li><strong>Reuse:</strong> after freeing the 1000-byte block, <code>malloc(900)</code> returned the same address. The allocator keeps freed blocks on a list and reuses them first.</li>
+<li><strong>Growth:</strong> by the time the first three blocks existed, <code>_sbrk</code> had been called 4 times (stdout's buffer, below, was one of the first allocations); after that, once for each 256 KB block, 20 calls in total with the last one refused. When <code>_sbrk</code> refused, <code>malloc</code> returned <code>NULL</code> after fifteen 256 KB blocks, 3840 KB: the heap is just under 4 MB here, so a sixteenth didn't fit.</li>
+<li><strong>The missing kilobyte:</strong> the heap starts at <code>0x20000838</code>, but the first block is at <code>0x20000d10</code>, over a kilobyte later.</li>
+</ul>
+<p>That last one deserves a test. We allocated before printing anything, then again after:</p>
+```text
+heap start 0x200001b0, malloc before any printf = 0x200001b8
+malloc after printf = 0x20000628
+```
+<p>Before any <code>printf</code>, the first block sits right at the start of the heap (plus an 8-byte header). The first <code>printf</code> allocated stdout's buffer, 1 KB (<code>BUFSIZ</code>), from the heap, which is why the second block lands that much further on. If you don't want the C library allocating memory at all, make stdout unbuffered (<code>setvbuf(stdout, NULL, _IONBF, 0)</code>) before the first output, or don't use stdio.</p>
+
+<h2>Under an RTOS</h2>
+<p>newlib was written for single-threaded systems, and two things change when an RTOS runs several tasks:</p>
+<ul>
+<li><strong>malloc needs a lock.</strong> newlib calls <code>__malloc_lock()</code> and <code>__malloc_unlock()</code> around heap operations; by default they do nothing. Implement them with a mutex or by suspending the scheduler, or use the RTOS's own allocator instead (see <a href="rtos-memory-allocation-heaps-pools.html">RTOS memory allocation</a>).</li>
+<li><strong>Per-task state.</strong> <code>errno</code>, stdio buffers and <code>strtok</code>'s state live in a <code>struct _reent</code>. FreeRTOS can switch it per task (<code>configUSE_NEWLIB_REENTRANT</code>); otherwise tasks calling <code>printf</code> concurrently will interleave or corrupt each other's buffers. Many projects simply allow only one task to print, through a queue.</li>
+<li><strong><code>_write</code> must not be called from an interrupt</strong> if it busy-waits on the UART: a long message would stall every lower-priority interrupt.</li>
+</ul>
+
+<h2>Choosing</h2>
+<table>
+<thead><tr><th>Option</th><th>Flash</th><th>Use when</th></tr></thead>
+<tbody>
+<tr><td>Own <code>puts</code>/hex/decimal routines</td><td>well under 1 KB</td><td>tiny parts, boot loaders, fault handlers</td></tr>
+<tr><td>newlib-nano, integer printf</td><td>+~7 KB</td><td>most microcontroller applications</td></tr>
+<tr><td>newlib-nano + <code>_printf_float</code></td><td>+~21 KB</td><td>you really need <code>%f</code> and have the flash</td></tr>
+<tr><td>Full newlib</td><td>+~28 KB</td><td>larger parts, porting existing code</td></tr>
+<tr><td>A small standalone printf library</td><td>a few KB</td><td>small, reentrant, no heap, often with float</td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>newlib formats and allocates, but reaches the hardware only through syscall stubs you write: <code>_write</code> to send bytes (here, to the UART) and <code>_sbrk</code> to hand out heap memory between <code>.bss</code> and the stack, refusing before the two collide. On a Cortex-M3, a 1.1 KB program grew to 7.7 KB with newlib-nano's <code>printf</code> and <code>malloc</code>, 21.8 KB with float formatting, and 28.8 KB with full newlib. Without <code>-u _printf_float</code>, <code>%f</code> silently printed nothing. The first <code>printf</code> took 1 KB of heap for stdout's buffer before our first <code>malloc</code>. Under an RTOS, add malloc locks and keep printing to one task.</p></div>

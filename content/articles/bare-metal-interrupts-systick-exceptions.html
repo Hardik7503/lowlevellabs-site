@@ -1,0 +1,257 @@
+<!--meta
+title: Interrupts on Bare Metal: SysTick, the Exception Frame and Fault Handlers
+description: Hands-on Cortex-M3 interrupts with no OS: configure SysTick for a 1 ms tick, capture and decode the eight registers the hardware stacks on exception entry (every value traced back to the disassembly), read EXC_RETURN, watch a higher-priority interrupt preempt SysTick and a masked interrupt run the instant it's unmasked, and write a fault handler that reports the exact faulting instruction. All run on QEMU's MPS2 AN385 with real output.
+topic: firmware
+date: 2026-12-25
+read: 14 min read
+order: 105
+lede: On a Cortex-M, an interrupt handler is an ordinary C function. The hardware does the rest: it saves registers, finds the handler, and arranges for an ordinary return to resume the interrupted code. In this article we catch that hardware in the act, dump the registers it saved, explain every value, test preemption and masking, and turn a crash into a one-line diagnosis.
+-->
+<h2>What happens on exception entry</h2>
+<p>When an interrupt or fault is taken, a Cortex-M3 does all of this in hardware, before the first instruction of your handler:</p>
+<ol>
+<li><strong>Stacks eight registers</strong> on the current stack: R0–R3, R12, LR, the return address (PC) and xPSR. Those are exactly the registers the C calling convention lets a function clobber, so the handler can be a normal C function; anything else it uses, the compiler saves itself.</li>
+<li><strong>Reads the handler address</strong> from the vector table (entry 15 for SysTick, entry 16 + <em>n</em> for IRQ <em>n</em>), in parallel with the stacking.</li>
+<li><strong>Loads LR with an EXC_RETURN code</strong>, a magic value starting <code>0xFFFFFF..</code>. When the handler returns with an ordinary <code>bx lr</code>, the core recognises it and unstacks the eight registers.</li>
+<li><strong>Switches to Handler mode</strong> and the main stack pointer (MSP), and records the exception number in IPSR.</li>
+</ol>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 280" role="img" aria-label="The stack after exception entry: at the original stack pointer the hardware pushes xPSR, PC (return address), LR, R12, R3, R2, R1, R0, eight words, 32 bytes. LR is loaded with EXC_RETURN 0xFFFFFFF9, meaning return to Thread mode using the main stack.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">stack, growing down</text>
+<rect class="b" x="0" y="26" width="200" height="26"/><text class="m" x="10" y="44">xPSR</text>
+<rect class="wn" x="0" y="52" width="200" height="26"/><text class="m" x="10" y="70">PC (return addr)</text>
+<rect class="b" x="0" y="78" width="200" height="26"/><text class="m" x="10" y="96">LR</text>
+<rect class="b" x="0" y="104" width="200" height="26"/><text class="m" x="10" y="122">R12</text>
+<rect class="b" x="0" y="130" width="200" height="26"/><text class="m" x="10" y="148">R3</text>
+<rect class="b" x="0" y="156" width="200" height="26"/><text class="m" x="10" y="174">R2</text>
+<rect class="b" x="0" y="182" width="200" height="26"/><text class="m" x="10" y="200">R1</text>
+<rect class="b" x="0" y="208" width="200" height="26"/><text class="m" x="10" y="226">R0</text>
+<text class="s" x="210" y="44">← higher address (SP before)</text><text class="s" x="210" y="226">← SP in the handler (8 words lower)</text>
+<rect class="cu" x="380" y="80" width="260" height="110" rx="8"/><text class="h" x="394" y="104">LR = EXC_RETURN</text><text class="m" x="394" y="128">0xFFFFFFF9</text><text class="s" x="394" y="150">return to Thread mode,</text><text class="s" x="394" y="168">using the main stack (MSP)</text>
+<text class="s" x="0" y="262">"bx lr" with this value tells the core: unstack the frame and resume.</text>
+</g></svg><figcaption>The basic exception frame: eight words, pushed by hardware. (A core with an FPU may push 26 words instead.)</figcaption></figure>
+<p>The exception number, the priority rules and the masking registers are covered in <a href="cortex-m-nvic-interrupt-priorities.html">NVIC interrupt priorities</a>. Here we watch it all happen.</p>
+
+<h2>The test program</h2>
+<p>It runs on the same QEMU MPS2 AN385 (Cortex-M3, 25 MHz) project as <a href="bare-metal-uart-driver.html">the bare-metal UART driver</a>, reusing its startup code, linker script and UART driver. First, a header with the core registers it needs:</p>
+```c
+/* cm3.h: the few Cortex-M3 core registers these examples use (addresses from the ARMv7-M manual). */
+#pragma once
+#include <stdint.h>
+#define REG(a) (*(volatile uint32_t *)(a))
+
+#define SYST_CSR   REG(0xE000E010)   /* SysTick control: bit0 enable, bit1 interrupt, bit2 core clock */
+#define SYST_RVR   REG(0xE000E014)   /* reload value */
+#define SYST_CVR   REG(0xE000E018)   /* current value (counts down) */
+#define NVIC_ISER0 REG(0xE000E100)   /* write 1 to enable IRQ n */
+#define NVIC_ISPR0 REG(0xE000E200)   /* write 1 to make IRQ n pending */
+#define NVIC_IPR(n) (*(volatile uint8_t *)(0xE000E400 + (n)))  /* one priority byte per IRQ */
+#define SCB_SHPR3  REG(0xE000ED20)   /* priorities of PendSV (bits 23:16) and SysTick (31:24) */
+#define SCB_ICSR   REG(0xE000ED04)   /* bits 8:0 VECTACTIVE: number of the exception now running */
+#define SCB_CFSR   REG(0xE000ED28)   /* configurable fault status */
+#define SCB_HFSR   REG(0xE000ED2C)   /* hard fault status */
+#define SCB_SHCSR  REG(0xE000ED24)   /* bits 16-18 enable MemManage/BusFault/UsageFault handlers */
+
+/* Ask QEMU to exit, through ARM semihosting (needs -semihosting on the QEMU command line). */
+static inline void qemu_exit(void)
+{
+    register uint32_t r0 __asm__("r0") = 0x18;        /* SYS_EXIT */
+    register uint32_t r1 __asm__("r1") = 0x20026;     /* ADP_Stopped_ApplicationExit */
+    __asm__ volatile("bkpt 0xab" : : "r"(r0), "r"(r1) : "memory");
+}
+```
+<p><code>qemu_exit()</code> uses semihosting, a debug convention where a <code>bkpt 0xab</code> instruction asks the debugger (here QEMU) to do something on the target's behalf, so the program can end the emulation when it's done. The program itself:</p>
+```c
+/* main_irq.c: SysTick, the exception stack frame, NVIC priorities and preemption, UART RX
+   interrupts into a ring buffer, and a fault handler, on a Cortex-M3. */
+#include <stdint.h>
+#include "cm3.h"
+#include "uart.h"
+
+static volatile uint32_t ticks;
+static volatile uint32_t frame[8], exc_return, frame_sp;
+static volatile char log_buf[64]; static volatile int log_n;
+static void mark(char c) { log_buf[log_n++] = c; }           /* record the order things ran in */
+
+/* ---- SysTick: 1 ms tick. On tick 100, look at what the hardware pushed on entry. ---- */
+void SysTick_Handler(void)
+{
+    ticks++;
+    if (ticks == 100) {
+        uint32_t *sp, lr;
+        __asm__ volatile("mrs %0, msp\n\tmov %1, lr" : "=r"(sp), "=r"(lr));
+        /* our own prologue may have pushed registers below the frame; the compiler saved r4 and lr,
+           so find the hardware frame by its xPSR (Thumb bit 24 set) at offset 7 */
+        for (int off = 0; off < 8; off++)
+            if (sp[off + 7] & (1u << 24)) { sp += off; break; }
+        for (int i = 0; i < 8; i++) frame[i] = sp[i];
+        exc_return = lr; frame_sp = (uint32_t)sp;
+    }
+    if (ticks == 200) {                      /* preemption demo, inside a priority-0x80 handler */
+        mark('S');
+        NVIC_ISPR0 = 1u << 8;                /* pend IRQ 8 (priority 0x40: higher) -> runs NOW */
+        mark('s');
+    }
+}
+
+void IRQ8_Handler(void) { mark('8'); }
+
+/* ---- UART receive interrupt: move bytes into a ring buffer, nothing else ---- */
+static volatile char rx[32]; static volatile uint8_t rx_head, rx_tail;
+void UART0RX_Handler(void)
+{
+    int c;
+    uart_clear_rx_irq();                     /* clear FIRST, then drain: a byte arriving while we */
+    while ((c = uart_getc_nonblock()) >= 0) { rx[rx_head % 32] = (char)c; rx_head++; }  /* drain re-raises it */
+}
+
+/* ---- fault: print where it happened from the stacked frame ---- */
+void UsageFault_Handler(void)
+{
+    uint32_t *sp; __asm__ volatile("mrs %0, msp" : "=r"(sp));
+    for (int off = 0; off < 8; off++) if (sp[off + 7] & (1u << 24)) { sp += off; break; }
+    uart_puts("UsageFault! CFSR="); uart_puthex(SCB_CFSR);
+    uart_puts(" stacked PC="); uart_puthex(sp[6]); uart_puts("\n");
+    qemu_exit();
+}
+
+static void busy(uint32_t ms) { uint32_t t = ticks; while (ticks - t < ms) { __asm__ volatile("wfi"); } }
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    SCB_SHPR3 = (SCB_SHPR3 & 0x00FFFFFF) | (0x80u << 24);  /* SysTick priority 0x80 */
+    NVIC_IPR(8) = 0x40;                                     /* IRQ 8 priority 0x40 (higher) */
+    NVIC_IPR(0) = 0xC0;                                     /* UART RX priority 0xC0 (lower) */
+    NVIC_ISER0 = (1u << 0) | (1u << 8);                     /* enable UART RX and IRQ 8 */
+    uart_enable_rx_irq();
+
+    SYST_RVR = 25000 - 1;                                   /* 25 MHz / 25000 = 1 kHz */
+    SYST_CVR = 0;
+    SYST_CSR = 7;                                           /* core clock, interrupt, enable */
+
+    volatile uint32_t r0_marker = 0;
+    while (ticks < 120) { r0_marker++; }                    /* be busy when tick 100 arrives */
+    uart_puts("tick 100 interrupted main; hardware-stacked frame at "); uart_puthex(frame_sp); uart_puts(":\n");
+    static const char *names[8] = { "R0  ", "R1  ", "R2  ", "R3  ", "R12 ", "LR  ", "PC  ", "xPSR" };
+    for (int i = 0; i < 8; i++) { uart_puts("  "); uart_puts(names[i]); uart_puts(" "); uart_puthex(frame[i]); uart_puts("\n"); }
+    uart_puts("  EXC_RETURN in LR: "); uart_puthex(exc_return); uart_puts("\n");
+
+    busy(150);                                              /* tick 200 happens in here */
+    uart_puts("order at tick 200: ");
+    for (int i = 0; i < log_n; i++) uart_putc(log_buf[i]);
+    uart_puts("  (S = SysTick start, 8 = IRQ 8, s = SysTick end)\n");
+
+    log_n = 0;
+    __asm__ volatile("cpsid i");                            /* now the other way round: */
+    NVIC_ISPR0 = 1u << 8;                                   /* pend IRQ 8 with interrupts masked */
+    mark('m');
+    __asm__ volatile("cpsie i");                            /* it runs the moment they're unmasked */
+    mark('M');
+    uart_puts("masked then unmasked:  ");
+    for (int i = 0; i < log_n; i++) uart_putc(log_buf[i]);
+    uart_puts("  (m = still masked, 8 = IRQ 8, M = after cpsie)\n");
+
+    uint32_t t0 = ticks; busy(1000);
+    uart_puts("1000 ms busy-wait counted "); uart_putdec(ticks - t0); uart_puts(" SysTick interrupts\n");
+
+    uart_puts("received by interrupt: \"");
+    while (rx_tail != rx_head) { uart_putc(rx[rx_tail % 32]); rx_tail++; }
+    uart_puts("\"\n");
+
+    SCB_SHCSR |= 1u << 18;                                  /* enable the UsageFault handler */
+    uart_puts("executing an undefined instruction...\n");
+    __asm__ volatile("udf #0");
+    uart_puts("not reached\n");
+    return 0;
+}
+```
+<p>Built like the UART example and run with <code>printf "typed!" | qemu-system-arm -M mps2-an385 -nographic -kernel irq.elf -serial stdio -monitor none -semihosting-config enable=on,target=native</code>:</p>
+```text
+tick 100 interrupted main; hardware-stacked frame at 0x203fffb0:
+  R0   0x000000c0
+  R1   0x000061a7
+  R2   0x00000007
+  R3   0x00000063
+  R12  0x00000000
+  LR   0x0000038b
+  PC   0x000003a2
+  xPSR 0x81000000
+  EXC_RETURN in LR: 0xfffffff9
+order at tick 200: S8s  (S = SysTick start, 8 = IRQ 8, s = SysTick end)
+masked then unmasked:  m8M  (m = still masked, 8 = IRQ 8, M = after cpsie)
+1000 ms busy-wait counted 1000 SysTick interrupts
+received by interrupt: "typed!"
+executing an undefined instruction...
+UsageFault! CFSR=0x00010000 stacked PC=0x0000051e
+```
+
+<h2>SysTick: the 1 ms heartbeat</h2>
+<p>SysTick is a 24-bit down-counter built into every Cortex-M core, intended for exactly this: an OS or application tick. Three register writes configure it. The reload value is <em>N</em> − 1 for a period of <em>N</em> clocks, because the counter counts down to zero and then reloads: 25,000 − 1 gives 1 kHz from the 25 MHz core clock. Writing CSR = 7 selects the core clock, enables the interrupt and starts the counter.</p>
+<p>The one-second check counted exactly 1000 SysTick interrupts in a 1000 ms busy-wait. That's trivially true here, because the wait was measured with the same ticks; on real hardware you'd compare against an independent clock to check the configuration. Note the reload's 24-bit limit: at 25 MHz the longest possible period is 2<sup>24</sup>/25 MHz ≈ 671 ms, which matters for <a href="rtos-software-timers-tickless-idle.html">tickless idle</a>.</p>
+
+<h2>Decoding the exception frame</h2>
+<p>On tick 100, the SysTick handler copied the frame the hardware had stacked. Each value can be explained from the disassembly of <code>main()</code>:</p>
+```text
+ 38a:  2300        movs   r3, #0
+ 38c:  f246 11a7   movw   r1, #24999         @ 0x61a7
+ 390:  2207        movs   r2, #7
+ ...
+ 394:  6169        str    r1, [r5, #20]      @ SYST_RVR = 24999
+ 396:  61ab        str    r3, [r5, #24]      @ SYST_CVR = 0
+ 398:  612a        str    r2, [r5, #16]      @ SYST_CSR = 7
+ 39a:  9301        str    r3, [sp, #4]       @ r0_marker = 0
+ 39c:  6823        ldr    r3, [r4, #0]       @ r3 = ticks
+ 39e:  2b77        cmp    r3, #119
+ 3a0:  d805        bhi.n  3ae
+ 3a2:  9b01        ldr    r3, [sp, #4]       @ loop: r0_marker++
+ 3a4:  3301        adds   r3, #1
+ 3a6:  9301        str    r3, [sp, #4]
+ 3a8:  6823        ldr    r3, [r4, #0]
+ 3aa:  2b77        cmp    r3, #119
+ 3ac:  d9f9        bls.n  3a2
+```
+<table>
+<thead><tr><th>Stacked</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>PC</td><td><code>0x000003a2</code></td><td>The next instruction to run in the busy loop (<code>addr2line</code>: <code>main_irq.c:70</code>). The interrupt arrived after the <code>bls</code> at 0x3ac had branched back, so execution resumes at the top of the loop.</td></tr>
+<tr><td>R3</td><td><code>0x63</code> = 99</td><td>The value of <code>ticks</code> just loaded by <code>ldr r3,[r4]</code>: tick 99 had been read, and the interrupt for tick 100 arrived before the next read.</td></tr>
+<tr><td>R1</td><td><code>0x61a7</code> = 24999</td><td>Left over from <code>movw r1, #24999</code>: the SysTick reload value.</td></tr>
+<tr><td>R2</td><td><code>0x7</code></td><td>Left over from <code>movs r2, #7</code>: the value written to SYST_CSR.</td></tr>
+<tr><td>R0</td><td><code>0xc0</code></td><td>Left over from setting the UART interrupt's priority (0xC0) earlier in <code>main()</code>.</td></tr>
+<tr><td>LR</td><td><code>0x0000038b</code></td><td>main's LR at the time: the return address of the earlier <code>bl uart_enable_rx_irq</code> (0x38a, plus the Thumb bit). Stale, but saved anyway because the handler might change it.</td></tr>
+<tr><td>xPSR</td><td><code>0x81000000</code></td><td>Bit 24 (T) is set: Thumb state, always on Cortex-M. Bit 31 (N) is set: the last <code>cmp r3, #119</code> computed 99 − 119, a negative result.</td></tr>
+</tbody>
+</table>
+<p>And the handler's own LR was <code>0xFFFFFFF9</code>: return to Thread mode on the main stack. In an RTOS, tasks run on the process stack (PSP), and you'd see <code>0xFFFFFFFD</code> instead; on a core with an FPU, values ending in <code>E1</code>/<code>E9</code>/<code>ED</code> mean the larger frame including floating-point registers was stacked.</p>
+<p>The frame was at <code>0x203fffb0</code>: 32 bytes below where main's stack pointer was, near the top of RAM. Finding the frame from inside a C handler takes care, because the compiler's own prologue may push registers first. The test program finds it by the T bit in xPSR, which is set in every valid frame. Production fault handlers use a few lines of assembly that pass MSP or PSP (chosen by bit 2 of EXC_RETURN) to a C function instead, which is exact.</p>
+
+<h2>Preemption and masking, observed</h2>
+<p>SysTick was given priority 0x80, and the software-triggered IRQ 8 priority 0x40, which is more urgent (lower numbers are more urgent). On tick 200, the SysTick handler recorded 'S', pended IRQ 8 by writing to NVIC_ISPR0, and recorded 's'. The order recorded was <strong>S8s</strong>: IRQ 8 ran immediately, in the middle of the SysTick handler, and SysTick resumed afterwards. That's nested preemption, handled entirely by hardware: the core stacked a second frame on top of the first.</p>
+<p>Then, with interrupts masked by <code>cpsid i</code> (PRIMASK), main pended IRQ 8 again and recorded 'm', then unmasked and recorded 'M'. The order was <strong>m8M</strong>: the interrupt waited while masked, and ran the instant <code>cpsie i</code> executed, before the next instruction of main. A pending interrupt is never lost by masking; it's only delayed, and the time interrupts stay masked adds directly to every interrupt's worst-case latency.</p>
+
+<h2>A fault handler that tells you where</h2>
+<p>Faults are exceptions too. The program enables the UsageFault handler (otherwise it escalates to HardFault) and executes <code>udf #0</code>, a permanently undefined instruction. The handler printed:</p>
+```text
+UsageFault! CFSR=0x00010000 stacked PC=0x0000051e
+```
+<p>Bit 16 of the Configurable Fault Status Register is UNDEFINSTR: an undefined instruction. And the stacked PC, 0x51e, is exactly the faulting instruction:</p>
+```text
+$ arm-none-eabi-objdump -d irq.elf | grep -A1 udf
+ 51e:	de00      	udf	#0
+```
+<p>That's the whole technique for debugging a crash in the field: on any fault, log the stacked PC and LR plus CFSR, HFSR and (for memory faults) MMFAR or BFAR, then reset. <code>addr2line</code> on the PC gives the file and line. Common CFSR bits:</p>
+<table>
+<thead><tr><th>Bit</th><th>Name</th><th>Typical cause</th></tr></thead>
+<tbody>
+<tr><td>0, 1</td><td>IACCVIOL, DACCVIOL</td><td>MPU violation: stack overflow into a guard region, null pointer with the MPU set up</td></tr>
+<tr><td>8, 9</td><td>IBUSERR, PRECISERR</td><td>bus error: access to an address with nothing there</td></tr>
+<tr><td>10</td><td>IMPRECISERR</td><td>buffered write failed later: stacked PC is <em>after</em> the culprit</td></tr>
+<tr><td>16</td><td>UNDEFINSTR</td><td>undefined instruction, often a jump into data or a corrupted function pointer</td></tr>
+<tr><td>17</td><td>INVSTATE</td><td>branch to an even address (Thumb bit clear): a bad function pointer</td></tr>
+<tr><td>24, 25</td><td>UNALIGNED, DIVBYZERO</td><td>only if trapping is enabled in CCR</td></tr>
+</tbody>
+</table>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>On exception entry a Cortex-M3 stacks R0–R3, R12, LR, PC and xPSR, loads LR with an EXC_RETURN code, and jumps to the handler from the vector table, so handlers are plain C. SysTick with a reload of 24,999 gave a 1 kHz tick at 25 MHz. The frame captured on tick 100 could be explained value by value: PC 0x3a2 at the top of the busy loop, R3 = 99 ticks, xPSR with T and N set, EXC_RETURN 0xFFFFFFF9. A priority-0x40 interrupt pended inside the priority-0x80 SysTick handler ran immediately (S8s), and a pended interrupt waited out a PRIMASK mask and ran the moment it was cleared (m8M). A fault handler that prints the stacked PC and CFSR identified an undefined instruction at exactly 0x51e.</p></div>

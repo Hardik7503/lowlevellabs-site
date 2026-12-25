@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Super Loops, State Machines and Cooperative Schedulers | LowLevel Labs</title>
+<meta name="description" content="Three ways to structure bare-metal firmware without an RTOS, measured on a Cortex-M3: a blocking super loop (worst response 36 ms, 5 of 54 events lost), the same loop with the slow job split into a 1 ms state machine (worst 0.97 ms), and a fixed-rate cooperative scheduler (worst 4.1 ms, set by its longest task; a 10 ms task never more than 0.96 ms late). Plus the subtle tick-plus-counter timestamp race, and when it&#x27;s time for a preemptive RTOS.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/super-loop-cooperative-scheduler.html">
+<meta property="og:title" content="Super Loops, State Machines and Cooperative Schedulers"><meta property="og:description" content="Three ways to structure bare-metal firmware without an RTOS, measured on a Cortex-M3: a blocking super loop (worst response 36 ms, 5 of 54 events lost), the same loop with the slow job split into a 1 ms state machine (worst 0.97 ms), and a fixed-rate cooperative scheduler (worst 4.1 ms, set by its longest task; a 10 ms task never more than 0.96 ms late). Plus the subtle tick-plus-counter timestamp race, and when it&#x27;s time for a preemptive RTOS.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/super-loop-cooperative-scheduler.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/super-loop-cooperative-scheduler.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/super-loop-cooperative-scheduler.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Super Loops, State Machines and Cooperative Schedulers", "description": "Three ways to structure bare-metal firmware without an RTOS, measured on a Cortex-M3: a blocking super loop (worst response 36 ms, 5 of 54 events lost), the same loop with the slow job split into a 1 ms state machine (worst 0.97 ms), and a fixed-rate cooperative scheduler (worst 4.1 ms, set by its longest task; a 10 ms task never more than 0.96 ms late). Plus the subtle tick-plus-counter timestamp race, and when it's time for a preemptive RTOS.", "datePublished": "2026-12-25", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/firmware.html">Embedded firmware</a></div>
+<h1>Super Loops, State Machines and Cooperative Schedulers</h1>
+<p class="lede">Most small embedded programs are one big loop: read inputs, do some work, repeat. It's simple and it works, until one piece of work takes too long and everything else has to wait. We measured how long a bare-metal program takes to respond to an event under three different structures, and the difference between the simplest and the best was a factor of thirty-seven, with no operating system involved.</p>
+<div class="byline"><span>13 min read</span><span>25 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/super-loop-cooperative-scheduler.png" width="1600" height="840" alt="Cover diagram: Super Loops, State Machines and Cooperative Schedulers" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-experiment">The experiment</a></li><li><a href="#structure-1-the-blocking-super-loop">Structure 1: the blocking super loop</a></li><li><a href="#structure-2-the-super-loop-with-a-state-machine">Structure 2: the super loop with a state machine</a></li><li><a href="#structure-3-a-cooperative-scheduler">Structure 3: a cooperative scheduler</a></li><li><a href="#a-bug-we-hit-on-the-way-reading-the-time">A bug we hit on the way: reading the time</a></li><li><a href="#comparing-the-three">Comparing the three</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-experiment">The experiment</h2>
+<p>A "button press" interrupt arrives every 37 ms (simulated by the SysTick handler pending an interrupt; 37 isn't a multiple of anything else in the program, so presses land at every phase). The interrupt handler only records the time and sets a flag. The main code handles the press when it gets round to it, and we measure the delay. Meanwhile the program also has a slow job: 40 ms of work, like redrawing a display.</p>
+<p>It runs on a Cortex-M3 (QEMU's MPS2 AN385 board, the project from <a href="bare-metal-uart-driver.html">the bare-metal UART driver</a>), with QEMU's <code>-icount shift=5</code> option: emulated time advances by 32 ns per instruction instead of following the host's clock, so the results are deterministic and identical on every run. The full program:</p>
+<pre><code class="language-c">/* main_loop.c: how fast does a bare-metal program respond to an event?
+   An interrupt ("button press") arrives every 37 ms. We measure the time from the interrupt
+   to the moment the main code handles it, under three program structures. */
+#include &lt;stdint.h&gt;
+#include "cm3.h"
+#include "uart.h"
+
+static volatile uint32_t ticks;
+static uint32_t now_us(void)                                    /* ticks + position within the tick */
+{
+    uint32_t t, v, pend;
+    do { t = ticks; v = SYST_CVR; pend = SCB_ICSR &amp; (1u &lt;&lt; 26); } while (t != ticks);
+    if (pend &amp;&amp; v &gt; 12500) t++;               /* counter already wrapped, but the tick ISR hasn't run yet */
+    return t * 1000 + (25000 - 1 - v) / 25;
+}
+
+void SysTick_Handler(void)
+{
+    ticks++;
+    if (ticks % 37 == 0) NVIC_ISPR0 = 1u &lt;&lt; 8;                  /* simulate a button press */
+}
+
+static volatile uint32_t press_us; static volatile int pressed;
+void IRQ8_Handler(void) { press_us = now_us(); pressed = 1; }   /* the ISR only records the event */
+
+static uint32_t n, sum, worst;
+static void handle_press(void)
+{
+    uint32_t lat = now_us() - press_us;
+    pressed = 0; n++; sum += lat; if (lat &gt; worst) worst = lat;
+}
+static void report(const char *name)
+{
+    uart_puts(name); uart_puts(": "); uart_putdec(n); uart_puts(" presses, average ");
+    uart_putdec(sum / n); uart_puts(" us, worst "); uart_putdec(worst); uart_puts(" us\n");
+    n = sum = worst = 0;
+}
+static void spin_us(uint32_t us) { uint32_t t = now_us(); while (now_us() - t &lt; us) ; }
+
+/* the "slow job": e.g. redrawing a display, 40 ms of work every time round */
+static void slow_job_blocking(void) { spin_us(40000); }
+static int slow_step;                                           /* the same job as a state machine */
+static int slow_job_step(void) { spin_us(1000); return ++slow_step == 40 ? (slow_step = 0, 1) : 0; }
+
+/* cooperative scheduler: run each task when its period has elapsed; tasks must return quickly */
+typedef struct { uint32_t period_ms, next_ms; void (*fn)(void); } task_t;
+static uint32_t blink_n, blink_late_sum, blink_late_worst;
+static uint32_t release_ms;                                     /* when the running task became due */
+static void blink_task(void)                                    /* wants to run exactly every 10 ms */
+{
+    uint32_t late = now_us() - release_ms * 1000;
+    blink_n++; blink_late_sum += late; if (late &gt; blink_late_worst) blink_late_worst = late;
+}
+static void button_task(void) { if (pressed) handle_press(); }
+static void display_task(void) { spin_us(4000); }              /* a 4 ms chunk of the display work */
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    NVIC_IPR(8) = 0x40; NVIC_ISER0 = 1u &lt;&lt; 8;
+    SYST_RVR = 25000 - 1; SYST_CVR = 0; SYST_CSR = 7;           /* 1 ms SysTick */
+
+    pressed = 0; uint32_t end = ticks + 2000;                                /* 1. blocking super loop */
+    while (ticks &lt; end) { if (pressed) handle_press(); slow_job_blocking(); }
+    report("blocking super loop       ");
+
+    pressed = 0; end = ticks + 2000;                                         /* 2. super loop + state machine */
+    while (ticks &lt; end) { if (pressed) handle_press(); slow_job_step(); }
+    report("state machine, 1 ms steps ");
+
+    task_t tasks[] = { { 10, 0, blink_task }, { 1, 0, button_task }, { 20, 5, display_task } };
+    for (unsigned i = 0; i &lt; 3; i++) tasks[i].next_ms += ticks;
+    pressed = 0; end = ticks + 2000;                                         /* 3. cooperative scheduler */
+    while (ticks &lt; end) {
+        for (unsigned i = 0; i &lt; 3; i++)
+            if ((int32_t)(ticks - tasks[i].next_ms) &gt;= 0) {
+                release_ms = tasks[i].next_ms;                  /* due time, for measuring lateness */
+                tasks[i].next_ms += tasks[i].period_ms;         /* fixed rate: no drift */
+                tasks[i].fn();
+            }
+        __asm__ volatile("wfi");                                /* sleep until the next interrupt */
+    }
+    report("cooperative scheduler     ");
+    uart_puts("  10 ms blink task: "); uart_putdec(blink_n); uart_puts(" runs, average lateness ");
+    uart_putdec(blink_late_sum / blink_n); uart_puts(" us, worst "); uart_putdec(blink_late_worst); uart_puts(" us\n");
+    qemu_exit();
+    return 0;
+}</code></pre>
+<p>Output (identical on every run with <code>-icount</code>):</p>
+<pre><code class="language-text">blocking super loop       : 49 presses, average 18391 us, worst 36048 us
+state machine, 1 ms steps : 54 presses, average 486 us, worst 970 us
+cooperative scheduler     : 54 presses, average 537 us, worst 4131 us
+  10 ms blink task: 200 runs, average lateness 98 us, worst 957 us</code></pre>
+<h2 id="structure-1-the-blocking-super-loop">Structure 1: the blocking super loop</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Blocking super loop timeline: check the flag, then run the 40 ms slow job without returning. A press arriving just after the check waits almost the whole 40 ms. A second press arriving before the first is handled overwrites it and is lost.">
+<g transform="translate(20,10)">
+<path class="ln" d="M0 60h640"/>
+<rect class="sg" x="0" y="40" width="20" height="40"/><rect class="wn" x="20" y="40" width="280" height="40"/><rect class="sg" x="300" y="40" width="20" height="40"/><rect class="wn" x="320" y="40" width="280" height="40"/>
+<text class="s" x="80" y="65">slow job, 40 ms</text><text class="s" x="390" y="65">slow job, 40 ms</text>
+<path class="lc" d="M40 40v-20M296 40v-20"/><text class="s" x="30" y="14">press</text><text class="s" x="240" y="14">2nd press</text>
+<text class="s" x="0" y="110">check flag (green) only between jobs: a press waits up to 40 ms, and a second press</text>
+<text class="s" x="0" y="130">before the check overwrites the first. Measured: average 18.4 ms, worst 36.0 ms,</text>
+<text class="s" x="0" y="150">49 presses handled out of 54.</text>
+</g></svg><figcaption>Everything waits for the slowest thing in the loop.</figcaption></figure>
+<p>The loop checks for a press, then runs the 40 ms job to completion. A press that arrives just after the check waits for the whole job: the measured worst case was 36.0 ms (a little under 40 because presses are 37 ms apart and the phases never quite line up worse), and the average 18.4 ms, about half the job length, as you'd expect for events arriving at random moments.</p>
+<p>Worse, only 49 of the 54 presses were handled. When two presses arrive during one 40 ms job, the second sets a flag that's already set, and one press disappears. A single flag can't count. A counter or a queue fixes the loss, but not the delay.</p>
+
+<h2 id="structure-2-the-super-loop-with-a-state-machine">Structure 2: the super loop with a state machine</h2>
+<p>The cure is to stop the slow job from monopolising the loop. Split it into small steps that each return quickly, and remember where you are in a state variable:</p>
+<pre><code class="language-c">static int slow_step;                       /* where we are in the 40-step job */
+static int slow_job_step(void)              /* do 1 ms of work, then return */
+{
+    do_one_ms_of_work(slow_step);
+    return ++slow_step == 40 ? (slow_step = 0, 1) : 0;   /* 1 = job finished */
+}
+
+for (;;) {
+    if (pressed) handle_press();
+    slow_job_step();
+}</code></pre>
+<p>Now the loop comes round every millisecond. Measured worst case: <strong>0.97 ms</strong>, average 0.49 ms, and all 54 presses handled: 37 times better than the blocking loop, for the same total work. This is the essence of cooperative multitasking: <em>every</em> piece of work promises to return within a bounded time, and the system's response time is set by the longest step.</p>
+<p>Real jobs split naturally at points where they would otherwise wait: one line of a display, one block of a flash write, one state of a protocol. Writing them as explicit state machines (a <code>switch</code> on the state, each case doing a bit of work and setting the next state) is the classic bare-metal technique, and it makes the program's behaviour very predictable.</p>
+
+<h2 id="structure-3-a-cooperative-scheduler">Structure 3: a cooperative scheduler</h2>
+<p>Once there are several periodic jobs, a small scheduler keeps the loop tidy: a table of tasks, each with a period and the time it's next due, and a loop that runs whatever is due, then sleeps until the next tick.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Cooperative scheduler: a task table with blink every 10 ms, button every 1 ms, display every 20 ms taking 4 ms. Each tick the loop runs the due tasks in table order, then sleeps with WFI. A task that becomes due while display is running waits until display returns: lateness up to the longest task.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="0" width="250" height="130" rx="8"/><text class="h" x="14" y="24">task table</text>
+<text class="m" x="14" y="50">blink    10 ms</text><text class="m" x="14" y="72">button    1 ms</text><text class="m" x="14" y="94">display  20 ms</text><text class="s" x="14" y="116">(display runs 4 ms each time)</text>
+<rect class="cu" x="290" y="0" width="350" height="130" rx="8"/><text class="h" x="304" y="24">each tick</text>
+<text class="s" x="304" y="50">for each task: if now ≥ next_due,</text><text class="s" x="304" y="70">  release = next_due; next_due += period;</text><text class="s" x="304" y="90">  run it (it must return quickly)</text><text class="s" x="304" y="114">then WFI: sleep until the next interrupt</text>
+<text class="s" x="0" y="164">fixed rate (next_due += period) means no drift; a task that becomes due during display's</text>
+<text class="s" x="0" y="184">4 ms waits for it to return, so the worst-case delay is the longest task. Measured: button</text>
+<text class="s" x="0" y="204">worst 4.1 ms, blink at most 0.96 ms late.</text>
+</g></svg><figcaption>Run what's due, then sleep. Response time is bounded by the longest task.</figcaption></figure>
+<p>The scheduler in the program is a dozen lines. Two details matter:</p>
+<ul>
+<li><strong>Fixed-rate scheduling.</strong> The next due time is <code>next_due += period</code>, not <code>now + period</code>. The second version drifts: every bit of lateness pushes all future runs later. The first keeps a 10 ms task on a 10 ms grid forever. Our 10 ms blink task ran 200 times in 2 s, on average 0.1 ms late and at most 0.96 ms.</li>
+<li><strong>Sleep when idle.</strong> The <code>wfi</code> instruction stops the core until the next interrupt. In a cooperative scheduler the CPU is idle most of the time, and sleeping is how battery-powered devices last for years.</li>
+</ul>
+<p>The button's worst response was 4.1 ms: a press arriving just as the 4 ms display task starts has to wait for it to return. That's the fundamental limit of cooperative scheduling: <strong>no task can be interrupted by another task</strong>, so every task's worst-case latency includes the longest run of every other task. Interrupt handlers still run instantly, of course; it's the work they hand to the main code that waits.</p>
+
+<h2 id="a-bug-we-hit-on-the-way-reading-the-time">A bug we hit on the way: reading the time</h2>
+<p>The timestamps combine a 1 ms tick count with SysTick's current value, for microsecond resolution. The obvious version has a race:</p>
+<pre><code class="language-c">do { t = ticks; v = SYST_CVR; } while (t != ticks);   /* not enough */
+return t * 1000 + (25000 - 1 - v) / 25;</code></pre>
+<p>When SysTick reaches zero, the counter reloads <em>immediately</em>, but the interrupt that increments <code>ticks</code> runs a few instructions later. In that window, <code>ticks</code> is still the old value and the counter has started again from the top, so the time reads almost 1 ms too early, and an interval measured across it comes out 1 ms too long. The loop doesn't catch it because <code>ticks</code> hasn't changed yet. The fix checks whether the SysTick interrupt is pending (ICSR bit 26, PENDSTSET), which means the reload happened but wasn't counted:</p>
+<pre><code class="language-c">do { t = ticks; v = SYST_CVR; pend = SCB_ICSR &amp; (1u &lt;&lt; 26); } while (t != ticks);
+if (pend &amp;&amp; v &gt; 12500) t++;               /* counter already wrapped, but the tick ISR hasn't run yet */</code></pre>
+<p>The same race exists for every "software counter plus hardware counter" clock. In this experiment the fix turned out not to be what was distorting the results: an apparent 2 ms worst case was a press left over from the previous phase of the test, cleared by resetting the flag at the start of each phase. But it's a real bug, and the corrected version is the one to copy.</p>
+
+<h2 id="comparing-the-three">Comparing the three</h2>
+<table>
+<thead><tr><th>Structure</th><th>Worst response</th><th>Lost events</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td>Blocking super loop</td><td>36.0 ms</td><td>5 of 54</td><td>simplest; fine if every job is short</td></tr>
+<tr><td>Super loop + state machines</td><td>0.97 ms</td><td>0</td><td>long jobs must be rewritten as steps</td></tr>
+<tr><td>Cooperative scheduler</td><td>4.1 ms (= longest task)</td><td>0</td><td>tidy timing, easy sleep; tasks must still return quickly</td></tr>
+<tr><td>Preemptive RTOS</td><td>set by priority, not by other tasks' length</td><td>0</td><td>stacks per task, locking, more RAM and complexity</td></tr>
+</tbody>
+</table>
+<p>When the slow work can't reasonably be cut into short steps (a long computation, a protocol stack written to block, a library you don't control), or when one job's deadline is much tighter than another job's run time, a preemptive RTOS is the next step: a high-priority task runs as soon as it's ready, interrupting lower-priority tasks mid-way. That brings its own costs: a stack per task, shared data needing locks (see <a href="rtos-semaphore-mutex-queue.html">semaphores, mutexes and queues</a>), and <a href="rtos-priority-inversion.html">priority inversion</a>. See <a href="rtos-isr-deferred-processing.html">deferring work from ISRs to tasks</a> for the RTOS version of this experiment.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Without an RTOS, response time is set by the longest piece of work the main loop runs between checks. On a Cortex-M3, a super loop with a blocking 40 ms job responded to events in up to 36 ms and lost 5 of 54 because one flag can't count. Splitting the same job into 1 ms state-machine steps cut the worst case to 0.97 ms with nothing lost. A fixed-rate cooperative scheduler (<code>next_due += period</code>, <code>wfi</code> when idle) kept a 10 ms task within 0.96 ms of its schedule, but its event response was bounded by its longest task, 4.1 ms. Cooperative designs stay simple as long as every job returns quickly; when one can't, it's time for preemption.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="newlib-bare-metal-printf-malloc.html"><small>Previous in Embedded firmware</small><span>printf and malloc on Bare Metal: Retargeting newlib</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

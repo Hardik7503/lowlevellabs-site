@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTOS Software Timers and Tickless Idle | LowLevel Labs</title>
+<meta name="description" content="How FreeRTOS software timers work (the timer service task, its command queue, one-shot vs auto-reload, resetting a timeout), why a slow callback delays every other timer (a 30 ms callback made a 100 ms heartbeat up to 20 ms late), and how tickless idle cuts the tick interrupt: 2 seconds of idle took 2000 SysTick interrupts normally and 4 with configUSE_TICKLESS_IDLE, with the tick count still exactly right. Measured on a Cortex-M3 under QEMU.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rtos-software-timers-tickless-idle.html">
+<meta property="og:title" content="RTOS Software Timers and Tickless Idle"><meta property="og:description" content="How FreeRTOS software timers work (the timer service task, its command queue, one-shot vs auto-reload, resetting a timeout), why a slow callback delays every other timer (a 30 ms callback made a 100 ms heartbeat up to 20 ms late), and how tickless idle cuts the tick interrupt: 2 seconds of idle took 2000 SysTick interrupts normally and 4 with configUSE_TICKLESS_IDLE, with the tick count still exactly right. Measured on a Cortex-M3 under QEMU.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rtos-software-timers-tickless-idle.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rtos-software-timers-tickless-idle.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rtos-software-timers-tickless-idle.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "RTOS Software Timers and Tickless Idle", "description": "How FreeRTOS software timers work (the timer service task, its command queue, one-shot vs auto-reload, resetting a timeout), why a slow callback delays every other timer (a 30 ms callback made a 100 ms heartbeat up to 20 ms late), and how tickless idle cuts the tick interrupt: 2 seconds of idle took 2000 SysTick interrupts normally and 4 with configUSE_TICKLESS_IDLE, with the tick count still exactly right. Measured on a Cortex-M3 under QEMU.", "datePublished": "2026-12-25", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>RTOS Software Timers and Tickless Idle</h1>
+<p class="lede">An RTOS gives you two kinds of time: a periodic tick that drives the scheduler, and software timers that call your functions later. Both are simple to use and easy to misuse. A slow timer callback quietly delays every other timer in the system, and a 1 kHz tick wakes the CPU a thousand times a second even when there's nothing to do. We measured both on a Cortex-M3, and then made 1996 of every 2000 tick interrupts disappear.</p>
+<div class="byline"><span>12 min read</span><span>25 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rtos-software-timers-tickless-idle.png" width="1600" height="840" alt="Cover diagram: RTOS Software Timers and Tickless Idle" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-tick">The tick</a></li><li><a href="#software-timers">Software timers</a></li><li><a href="#the-experiment">The experiment</a></li><li><a href="#result-1-callbacks-run-in-tmr-svc">Result 1: callbacks run in &quot;Tmr Svc&quot;</a></li><li><a href="#result-2-one-slow-callback-delays-everyone">Result 2: one slow callback delays everyone</a></li><li><a href="#result-3-a-timeout-that-keeps-being-pushed-back">Result 3: a timeout that keeps being pushed back</a></li><li><a href="#result-4-tickless-idle">Result 4: tickless idle</a></li><li><a href="#practical-rules">Practical rules</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-tick">The tick</h2>
+<p>An RTOS kernel keeps time with a periodic interrupt, the <strong>tick</strong>: on Cortex-M it's normally SysTick, here at 1 kHz. Every tick, the kernel increments its tick count, wakes any task whose delay has expired, and (with time slicing) switches between tasks of equal priority. Delays and timeouts in FreeRTOS are measured in ticks, so <code>vTaskDelay(pdMS_TO_TICKS(500))</code> means "500 tick interrupts from now".</p>
+
+<h2 id="software-timers">Software timers</h2>
+<p>A software timer calls a function of yours after a delay, once (<strong>one-shot</strong>) or repeatedly (<strong>auto-reload</strong>). FreeRTOS doesn't run these callbacks in an interrupt. It runs them in an ordinary task, the <strong>timer service task</strong> (also called the daemon task), and all timer API calls are commands sent to that task through a queue:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="FreeRTOS software timers: application tasks and ISRs call xTimerStart, xTimerReset and xTimerStop, which send commands into the timer command queue. The timer service task, at configTIMER_TASK_PRIORITY, reads commands, keeps active timers in a list sorted by expiry time, sleeps until the next expiry, and runs each callback in its own context, one after another.">
+<g transform="translate(20,10)">
+<rect class="b" x="0" y="20" width="150" height="70" rx="8"/><text class="h" x="14" y="44">tasks, ISRs</text><text class="s" x="14" y="64">xTimerStart()</text><text class="s" x="14" y="80">xTimerReset()...</text>
+<rect class="cu" x="190" y="30" width="130" height="50" rx="8"/><text class="h" x="204" y="54">command</text><text class="s" x="204" y="70">queue</text>
+<rect class="sg" x="360" y="0" width="280" height="110" rx="8"/><text class="h" x="374" y="24">timer service task "Tmr Svc"</text><text class="s" x="374" y="48">active timers sorted by expiry</text><text class="s" x="374" y="68">sleep until the next one is due,</text><text class="s" x="374" y="88">then run its callback, then the next</text>
+<path class="ln" d="M150 55h40M320 55h40"/>
+<rect class="wn" x="360" y="140" width="280" height="60" rx="8"/><text class="h" x="374" y="164">callbacks run one at a time</text><text class="s" x="374" y="184">a slow one delays all the others</text>
+<path class="ln" d="M500 110v30"/>
+</g></svg><figcaption>All timer callbacks share one task. They must be short and must not block.</figcaption></figure>
+<p>Running callbacks in a task means they can call normal FreeRTOS functions (non-blocking ones), and timers cost almost nothing while waiting: the service task sleeps until the earliest expiry. The trade-off is that callbacks run one after another, at the timer task's priority (<code>configTIMER_TASK_PRIORITY</code>), and a timer can't fire more precisely than the tick.</p>
+
+<h2 id="the-experiment">The experiment</h2>
+<p>FreeRTOS V11.1 on QEMU's MPS2 AN385 (Cortex-M3, 25 MHz), the same setup as <a href="rtos-isr-deferred-processing.html">the ISR-to-task article</a>, with QEMU's <code>-icount</code> mode for repeatable timing. The program wraps the kernel's SysTick handler to count every tick interrupt, and builds twice, with tickless idle off and on:</p>
+<pre><code class="language-c">/* rtos_timers.c: FreeRTOS software timers, a callback that hogs the timer task, a timeout
+   that keeps being reset, and how many tick interrupts an idle system takes. */
+#include &lt;stdint.h&gt;
+#include "FreeRTOS.h"
+#include "task.h"
+#include "timers.h"
+#include "cm3.h"
+#include "uart.h"
+
+static volatile uint32_t systick_irqs;
+void xPortSysTickHandler(void);
+void SysTick_Handler(void) { systick_irqs++; xPortSysTickHandler(); }   /* count every tick interrupt */
+
+static TimerHandle_t heartbeat, slow, timeout;
+static volatile int hb_n, hb_late_max, hb_late_sum, slow_on;
+static volatile TickType_t timeout_fired_at;
+
+static void heartbeat_cb(TimerHandle_t t)
+{
+    (void)t;
+    static int first = 1;
+    if (first) { uart_puts("heartbeat callback runs in task \""); uart_puts(pcTaskGetName(NULL)); uart_puts("\"\n"); first = 0; }
+    TickType_t now = xTaskGetTickCount(), due = 100 * (TickType_t)(++hb_n) + 1000;   /* started at tick 1000 */
+    int late = (int)(now - due);
+    hb_late_sum += late; if (late &gt; hb_late_max) hb_late_max = late;
+}
+static void slow_cb(TimerHandle_t t)               /* 30 ms of work inside a timer callback: a bad idea */
+{
+    (void)t;
+    TickType_t s = xTaskGetTickCount(); while (xTaskGetTickCount() - s &lt; 30) ;
+}
+static void timeout_cb(TimerHandle_t t) { (void)t; timeout_fired_at = xTaskGetTickCount(); }
+
+static void control(void *arg)
+{
+    (void)arg;
+    vTaskDelayUntil(&amp;(TickType_t){0}, 1000);       /* start everything at tick 1000 */
+    heartbeat = xTimerCreate("heartbeat", pdMS_TO_TICKS(100), pdTRUE, NULL, heartbeat_cb);   /* auto-reload */
+    slow = xTimerCreate("slow", pdMS_TO_TICKS(70), pdTRUE, NULL, slow_cb);
+    timeout = xTimerCreate("timeout", pdMS_TO_TICKS(250), pdFALSE, NULL, timeout_cb);       /* one-shot */
+    xTimerStart(heartbeat, 0);
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    uart_puts("1 s of heartbeat alone:      "); uart_putdec(hb_n); uart_puts(" callbacks, max lateness ");
+    uart_putdec(hb_late_max); uart_puts(" ms\n");
+    hb_late_max = 0; int n0 = hb_n;
+    xTimerStart(slow, 0);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    xTimerStop(slow, 0);
+    uart_puts("1 s with a 30 ms callback:   "); uart_putdec(hb_n - n0); uart_puts(" callbacks, max lateness ");
+    uart_putdec(hb_late_max); uart_puts(" ms\n");
+    xTimerStop(heartbeat, 0);
+
+    TickType_t t0 = xTaskGetTickCount();
+    for (int i = 0; i &lt; 5; i++) { xTimerReset(timeout, 0); vTaskDelay(pdMS_TO_TICKS(200)); }  /* keep pushing it back */
+    TickType_t last_reset = xTaskGetTickCount() - 200;
+    vTaskDelay(pdMS_TO_TICKS(400));
+    uart_puts("timeout (250 ms one-shot) reset 5 times, 200 ms apart: fired at +");
+    uart_putdec(timeout_fired_at - t0); uart_puts(" ms, "); uart_putdec(timeout_fired_at - last_reset);
+    uart_puts(" ms after the last reset\n");
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+    uint32_t irq0 = systick_irqs; TickType_t k0 = xTaskGetTickCount();
+    for (int i = 0; i &lt; 4; i++) vTaskDelay(pdMS_TO_TICKS(500));   /* 2 s, nearly idle */
+    uart_puts("idle 2 s (configUSE_TICKLESS_IDLE="); uart_putdec(configUSE_TICKLESS_IDLE); uart_puts("): tick count advanced ");
+    uart_putdec(xTaskGetTickCount() - k0); uart_puts(", SysTick interrupts taken: "); uart_putdec(systick_irqs - irq0); uart_puts("\n");
+    qemu_exit();
+}
+
+int main(void)
+{
+    uart_init(25000000, 115200);
+    xTaskCreate(control, "control", 512, NULL, 2, NULL);
+    vTaskStartScheduler();
+    return 0;
+}</code></pre>
+<pre><code class="language-bash">./build.sh rtos_timers.c timers0.elf "-DRTOS_COUNT_TICKS -DconfigUSE_TICKLESS_IDLE=0"
+./build.sh rtos_timers.c timers1.elf "-DRTOS_COUNT_TICKS -DconfigUSE_TICKLESS_IDLE=1"</code></pre>
+<p>Output, tickless idle off:</p>
+<pre><code class="language-text">heartbeat callback runs in task "Tmr Svc"
+1 s of heartbeat alone:      10 callbacks, max lateness 0 ms
+1 s with a 30 ms callback:   10 callbacks, max lateness 20 ms
+timeout (250 ms one-shot) reset 5 times, 200 ms apart: fired at +1050 ms, 250 ms after the last reset
+idle 2 s (configUSE_TICKLESS_IDLE=0): tick count advanced 2000, SysTick interrupts taken: 2000</code></pre>
+<p>Tickless idle on:</p>
+<pre><code class="language-text">heartbeat callback runs in task "Tmr Svc"
+1 s of heartbeat alone:      10 callbacks, max lateness 0 ms
+1 s with a 30 ms callback:   10 callbacks, max lateness 20 ms
+timeout (250 ms one-shot) reset 5 times, 200 ms apart: fired at +1050 ms, 250 ms after the last reset
+idle 2 s (configUSE_TICKLESS_IDLE=1): tick count advanced 2000, SysTick interrupts taken: 4</code></pre>
+<h2 id="result-1-callbacks-run-in-tmr-svc">Result 1: callbacks run in "Tmr Svc"</h2>
+<p>The first line confirms where callbacks run: in the task named "Tmr Svc", not in an interrupt. With the heartbeat timer alone, ten callbacks in a second, each exactly on time (lateness 0 ticks). Auto-reload timers are re-armed relative to their previous expiry time, not to when the callback finished, so they don't drift.</p>
+
+<h2 id="result-2-one-slow-callback-delays-everyone">Result 2: one slow callback delays everyone</h2>
+<p>Then a second auto-reload timer, every 70 ms, whose callback busy-waits for 30 ms. That's a mistake on purpose: callbacks should take microseconds. With it running, the 100 ms heartbeat was up to <strong>20 ms late</strong>. Whenever the heartbeat fell due while the slow callback was running, it had to wait its turn, because both run in the same task. (The maximum was 20 ms rather than 30 because of how the 70 ms and 100 ms schedules happened to line up during that second.)</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 160" role="img" aria-label="Timeline of the timer service task: the slow callback runs for 30 ms; the heartbeat becomes due during it and only runs when the slow callback returns, up to 20 ms late in our run.">
+<g transform="translate(20,10)">
+<path class="ln" d="M0 60h640"/>
+<rect class="wn" x="120" y="40" width="300" height="40" rx="4"/><text class="s" x="130" y="65">slow callback (30 ms)</text>
+<rect class="sg" x="420" y="40" width="40" height="40" rx="4"/>
+<path class="lc dash" d="M220 30v-10"/><text class="s" x="170" y="14">heartbeat due</text>
+<text class="s" x="430" y="100">heartbeat runs</text>
+<text class="s" x="0" y="140">Callbacks are serialised in one task: lateness = remaining time of whatever callback is running.</text>
+</g></svg><figcaption>Everything in the timer task waits for the slowest callback.</figcaption></figure>
+<p>The rules follow directly: timer callbacks must be short and must never block (a callback calling <code>vTaskDelay</code> would stop every timer in the system). Anything longer should be handed to a task with a notification, exactly as an ISR would. Give the timer task a priority high enough that callbacks aren't delayed by ordinary tasks, but remember that it then preempts them.</p>
+
+<h2 id="result-3-a-timeout-that-keeps-being-pushed-back">Result 3: a timeout that keeps being pushed back</h2>
+<p>A one-shot timer reset before it expires starts counting again from the reset. The program reset a 250 ms timer five times, 200 ms apart, then stopped: it fired at +1050 ms, exactly 250 ms after the last reset. That's the standard pattern for inactivity timeouts (turn the backlight off 30 s after the last key press), for debouncing (act 20 ms after the last edge), and for software watchdogs, where each healthy task resets its timer and the callback only fires if one stops.</p>
+
+<h2 id="result-4-tickless-idle">Result 4: tickless idle</h2>
+<p>The last test is two seconds in which the only task wakes every 500 ms and does nothing else. With the normal tick, the kernel took <strong>2000</strong> SysTick interrupts: one per millisecond, 1996 of them doing nothing but incrementing a counter. With <code>configUSE_TICKLESS_IDLE = 1</code>, it took <strong>4</strong>, one per wake-up, and the tick count still advanced by exactly 2000.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Normal tick: a SysTick interrupt every millisecond, 2000 in 2 seconds. Tickless idle: when the idle task sees no task due for 500 ms, SysTick is reprogrammed for one long period, the core sleeps with WFI, and on wake the tick count is advanced by the number of ticks that passed: 4 interrupts in 2 seconds.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">normal tick: 2000 interrupts in 2 s</text>
+<path class="ln" d="M0 44h640"/>
+<path class="lc" d="M0 30v28M16 30v28M32 30v28M48 30v28M64 30v28M80 30v28M96 30v28M112 30v28M128 30v28M144 30v28M160 30v28M176 30v28M192 30v28M208 30v28M224 30v28M240 30v28M256 30v28M272 30v28M288 30v28M304 30v28M320 30v28M336 30v28M352 30v28M368 30v28M384 30v28M400 30v28M416 30v28M432 30v28M448 30v28M464 30v28M480 30v28M496 30v28M512 30v28M528 30v28M544 30v28M560 30v28M576 30v28M592 30v28M608 30v28M624 30v28M640 30v28"/>
+<text class="h" x="0" y="100">tickless: 4 interrupts in 2 s</text>
+<path class="ln" d="M0 130h640"/>
+<rect class="cu" x="0" y="116" width="156" height="28" rx="4"/><rect class="cu" x="160" y="116" width="156" height="28" rx="4"/><rect class="cu" x="320" y="116" width="156" height="28" rx="4"/><rect class="cu" x="480" y="116" width="156" height="28" rx="4"/>
+<text class="s" x="40" y="135">WFI, 500 ms</text><text class="s" x="200" y="135">WFI, 500 ms</text><text class="s" x="360" y="135">WFI, 500 ms</text><text class="s" x="520" y="135">WFI, 500 ms</text>
+<text class="s" x="0" y="178">On wake-up the port works out how many ticks passed and adds them to the tick count.</text>
+</g></svg><figcaption>Same tick count, 500 times fewer interrupts. The CPU sleeps through the idle time.</figcaption></figure>
+<p>How it works in the FreeRTOS Cortex-M port (<code>vPortSuppressTicksAndSleep()</code> in <code>port.c</code>):</p>
+<ol>
+<li>When the idle task runs and no task is due for at least <code>configEXPECTED_IDLE_TIME_BEFORE_SLEEP</code> ticks (default 2), the kernel calls the port's sleep function with the expected idle time.</li>
+<li>The port stops SysTick, reprograms it to expire at the next task's wake-up time instead of in 1 ms, and checks with <code>eTaskConfirmSleepModeStatus()</code> that nothing became ready meanwhile.</li>
+<li>It calls <code>configPRE_SLEEP_PROCESSING()</code> (where you can turn off clocks or choose a deeper sleep mode), executes <code>wfi</code>, then <code>configPOST_SLEEP_PROCESSING()</code>.</li>
+<li>On wake-up, from the planned SysTick expiry or any other interrupt, it reads how far SysTick had counted, works out how many whole ticks passed, and advances the tick count with <code>vTaskStepTick()</code>. That's why the count was still exactly 2000.</li>
+</ol>
+<p>SysTick is a 24-bit counter, so one sleep can be at most 2<sup>24</sup> / 25,000 counts per tick = 671 ticks here; the port computes this limit as <code>xMaximumPossibleSuppressedTicks</code> and simply wakes and sleeps again for longer idle periods. For really long sleeps, and for deep sleep modes that stop the core clock (and SysTick with it), ports use a low-power timer instead, such as an RTC or an LPTIM running from a 32 kHz crystal.</p>
+<p>Waking 4 times instead of 2000 matters most for battery-powered devices: each wake-up costs the energy of leaving sleep, running the handler, and going back to sleep, and a device that's idle 99% of the time spends most of its energy on exactly that. Tickless operation also changes timing slightly: while the CPU sleeps, the tick count doesn't change until wake-up, and code that polls <code>xTaskGetTickCount()</code> from an interrupt should know that.</p>
+
+<h2 id="practical-rules">Practical rules</h2>
+<ul>
+<li>Keep timer callbacks short and non-blocking; defer real work to tasks.</li>
+<li>Choose <code>configTIMER_TASK_PRIORITY</code> deliberately, usually high, and size the timer command queue for bursts of calls from ISRs (<code>xTimerStartFromISR</code> fails if the queue is full).</li>
+<li>Use one-shot timers that are reset for timeouts, debouncing and watchdogs.</li>
+<li>A software timer's resolution is one tick. For microsecond timing, use a hardware timer and its interrupt.</li>
+<li>Turn on tickless idle for low-power designs, and plug a low-power timer in for deep sleep.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>FreeRTOS software timers run their callbacks in one ordinary task, "Tmr Svc", fed by a command queue, so callbacks can use the API but run one after another. A 100 ms heartbeat was perfectly on time alone, and up to 20 ms late once a 30 ms callback shared the timer task. A 250 ms one-shot reset five times fired exactly 250 ms after the last reset: the pattern for timeouts and watchdogs. And with <code>configUSE_TICKLESS_IDLE</code>, two seconds of mostly idle time took 4 SysTick interrupts instead of 2000, with the tick count still exactly right, because the port reprograms SysTick, sleeps with <code>wfi</code>, and adds the elapsed ticks on wake-up.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-isr-deferred-processing.html"><small>Previous in RTOS & VxWorks</small><span>From ISR to Task: Deferred Interrupt Processing in FreeRTOS</span></a><a class="pn next" href="rtos-memory-allocation-heaps-pools.html"><small>Next in RTOS & VxWorks</small><span>Memory Allocation in an RTOS: heap_1 to heap_5, Fragmentation and Pools</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

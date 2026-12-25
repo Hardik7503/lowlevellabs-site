@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB | LowLevel Labs</title>
+<meta name="description" content="How long does a load really take? A pointer-chasing benchmark measures latency from 4 KB to 512 MB and shows each cache level as a step: 1.5 ns in L1, 5-8 ns in L2, about 50 ns in L3 and 180-230 ns from DRAM. Then huge pages reveal the TLB&#x27;s share (about 45 ns per load), a streaming test shows why bandwidth is far higher than latency suggests, and the results become practical rules for data layout.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/memory-hierarchy-latency-bandwidth.html">
+<meta property="og:title" content="Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB"><meta property="og:description" content="How long does a load really take? A pointer-chasing benchmark measures latency from 4 KB to 512 MB and shows each cache level as a step: 1.5 ns in L1, 5-8 ns in L2, about 50 ns in L3 and 180-230 ns from DRAM. Then huge pages reveal the TLB&#x27;s share (about 45 ns per load), a streaming test shows why bandwidth is far higher than latency suggests, and the results become practical rules for data layout.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/memory-hierarchy-latency-bandwidth.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/memory-hierarchy-latency-bandwidth.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/memory-hierarchy-latency-bandwidth.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB", "description": "How long does a load really take? A pointer-chasing benchmark measures latency from 4 KB to 512 MB and shows each cache level as a step: 1.5 ns in L1, 5-8 ns in L2, about 50 ns in L3 and 180-230 ns from DRAM. Then huge pages reveal the TLB's share (about 45 ns per load), a streaming test shows why bandwidth is far higher than latency suggests, and the results become practical rules for data layout.", "datePublished": "2026-12-25", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/cpu.html">CPU internals</a></div>
+<h1>Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB</h1>
+<p class="lede">A CPU core can add numbers in a third of a nanosecond, but fetching one number from main memory takes about two hundred nanoseconds: six hundred clock cycles. Caches bridge that gap, and they work so well that it's easy to forget the gap is there. In this article we measure every level of the memory hierarchy on a real machine with a 60-line C program, and find out what a load actually costs.</p>
+<div class="byline"><span>13 min read</span><span>25 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/memory-hierarchy-latency-bandwidth.png" width="1600" height="840" alt="Cover diagram: Measuring the Memory Hierarchy: Latency, Bandwidth and the TLB" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-hierarchy-with-real-numbers">The hierarchy, with real numbers</a></li><li><a href="#how-to-measure-latency-honestly">How to measure latency honestly</a></li><li><a href="#the-program">The program</a></li><li><a href="#reading-the-staircase">Reading the staircase</a></li><li><a href="#the-hidden-second-miss-the-tlb">The hidden second miss: the TLB</a></li><li><a href="#bandwidth-is-not-64-bytes-divided-by-latency">Bandwidth is not 64 bytes divided by latency</a></li><li><a href="#what-to-do-with-this">What to do with this</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-hierarchy-with-real-numbers">The hierarchy, with real numbers</h2>
+<p>Between the core and DRAM sit several levels of cache, each larger and slower than the one before (see <a href="cpu-caches-lines-sets-ways.html">how caches are organised</a>). Textbooks give typical figures. Here are the ones we measured on this article's test machine: a 2-vCPU virtual machine on an Intel Xeon whose cores run at about 3.2 GHz.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 280" role="img" aria-label="The memory hierarchy measured on the test machine: registers, L1 data cache 48 KB per core at 1.5 ns, L2 2 MB per core at 5 to 8 ns, L3 shared at about 50 ns, DRAM at 180 to 230 ns.">
+<g transform="translate(20,10)">
+<rect class="ink" x="250" y="0" width="140" height="40" rx="8"/><text class="h" x="276" y="25">registers</text>
+<rect class="sg" x="200" y="56" width="240" height="40" rx="8"/><text class="h" x="216" y="81">L1d</text><text class="s" x="262" y="81">48 KB/core · 1.5 ns</text>
+<rect class="cu" x="150" y="112" width="340" height="40" rx="8"/><text class="h" x="166" y="137">L2</text><text class="s" x="210" y="137">2 MB per core · 5–8 ns</text>
+<rect class="b" x="90" y="168" width="460" height="40" rx="8"/><text class="h" x="106" y="193">L3</text><text class="s" x="150" y="193">shared by all cores · ~50 ns</text>
+<rect class="wn" x="30" y="224" width="580" height="40" rx="8"/><text class="h" x="46" y="249">DRAM</text><text class="s" x="110" y="249">gigabytes · 180–230 ns (≈ 600–700 cycles)</text>
+</g></svg><figcaption>Each level is roughly ten times bigger and several times slower than the one above it.</figcaption></figure>
+
+<h2 id="how-to-measure-latency-honestly">How to measure latency honestly</h2>
+<p>A modern core hides latency aggressively: it executes loads <a href="superscalar-out-of-order-execution.html">out of order</a>, keeps many cache misses in flight, and its <a href="hardware-prefetching-access-patterns.html">prefetchers</a> fetch data before it's asked for. A naive loop over an array measures all of that, not the latency of a load.</p>
+<p>The standard trick is <strong>pointer chasing</strong>. Fill a buffer with pointers, one per 64-byte cache line, linked in a random order that visits every line once. Then follow them:</p>
+<pre><code class="language-c">void **p = start;
+for (i = 0; i &lt; steps; i++)
+    p = *p;          /* the address of the next load comes from this load */</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Pointer chasing: a buffer of cache lines, each holding a pointer to another line in random order. Each load must finish before the next address is known, so loads cannot overlap and the random order defeats prefetching.">
+<g transform="translate(20,10)">
+<text class="s" x="0" y="14">buffer: one pointer per 64-byte line, random order</text>
+<rect class="b" x="0" y="30" width="72" height="44" rx="4"/><rect class="b" x="80" y="30" width="72" height="44" rx="4"/><rect class="cu" x="160" y="30" width="72" height="44" rx="4"/><rect class="b" x="240" y="30" width="72" height="44" rx="4"/><rect class="b" x="320" y="30" width="72" height="44" rx="4"/><rect class="cu" x="400" y="30" width="72" height="44" rx="4"/><rect class="b" x="480" y="30" width="72" height="44" rx="4"/><rect class="cu" x="560" y="30" width="72" height="44" rx="4"/>
+<text class="m" x="20" y="57">1</text><text class="m" x="180" y="57">2</text><text class="m" x="420" y="57">3</text><text class="m" x="580" y="57">4</text>
+<path class="lc" d="M36 74v26h160v-26M196 100v10h240v-36M436 110v10h160v-46"/>
+<text class="s" x="0" y="150">Load 2's address is the value of load 1, so the core can't start it early. Random order gives the</text>
+<text class="s" x="0" y="170">prefetchers no pattern. Time per step = the full latency of one load.</text>
+</g></svg><figcaption>A dependent chain of loads through random lines: nothing to overlap, nothing to predict.</figcaption></figure>
+<p>Each load's address is the value the previous load returned, so no load can start until the one before it has finished, and the random order leaves nothing to predict. Time divided by steps is the latency of one load. Repeat with bigger and bigger buffers and you can watch the data fall out of each cache level in turn.</p>
+
+<h2 id="the-program">The program</h2>
+<p>It measures latency twice per size, with normal 4 KB pages and with 2 MB huge pages (we'll see why shortly), and read bandwidth with a simple sequential sum:</p>
+<pre><code class="language-c">/* hier.c: measure load latency and read bandwidth as the working set grows past each cache level.
+   gcc -O2 hier.c -o hier */
+#define _GNU_SOURCE
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/mman.h&gt;
+#include &lt;time.h&gt;
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+/* Latency: follow a random cycle of pointers, one per 64-byte line. Each load needs the previous
+   load's result, so the CPU can't overlap them: time per step = latency of one load. */
+static double latency_ns(size_t bytes, int huge)
+{
+    size_t n = bytes / 64;
+    char *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    madvise(buf, bytes, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);   /* 2 MB pages, or 4 KB pages */
+    size_t *order = malloc(n * sizeof *order);
+    for (size_t i = 0; i &lt; n; i++) order[i] = i;
+    for (size_t i = n - 1; i &gt; 0; i--) { size_t j = (size_t)rand() % (i + 1); size_t t = order[i]; order[i] = order[j]; order[j] = t; }
+    for (size_t i = 0; i &lt; n; i++) *(void **)(buf + order[i] * 64) = buf + order[(i + 1) % n] * 64;
+    free(order);
+    void **p = (void **)buf;
+    long steps = 20000000;
+    for (long i = 0; i &lt; n; i++) p = *p;                       /* warm up */
+    double t = now();
+    for (long i = 0; i &lt; steps; i++) p = *p;
+    t = now() - t;
+    if (p == NULL) puts("");                                   /* keep the chain alive */
+    munmap(buf, bytes);
+    return t / steps * 1e9;
+}
+
+/* Bandwidth: sum every 8-byte word, sequentially. Independent loads, so the CPU and the
+   prefetchers can keep many in flight. */
+static double bandwidth_gbs(size_t bytes)
+{
+    uint64_t *a = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(a, 1, bytes);
+    size_t n = bytes / 8, reps = (2UL &lt;&lt; 30) / bytes + 1;     /* read about 2 GB in total */
+    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    double t = now();
+    for (size_t r = 0; r &lt; reps; r++)
+        for (size_t i = 0; i &lt; n; i += 4) { s0 += a[i]; s1 += a[i + 1]; s2 += a[i + 2]; s3 += a[i + 3]; }
+    t = now() - t;
+    if (s0 + s1 + s2 + s3 == 42) puts("");
+    munmap(a, bytes);
+    return reps * bytes / t / 1e9;
+}
+
+int main(void)
+{
+    srand(1);
+    printf("%10s %12s %14s %12s\n", "working set", "4 KB pages", "2 MB pages", "read GB/s");
+    printf("%10s %12s %14s %12s\n", "", "latency ns", "latency ns", "");
+    size_t sizes[] = { 4 &lt;&lt; 10, 16 &lt;&lt; 10, 32 &lt;&lt; 10, 64 &lt;&lt; 10, 128 &lt;&lt; 10, 256 &lt;&lt; 10, 512 &lt;&lt; 10,
+                       1 &lt;&lt; 20, 2 &lt;&lt; 20, 4 &lt;&lt; 20, 8 &lt;&lt; 20, 16 &lt;&lt; 20, 64 &lt;&lt; 20, 256 &lt;&lt; 20, 512 &lt;&lt; 20 };
+    for (size_t i = 0; i &lt; sizeof sizes / sizeof sizes[0]; i++) {
+        size_t b = sizes[i];
+        char label[32];
+        if (b &lt; (1 &lt;&lt; 20)) snprintf(label, sizeof label, "%zu KB", b &gt;&gt; 10); else snprintf(label, sizeof label, "%zu MB", b &gt;&gt; 20);
+        printf("%10s %12.1f %14.1f %12.1f\n", label, latency_ns(b, 0), latency_ns(b, 1), bandwidth_gbs(b));
+    }
+    return 0;
+}</code></pre>
+<p>Real output:</p>
+<pre><code class="language-text">working set   4 KB pages     2 MB pages    read GB/s
+             latency ns     latency ns
+      4 KB          1.5            1.5         60.6
+     16 KB          1.5            1.6         78.5
+     32 KB          1.5            1.5         72.1
+     64 KB          4.9            4.9         78.5
+    128 KB          4.8            4.8         77.5
+    256 KB          5.1            4.9         71.5
+    512 KB          6.1            5.9         75.1
+      1 MB          8.0            7.5         58.4
+      2 MB         47.2           47.0         28.0
+      4 MB         61.5           53.7         24.9
+      8 MB        130.7          116.4         21.1
+     16 MB        176.2          168.3         20.0
+     64 MB        189.1          169.9         13.0
+    256 MB        206.6          176.7          9.2
+    512 MB        230.5          186.2         10.7</code></pre>
+<h2 id="reading-the-staircase">Reading the staircase</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Bar chart of load latency against working-set size on a logarithmic scale. 4 to 32 KB: 1.5 ns. 64 KB to 1 MB: 4.8 to 8 ns. 2 MB: 47 ns. 4 MB: 61.5 ns. 8 MB: 131 ns. 16 MB to 512 MB: 176 to 230 ns.">
+<g transform="translate(40,10)">
+<path class="ln" d="M0 240h620"/>
+<rect class="sg" x="4" y="222" width="32" height="18"/><rect class="sg" x="45" y="222" width="32" height="18"/><rect class="sg" x="86" y="222" width="32" height="18"/>
+<rect class="cu" x="127" y="173" width="32" height="67"/><rect class="cu" x="168" y="174" width="32" height="66"/><rect class="cu" x="209" y="172" width="32" height="68"/><rect class="cu" x="250" y="166" width="32" height="74"/><rect class="cu" x="291" y="158" width="32" height="82"/>
+<rect class="b" x="332" y="76" width="32" height="164"/><rect class="b" x="373" y="65" width="32" height="175"/>
+<rect class="wn" x="414" y="38" width="32" height="202"/><rect class="wn" x="455" y="25" width="32" height="215"/><rect class="wn" x="496" y="22" width="32" height="218"/><rect class="wn" x="537" y="18" width="32" height="222"/><rect class="wn" x="578" y="14" width="32" height="226"/>
+<text class="s" x="2" y="258">4K</text><text class="s" x="84" y="258">32K</text><text class="s" x="168" y="258">256K</text><text class="s" x="296" y="258">1M</text><text class="s" x="338" y="258">2M</text><text class="s" x="420" y="258">8M</text><text class="s" x="570" y="258">512M</text>
+<text class="s" x="0" y="208">1.5 ns</text><text class="s" x="125" y="160">5–8 ns</text><text class="s" x="332" y="58">47–62</text><text class="s" x="480" y="10">176–230 ns</text>
+<text class="s" x="0" y="282">latency per load (log scale) vs working-set size, 4 KB pages</text>
+</g></svg><figcaption>Latency doesn't rise smoothly: each step is a cache level running out of room.</figcaption></figure>
+<ul>
+<li><strong>Up to 32 KB: 1.5 ns.</strong> Everything fits in the 48 KB level-one data cache. Measured against the core's clock (about 3.2 GHz, see <a href="superscalar-out-of-order-execution.html">the out-of-order article</a> for how we measured it), that's about 5 cycles: the typical L1 load-to-use latency of a modern x86 core.</li>
+<li><strong>64 KB to 1 MB: 5–8 ns.</strong> Too big for L1, comfortably inside the 2 MB L2. At 1 MB latency starts creeping up as the working set competes with everything else in L2.</li>
+<li><strong>2–4 MB: about 50–60 ns.</strong> Out of L2 and into the shared L3.</li>
+<li><strong>8 MB and up: 130 to 230 ns.</strong> By 16 MB we're paying close to full DRAM latency. That's suspicious: the virtual machine reports a 260 MB L3. But that figure describes the host's whole shared cache, which other cores and other virtual machines are also using. The curve says this VM effectively gets a few megabytes of it. On a desktop CPU with an idle L3, you'd see a long flat L3 step.</li>
+</ul>
+<p>The exact sizes come from the hardware (<code>lscpu</code> reported 96 KB of L1d and 4 MB of L2 across 2 cores, so 48 KB and 2 MB each). The shape of the curve is universal; the numbers belong to this machine.</p>
+
+<h2 id="the-hidden-second-miss-the-tlb">The hidden second miss: the TLB</h2>
+<p>Every load uses a virtual address that must be translated to a physical one (see <a href="virtual-memory-mmu-tlb.html">the MMU and TLB</a>). Translations are cached in the TLB, but with 4 KB pages a couple of thousand TLB entries cover only a few megabytes. Beyond that, a random load misses twice: once in the TLB, which means walking up to four levels of page tables (themselves in memory, though usually cached), and once for the data.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="A random load in a large buffer with 4 KB pages: TLB miss, page walk through four levels, then the data miss to DRAM. With 2 MB huge pages one TLB entry covers 2 MB, the TLB covers the whole buffer and only the data miss remains.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="16">4 KB pages, 512 MB buffer</text>
+<rect class="wn" x="0" y="28" width="120" height="44" rx="6"/><text class="s" x="12" y="55">TLB miss</text>
+<rect class="wn" x="140" y="28" width="230" height="44" rx="6"/><text class="s" x="152" y="55">page walk (PML4 → PDPT → PD → PT)</text>
+<rect class="b" x="390" y="28" width="250" height="44" rx="6"/><text class="s" x="402" y="55">data from DRAM</text>
+<path class="ln" d="M120 50h20M370 50h20"/>
+<text class="h" x="0" y="112">2 MB pages, same buffer</text>
+<rect class="sg" x="0" y="124" width="120" height="44" rx="6"/><text class="s" x="12" y="151">TLB hit</text>
+<rect class="b" x="140" y="124" width="250" height="44" rx="6"/><text class="s" x="152" y="151">data from DRAM</text>
+<path class="ln" d="M120 146h20"/>
+<text class="s" x="410" y="140">measured: 230.5 → 186.2 ns</text><text class="s" x="410" y="160">at 512 MB</text>
+</g></svg><figcaption>With huge pages, one TLB entry covers 512 times as much memory.</figcaption></figure>
+<p>The program's second column runs the same chase with <code>madvise(MADV_HUGEPAGE)</code>, so the kernel backs the buffer with 2 MB pages (we checked: <code>AnonHugePages</code> in <code>/proc/self/smaps_rollup</code> showed the whole 256 MB test buffer as huge pages). At 512 MB the latency drops from 230.5 to 186.2 ns: about 45 ns of every random load was address translation. At 8 MB the saving is 14 ns; inside the caches, where few translations miss, it's nothing.</p>
+<p>That's why databases, JVMs and large in-memory hash tables are configured to use huge pages. Transparent huge pages do it automatically when the kernel is set to <code>always</code>; this machine was set to <code>madvise</code>, so only memory that asks for them gets them.</p>
+
+<h2 id="bandwidth-is-not-64-bytes-divided-by-latency">Bandwidth is not 64 bytes divided by latency</h2>
+<p>The third column streams through the buffer, summing every word. From L1 and L2 it reads 60–78 GB/s; from L3 about 20–28 GB/s; from DRAM about 9–13 GB/s.</p>
+<p>Now do the arithmetic. If each 64-byte line took 200 ns to arrive, one at a time, reading memory would run at 64 B / 200 ns = 0.32 GB/s. We measured over thirty times that. The difference is that these loads are <em>independent</em>: the address of each is known in advance, so the core issues many of them before the first one returns, and the prefetchers request lines further ahead still. At 10.7 GB/s and roughly 200 ns per line, about 30 lines are in flight at any moment. Latency hasn't changed; it's being overlapped. (We measure that overlap directly, chain by chain, in <a href="superscalar-out-of-order-execution.html">the out-of-order execution article</a>.)</p>
+<p>So there are two very different costs: <strong>latency</strong>, which a dependent chain of loads (a linked list, a tree, a hash-table probe) pays in full, and <strong>bandwidth</strong>, which an array scan pays. A linked list of 10 million nodes and an array of 10 million elements hold the same data, but walking the list can easily be ten times slower.</p>
+
+<h2 id="what-to-do-with-this">What to do with this</h2>
+<ul>
+<li><strong>Keep hot data small.</strong> If an inner loop's data fits in L1 or L2, it runs several times faster than the same loop over data in DRAM. Smaller types (<code>int32_t</code> instead of <code>int64_t</code>, indices instead of pointers) mean more elements per cache line.</li>
+<li><strong>Access memory in order.</strong> Arrays scanned from start to end are close to free; random access and pointer chasing pay full latency. See <a href="hardware-prefetching-access-patterns.html">hardware prefetching and access patterns</a> for how big the difference is.</li>
+<li><strong>Keep together what you use together.</strong> If a loop reads two fields of a 128-byte structure, most of every cache line it fetches is wasted. Splitting hot and cold fields, or using a structure of arrays, fixes that (see <a href="c-struct-padding-alignment-endianness.html">struct layout</a>).</li>
+<li><strong>Use huge pages</strong> for large data accessed at random.</li>
+<li><strong>Measure on your target.</strong> An embedded Cortex-A core may have a 32 KB L1, a 512 KB L2, no L3 and 100+ ns DRAM. The same program tells you within a minute.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Pointer chasing through a random cycle measures true load latency, because no load can start before the previous one finishes. On our test machine it climbed in steps: 1.5 ns (about 5 cycles) up to 32 KB in L1, 5–8 ns in L2 up to 1 MB, about 50 ns in L3 at 2–4 MB, and 176–230 ns from DRAM beyond 16 MB. Huge pages removed about 45 ns per load at 512 MB, which was the cost of TLB misses and page walks. Streaming reads ran at 10.7 GB/s from DRAM, thirty times more than 64 bytes per latency would allow, because independent loads overlap. Design data structures for the cache: small, sequential, and together.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="smp-interprocessor-interrupt-mailbox.html"><small>Previous in CPU internals</small><span>SMP Communication: IPIs, Mailboxes and Shared Memory</span></a><a class="pn next" href="superscalar-out-of-order-execution.html"><small>Next in CPU internals</small><span>Superscalar and Out-of-Order Execution, Measured</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

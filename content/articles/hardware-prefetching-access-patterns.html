@@ -1,0 +1,187 @@
+<!--meta
+title: Hardware Prefetching and Memory Access Patterns
+description: What the CPU's prefetchers can predict, and what it costs when they can't. Measured on a 512 MB buffer: a dependent pointer chase in memory order runs at 6 ns per load against 174 ns in random order; stride 128 costs twice stride 64 per line; power-of-two strides of 512 B to 4 KB are slower than random access, while 4160 B is not; and software prefetch only helps when it runs far ahead. With the test program, the cache-set arithmetic behind the aliasing, and rules for data layout.
+topic: cpu
+date: 2026-12-25
+read: 12 min read
+order: 70
+lede: Reading memory in order is far faster than reading it at random, even when the CPU has to wait for every load. The reason is the hardware prefetcher, a predictor that watches your access pattern and fetches cache lines before you ask for them. Here we test what it can and can't predict, find a stride that is slower than random access, and see when prefetching by hand helps.
+-->
+<h2>What a prefetcher does</h2>
+<p>A DRAM access takes about 200 ns (see <a href="memory-hierarchy-latency-bandwidth.html">measuring the memory hierarchy</a>). A <strong>prefetcher</strong> is hardware next to a cache that watches the stream of misses, recognises patterns, and requests the lines it expects to be needed next, so that by the time the program asks, the line is already on its way or already in the cache. Modern cores have several:</p>
+<table>
+<thead><tr><th>Prefetcher</th><th>Recognises</th><th>Typical location</th></tr></thead>
+<tbody>
+<tr><td>Next-line / adjacent-line</td><td>a miss on one line: fetch its neighbour too (Intel's L2 fetches 128-byte pairs)</td><td>L1, L2</td></tr>
+<tr><td>Stream</td><td>a run of misses to consecutive lines, forwards or backwards; runs ahead of the stream</td><td>L2</td></tr>
+<tr><td>Stride (IP-based)</td><td>one load instruction stepping by a constant amount</td><td>L1</td></tr>
+<tr><td>Others</td><td>pointer-like patterns, spatial footprints; varies by vendor and generation</td><td>various</td></tr>
+</tbody>
+</table>
+<p>Prefetchers generally work within a 4 KB page, because the next physical page is unknown until the address is translated, and they don't run ahead indefinitely. Vendors publish only partial details, so the best way to learn what yours can do is to measure it.</p>
+
+<h2>The test program</h2>
+<p>All tests use a 512 MB buffer, far larger than any cache, backed by 2 MB pages so TLB misses don't blur the results:</p>
+```c
+/* pf.c: what the hardware prefetchers can and can't predict. 512 MB buffer, 2 MB pages.
+   gcc -O2 pf.c -o pf */
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <time.h>
+
+#define BYTES (512UL << 20)
+#define LINES (BYTES / 64)
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static char *buf;
+
+/* touch one word in each of `count` lines, `stride` bytes apart (independent loads) */
+static double strided(size_t stride, size_t count)
+{
+    uint64_t s = 0; size_t off = 0; double t = now();
+    for (size_t i = 0; i < count; i++) { s += *(uint64_t *)(buf + off); off += stride; if (off >= BYTES) off = off - BYTES + 64; }
+    t = now() - t; if (s == 42) puts("");
+    return t / count * 1e9;
+}
+/* touch one word in each of `count` lines in a pseudo-random order (still independent loads) */
+static double random_lines(size_t count)
+{
+    uint64_t s = 0, x = 12345; double t = now();
+    for (size_t i = 0; i < count; i++) { x = x * 6364136223846793005ULL + 1442695040888963407ULL; s += *(uint64_t *)(buf + ((x >> 20) % LINES) * 64); }
+    t = now() - t; if (s == 42) puts("");
+    return t / count * 1e9;
+}
+/* dependent chain of pointers: next line in memory order, vs random order */
+static double chase(int sequential, size_t count)
+{
+    size_t *order = malloc(LINES * sizeof *order);
+    for (size_t i = 0; i < LINES; i++) order[i] = i;
+    if (!sequential) for (size_t i = LINES - 1; i > 0; i--) { size_t j = (size_t)rand() % (i + 1); size_t t = order[i]; order[i] = order[j]; order[j] = t; }
+    for (size_t i = 0; i < LINES; i++) *(char **)(buf + order[i] * 64) = buf + order[(i + 1) % LINES] * 64;
+    free(order);
+    char **p = (char **)buf; double t = now();
+    for (size_t i = 0; i < count; i++) p = (char **)*p;
+    t = now() - t; if (!p) puts("");
+    return t / count * 1e9;
+}
+/* gather through an index array: sum data[idx[i]], with and without software prefetch */
+static double gather(const uint32_t *idx, size_t count, int dist)
+{
+    uint64_t s = 0; double t = now();
+    for (size_t i = 0; i < count; i++) {
+        if (dist) __builtin_prefetch(buf + (size_t)idx[i + dist] * 64);
+        s += *(uint64_t *)(buf + (size_t)idx[i] * 64);
+    }
+    t = now() - t; if (s == 42) puts("");
+    return t / count * 1e9;
+}
+
+int main(void)
+{
+    buf = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    madvise(buf, BYTES, MADV_HUGEPAGE);
+    for (size_t i = 0; i < BYTES; i += 4096) buf[i] = 1;
+    size_t n = 4000000;
+    printf("independent loads, one word per line, 512 MB:\n");
+    size_t strides[] = { 64, 128, 256, 512, 1024, 2048, 4096 };
+    for (int i = 0; i < 7; i++) printf("  stride %5zu bytes : %6.2f ns per line\n", strides[i], strided(strides[i], n));
+    size_t odd[] = { 4160, 4544, 1088 };
+    for (int i = 0; i < 3; i++) printf("  stride %5zu bytes : %6.2f ns per line (not a power of two)\n", odd[i], strided(odd[i], n));
+    printf("  random lines      : %6.2f ns per line\n", random_lines(n));
+    printf("dependent pointer chase, 512 MB:\n");
+    printf("  next line in memory order : %6.2f ns per load\n", chase(1, n));
+    printf("  random order              : %6.2f ns per load\n", chase(0, n));
+    uint32_t *idx = malloc((n + 64) * sizeof *idx);
+    for (size_t i = 0; i < n + 64; i++) idx[i] = (uint32_t)(((uint64_t)rand() * 2654435761ULL) % LINES);
+    printf("gather data[idx[i]] with random idx, 512 MB:\n");
+    printf("  no software prefetch      : %6.2f ns per element\n", gather(idx, n, 0));
+    int ds[] = { 4, 16, 64 };
+    for (int i = 0; i < 3; i++) printf("  prefetch %2d elements ahead: %6.2f ns per element\n", ds[i], gather(idx, n, ds[i]));
+    return 0;
+}
+```
+<p>Real output on the test machine (2-vCPU VM, Intel Xeon of the Emerald Rapids generation):</p>
+```text
+independent loads, one word per line, 512 MB:
+  stride    64 bytes :   5.56 ns per line
+  stride   128 bytes :  11.23 ns per line
+  stride   256 bytes :  18.35 ns per line
+  stride   512 bytes :  20.93 ns per line
+  stride  1024 bytes :  18.26 ns per line
+  stride  2048 bytes :  17.16 ns per line
+  stride  4096 bytes :  17.77 ns per line
+  stride  4160 bytes :  10.62 ns per line (not a power of two)
+  stride  4544 bytes :  10.30 ns per line (not a power of two)
+  stride  1088 bytes :  10.27 ns per line (not a power of two)
+  random lines      :   9.60 ns per line
+dependent pointer chase, 512 MB:
+  next line in memory order :   5.95 ns per load
+  random order              : 174.17 ns per load
+gather data[idx[i]] with random idx, 512 MB:
+  no software prefetch      :  11.92 ns per element
+  prefetch  4 elements ahead:  12.99 ns per element
+  prefetch 16 elements ahead:  10.77 ns per element
+  prefetch 64 elements ahead:   9.43 ns per element
+```
+<p>Two earlier runs, without the three odd strides, agreed to within about 10%: 5.4 ns at stride 64, 11.4–11.8 ns at 128, 17–23 ns at 256 to 4096, 9.2–11.1 ns random, 5.9–6.0 ns for the ordered chase and 180–189 ns for the random one.</p>
+
+<h2>Finding 1: order beats everything, even for dependent loads</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Two dependent pointer chases through the same 512 MB: when each pointer leads to the next line in memory the prefetcher fetches ahead and each load costs 5.95 ns; when the order is random each load pays the full DRAM latency of 174 ns.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">next line in memory order: 5.95 ns per load</text>
+<rect class="sg" x="0" y="26" width="64" height="34" rx="4"/><rect class="sg" x="68" y="26" width="64" height="34" rx="4"/><rect class="sg" x="136" y="26" width="64" height="34" rx="4"/><rect class="sg" x="204" y="26" width="64" height="34" rx="4"/><rect class="cu" x="272" y="26" width="64" height="34" rx="4"/><rect class="cu" x="340" y="26" width="64" height="34" rx="4"/><rect class="cu" x="408" y="26" width="64" height="34" rx="4"/>
+<path class="lc" d="M32 60v8h68v-8M100 68h68v-8M168 68h68v-8"/>
+<text class="s" x="280" y="80">already being fetched by the prefetcher</text>
+<text class="h" x="0" y="118">random order: 174 ns per load</text>
+<rect class="wn" x="0" y="130" width="64" height="34" rx="4"/><rect class="b" x="68" y="130" width="64" height="34" rx="4"/><rect class="b" x="136" y="130" width="64" height="34" rx="4"/><rect class="wn" x="204" y="130" width="64" height="34" rx="4"/><rect class="b" x="272" y="130" width="64" height="34" rx="4"/><rect class="wn" x="340" y="130" width="64" height="34" rx="4"/><rect class="b" x="408" y="130" width="64" height="34" rx="4"/>
+<path class="lc" d="M32 164v14h340v-14M236 130v-8h136v8"/>
+<text class="s" x="490" y="150">29x slower</text>
+</g></svg><figcaption>Same code, same buffer, every load dependent on the previous one. Only the order differs.</figcaption></figure>
+<p>Both pointer chases have exactly the same dependency structure: no load can start until the previous one returns its address. Yet linking the lines in memory order made each load cost 5.95 ns instead of 174 ns. The prefetcher saw a stream of consecutive lines and fetched ahead, so each dependent load found its line already in the cache. The core didn't need to know the next address; the prefetcher guessed it from the pattern of addresses.</p>
+<p>This is why an array beats a linked list even when you walk both in order: the list's nodes are wherever the allocator put them, and following them is the random case. A list whose nodes happen to be allocated consecutively behaves like the fast case, until the heap gets fragmented.</p>
+
+<h2>Finding 2: skipping lines doesn't save time</h2>
+<p>With independent loads touching one word per line, stride 64 (every line) cost 5.6 ns per line. Stride 128 (every other line) cost 11.2 ns per line touched: exactly twice as much, so reading half the lines took the same total time as reading all of them. That's consistent with the adjacent-line prefetcher fetching aligned 128-byte pairs: you pay for the line you skipped. More generally, memory moves in whole lines (and often pairs of lines), so the cost of a scan depends on how many lines it covers, not on how many bytes you use from each.</p>
+<p>The same effect, inverted, is the case for packing data. If a loop uses 8 bytes out of every 64-byte structure, 87% of the bandwidth carries bytes that are thrown away.</p>
+
+<h2>Finding 3: power-of-two strides are slower than random</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 264" role="img" aria-label="Time per line touched for independent loads: stride 64 5.6 ns, 128 11.2, 256 18.4, 512 20.9, 1024 18.3, 2048 17.2, 4096 17.8; non-power-of-two strides 1088 10.3, 4160 10.6, 4544 10.3; random lines 9.6 ns.">
+<g transform="translate(40,10)">
+<path class="ln" d="M0 200h610"/>
+<rect class="sg" x="5" y="148" width="44" height="52"/><rect class="cu" x="60" y="94" width="44" height="106"/>
+<rect class="wn" x="115" y="27" width="44" height="173"/><rect class="wn" x="170" y="3" width="44" height="197"/><rect class="wn" x="225" y="28" width="44" height="172"/><rect class="wn" x="280" y="38" width="44" height="162"/><rect class="wn" x="335" y="33" width="44" height="167"/>
+<rect class="b" x="400" y="103" width="44" height="97"/><rect class="b" x="455" y="100" width="44" height="100"/><rect class="b" x="510" y="103" width="44" height="97"/>
+<rect class="ink" x="565" y="110" width="44" height="90"/>
+<text class="s" x="10" y="218">64</text><text class="s" x="62" y="218">128</text><text class="s" x="117" y="218">256</text><text class="s" x="172" y="218">512</text><text class="s" x="227" y="218">1K</text><text class="s" x="282" y="218">2K</text><text class="s" x="337" y="218">4K</text>
+<text class="s" x="400" y="218">1088</text><text class="s" x="455" y="218">4160</text><text class="s" x="510" y="218">4544</text><text class="s" x="565" y="218">rand</text>
+<text class="s" x="0" y="242">ns per line touched (taller = slower); orange = power-of-two strides</text>
+</g></svg><figcaption>Large power-of-two strides cost about 17–21 ns per line; random lines and odd strides about 10.</figcaption></figure>
+<p>The surprise: strides of 256 bytes up to 4 KB cost 17–21 ns per line, while touching lines in a completely random order cost 9.6 ns. Change the stride by one cache line, from 4096 to 4160 bytes, and it drops to 10.6 ns, the same as random. Strides of 1088 and 4544 bytes behave the same way.</p>
+<p>The likely cause is <strong>aliasing</strong>. A cache picks the set for a line from a few address bits just above the 64-byte line offset (see <a href="cpu-caches-lines-sets-ways.html">cache sets and ways</a>). With a 48 KB, 12-way L1 there are 64 sets, chosen by address bits 6–11; a 4096-byte stride never changes bits 6–11, so every access lands in the <em>same</em> set:</p>
+```text
+address = base + i * 4096
+bits 6-11 (set index) = same for every i  ->  all lines compete for one 12-way set
+address = base + i * 4160   (4160 = 4096 + 64)
+bits 6-11 advance by 1 each step          ->  lines spread over all 64 sets
+```
+<p>Larger caches use more index bits, but power-of-two strides still concentrate on a fraction of their sets, and DRAM channels, banks and rows are also selected by address bits, so the same requests pile onto the same banks. Random addresses spread over everything, and so do odd strides. We can't see inside the memory controller from user space, so we can't tell how much of the penalty comes from each level, but the cure is the same: don't make the hot stride a large power of two.</p>
+<p>This happens in real code more than you'd think: a matrix of <code>float</code> with 1024 columns walked down a column has a 4096-byte stride; an array of 256-byte structures read one field at a time has a 256-byte stride. The standard fix is padding: give the matrix 1040 columns, or the structure an extra cache line.</p>
+
+<h2>Finding 4: software prefetch only helps far ahead</h2>
+<p>When the pattern is genuinely unpredictable, such as reading <code>data[idx[i]]</code> with random indices, the hardware prefetcher can't help, but the program knows future addresses: they're in <code>idx</code>. <code>__builtin_prefetch</code> (the <code>PREFETCHT0</code> instruction on x86, <code>PRFM</code> on Arm) asks for a line without waiting for it.</p>
+<p>The results were modest: 11.9 ns per element without prefetching, 13.0 ns prefetching 4 elements ahead (slower), 10.8 ns at 16 ahead, and 9.4 ns at 64 ahead, about 20% better. The reason is that these loads were already independent, so the <a href="superscalar-out-of-order-execution.html">out-of-order core</a> was overlapping many of them anyway. A prefetch helps only if it starts a miss earlier than the core would have started it by itself, which means further ahead than its instruction window reaches. Close prefetches just add instructions.</p>
+<p>Software prefetch pays off most for <em>dependent</em> structures where you can compute future addresses some other way, such as prefetching the next few nodes' children in a tree traversal, or the buckets of the next batch of hash-table lookups. Always measure: the right distance depends on the CPU, and a wrong one makes things slower.</p>
+
+<h2>Practical rules</h2>
+<ul>
+<li><strong>Walk memory in address order</strong> wherever you can. Arrays and contiguous buffers beat pointer-linked structures, even at equal size.</li>
+<li><strong>Use every byte of every line you fetch.</strong> Skipping lines doesn't save time; packing data saves bandwidth. Separate hot fields from cold ones.</li>
+<li><strong>Avoid large power-of-two strides</strong> on hot paths. Pad matrix rows and large structures by a cache line.</li>
+<li><strong>Batch independent work</strong> so the core can overlap misses; add software prefetch only where a measurement says it helps.</li>
+<li><strong>On microcontrollers</strong>, the same ideas apply to caches on Cortex-M7 and Cortex-A cores, and to flash accelerators and prefetch buffers on many smaller MCUs, which fetch instructions sequentially from flash: branches and scattered constants cost wait states there.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Hardware prefetchers fetch lines before they're requested when they recognise a pattern: consecutive lines, pairs of lines, constant strides. A dependent pointer chase through 512 MB cost 5.95 ns per load in memory order and 174 ns in random order. Skipping every other line cost twice as much per line, because lines are fetched in pairs. Power-of-two strides from 256 B to 4 KB cost 17–21 ns per line, slower than random access (9.6 ns), while a 4160-byte stride cost 10.6 ns, because power-of-two strides concentrate on the same cache sets and memory banks. Software prefetch gained about 20% only when issued 64 elements ahead. Lay data out sequentially, pack what you use, and pad power-of-two strides.</p></div>

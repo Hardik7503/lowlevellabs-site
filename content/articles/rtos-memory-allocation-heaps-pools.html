@@ -1,0 +1,288 @@
+<!--meta
+title: Memory Allocation in an RTOS: heap_1 to heap_5, Fragmentation and Pools
+description: Why embedded developers fear malloc, shown with FreeRTOS's own heap_2.c and heap_4.c compiled into a test harness that reads their free lists directly. A checkerboard leaves both with 16 KB free and unable to allocate 1 KB; freeing everything, heap_4 merges back into one 32 KB block while heap_2 stays as 121 pieces and fails an 8 KB request on an empty heap. Under random churn heap_2 failed 31,161 times, heap_4 never. heap_4's allocation time grew from 8 to 224 ns with free-list length; a fixed-block pool stayed constant.
+topic: rtos
+date: 2026-12-25
+read: 14 min read
+order: 80
+lede: "Never use malloc in embedded code" is one of the oldest rules in the field. It's usually stated without evidence, so here's some. We took FreeRTOS's real allocator source files, compiled them with a small test harness that can look inside their free lists, and made them fragment, fail and slow down. Then we look at the alternatives: allocators that merge free blocks, fixed-size pools, and not freeing at all.
+-->
+<h2>Three reasons to fear malloc</h2>
+<ul>
+<li><strong>Fragmentation.</strong> After enough allocations and frees of different sizes, free memory is scattered in small pieces. The total is large, but no single piece fits the next request.</li>
+<li><strong>Unbounded time.</strong> A general-purpose allocator searches for a suitable block, and how long that takes depends on the heap's whole history. Real-time code needs a worst case.</li>
+<li><strong>Failure at run time.</strong> With 32 KB of RAM there's no swap and no "just add memory". A <code>NULL</code> after six months in the field is a field failure.</li>
+</ul>
+<p>An RTOS has to allocate somewhere (task control blocks, stacks, queues), so FreeRTOS lets you choose the allocator by linking exactly one of five files from <code>portable/MemMang</code>:</p>
+<table>
+<thead><tr><th>File</th><th>Frees?</th><th>Strategy</th><th>Use for</th></tr></thead>
+<tbody>
+<tr><td><code>heap_1.c</code></td><td>no</td><td>bump allocator: just moves a pointer</td><td>systems that create everything at start-up; fully deterministic</td></tr>
+<tr><td><code>heap_2.c</code></td><td>yes</td><td>best fit; does <em>not</em> merge adjacent free blocks</td><td>legacy; superseded by heap_4</td></tr>
+<tr><td><code>heap_3.c</code></td><td>yes</td><td>wraps the C library's <code>malloc</code>/<code>free</code> with the scheduler suspended</td><td>when you already rely on the toolchain's allocator</td></tr>
+<tr><td><code>heap_4.c</code></td><td>yes</td><td>first fit, <em>merges</em> adjacent free blocks</td><td>the usual general-purpose choice</td></tr>
+<tr><td><code>heap_5.c</code></td><td>yes</td><td>heap_4 across several non-contiguous memory regions</td><td>internal SRAM plus external RAM, etc.</td></tr>
+</tbody>
+</table>
+
+<h2>The test harness</h2>
+<p>The allocators don't depend on the CPU, so they can be tested on a PC, which allows many runs and precise timing. A short <code>portmacro.h</code> and a minimal <code>FreeRTOSConfig.h</code> (32 KB heap) are enough to compile <code>heap_2.c</code> and <code>heap_4.c</code> from FreeRTOS V11.1 unchanged. The harness <code>#include</code>s the allocator's source file, so it can walk the allocator's own static free list without changing it. An earlier version measured the "largest block" by trial allocations, and on heap_2 the trial allocations themselves fragmented the heap, which is a nice demonstration of the problem but ruins the measurement.</p>
+```c
+/* host/portmacro.h: just enough of a FreeRTOS port to compile the heap_N.c allocators on a PC */
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+typedef long BaseType_t;
+typedef unsigned long UBaseType_t;
+typedef uint32_t TickType_t;
+typedef uint32_t StackType_t;
+#define portSTACK_TYPE uint32_t
+#define portBASE_TYPE long
+#define portMAX_DELAY (TickType_t)0xffffffffUL
+#define portBYTE_ALIGNMENT 8
+#define portSTACK_GROWTH (-1)
+#define portTICK_PERIOD_MS 1
+#define portENTER_CRITICAL()
+#define portEXIT_CRITICAL()
+#define portDISABLE_INTERRUPTS()
+#define portENABLE_INTERRUPTS()
+#define portYIELD()
+#define portNOP()
+#define portTASK_FUNCTION_PROTO(f, p) void f(void *p)
+#define portTASK_FUNCTION(f, p) void f(void *p)
+#define portSET_INTERRUPT_MASK_FROM_ISR() 0
+#define portCLEAR_INTERRUPT_MASK_FROM_ISR(x) (void)(x)
+#define portTICK_TYPE_IS_ATOMIC 1
+#define portPOINTER_SIZE_TYPE uintptr_t
+```
+```c
+/* heaptest.c: FreeRTOS heap_2 vs heap_4 (the real allocator sources), plus a fixed-block pool.
+   Build: gcc -O2 -Ihost -I<kernel>/include -I<kernel>/portable/MemMang heaptest.c -DHEAP=N
+   The allocator source is #included so this file can read its free list without changing it. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "FreeRTOS.h"
+#include "task.h"
+#if HEAP == 2
+#include "heap_2.c"
+#define FREE_END (&xEnd)
+#else
+#include "heap_4.c"
+#define FREE_END (pxEnd)
+#endif
+
+void vTaskSuspendAll(void) {}                 /* the allocators lock the scheduler: no-ops on a PC */
+BaseType_t xTaskResumeAll(void) { return pdFALSE; }
+
+static void walk(size_t *largest, size_t *count)  /* read the allocator's own free list */
+{
+    *largest = 0; *count = 0;
+    for (BlockLink_t *b = xStart.pxNextFreeBlock; b != FREE_END && b != NULL; b = b->pxNextFreeBlock) {
+        (*count)++; if (b->xBlockSize > *largest) *largest = b->xBlockSize;
+    }
+}
+static void state(const char *what)
+{
+    size_t largest, count; walk(&largest, &count);
+    printf("  %-40s free %6zu B in %3zu blocks, largest %6zu B\n", what, (size_t)xPortGetFreeHeapSize(), count, largest);
+}
+
+/* ---- a fixed-block pool: O(1) allocate and free, no fragmentation ---- */
+typedef struct block { struct block *next; } block_t;
+typedef struct { block_t *free; } pool_t;
+static void pool_init(pool_t *p, void *mem, size_t block_size, size_t count)
+{
+    p->free = NULL;
+    for (size_t i = 0; i < count; i++) { block_t *b = (block_t *)((char *)mem + i * block_size); b->next = p->free; p->free = b; }
+}
+static void *pool_alloc(pool_t *p) { block_t *b = p->free; if (b) p->free = b->next; return b; }
+static void pool_free(pool_t *p, void *v) { block_t *b = v; b->next = p->free; p->free = b; }
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+int main(int argc, char **argv)
+{
+    const char *test = argc > 1 ? argv[1] : "checker";
+    printf("heap_%d, configTOTAL_HEAP_SIZE = %d, test: %s\n", HEAP, configTOTAL_HEAP_SIZE, test);
+    if (strcmp(test, "checker") == 0) {
+
+    /* 1. checkerboard: fill the heap with 256 B blocks, free every other one, then the rest */
+    void *p[120];
+    for (int i = 0; i < 120; i++) p[i] = pvPortMalloc(256);
+    state("after 120 x malloc(256):");
+    for (int i = 0; i < 120; i += 2) vPortFree(p[i]);
+    state("after freeing every other block:");
+    void *big = pvPortMalloc(1024);
+    printf("  %-44s %s\n", "malloc(1024) now:", big ? "succeeded" : "FAILED");
+    if (big) vPortFree(big);
+    for (int i = 1; i < 120; i += 2) vPortFree(p[i]);
+    state("after freeing all of them:");
+    big = pvPortMalloc(8192);
+    printf("  %-44s %s\n", "malloc(8192) now (the heap is all free):", big ? "succeeded" : "FAILED");
+    if (big) vPortFree(big);
+    return 0;
+    }
+
+    /* 2. churn: random sizes and lifetimes, like message buffers in a running system */
+    srand(1);
+    void *live[48] = { 0 }; size_t fails = 0, first_fail = 0; long steps = 200000;
+    for (long s = 1; s <= steps; s++) {
+        int i = rand() % 48;
+        if (live[i]) { vPortFree(live[i]); live[i] = NULL; }
+        else {
+            size_t sz = 16 + (size_t)(rand() % 600);
+            live[i] = pvPortMalloc(sz);
+            if (!live[i]) { fails++; if (!first_fail) { first_fail = (size_t)s; printf("  first failure: malloc(%zu) at step %ld\n", sz, s); state("heap at that moment:"); } }
+        }
+    }
+    printf("  churn, %ld steps, up to 48 live blocks of 16-615 B: %zu failed allocations", steps, fails);
+    if (first_fail) printf(" (first at step %zu)", first_fail);
+    printf("\n");
+    for (int i = 0; i < 48; i++) if (live[i]) vPortFree(live[i]);
+    state("after freeing everything:");
+    if (strcmp(test, "churn") == 0) return 0;
+
+#if HEAP == 4
+    /* 3. allocation time grows with the number of free fragments (first-fit list walk) */
+    for (int frag = 1; frag <= 64; frag *= 8) {
+        void *keep[128], *hole[128];
+        int n = 0;
+        for (int i = 0; i < frag; i++) { hole[i] = pvPortMalloc(64); keep[i] = pvPortMalloc(16); n++; }
+        for (int i = 0; i < frag; i++) vPortFree(hole[i]);      /* frag small holes, none fits 200 B */
+        double t = now(); int reps = 200000;
+        for (int r = 0; r < reps; r++) { void *x = pvPortMalloc(200); __asm__ volatile("" : : "r"(x) : "memory"); vPortFree(x); }
+        t = (now() - t) / reps;
+        printf("  malloc(200)+free with %3d small free fragments ahead of it: %6.1f ns\n", frag, t * 1e9);
+        for (int i = 0; i < n; i++) vPortFree(keep[i]);
+    }
+    /* the pool, for comparison */
+    static char mem[64 * 256]; pool_t pool; pool_init(&pool, mem, 256, 64);
+    double t = now(); int reps = 2000000;
+    for (int r = 0; r < reps; r++) { void *x = pool_alloc(&pool); __asm__ volatile("" : : "r"(x) : "memory"); pool_free(&pool, x); }
+    t = (now() - t) / reps;
+    printf("  fixed-block pool alloc+free (any state):                    %6.1f ns\n", t * 1e9);
+#endif
+    return 0;
+}
+```
+```bash
+K=FreeRTOS-Kernel
+gcc -O2 -Ihost -I$K/include -I$K/portable/MemMang -DHEAP=2 heaptest.c -o heap2
+gcc -O2 -Ihost -I$K/include -I$K/portable/MemMang -DHEAP=4 heaptest.c -o heap4
+./heap2 checker; ./heap4 checker; ./heap2 churn; ./heap4 churn; ./heap4 timing
+```
+<p>Each test runs in a fresh process, so it starts with an untouched heap. Real output:</p>
+```text
+heap_2, configTOTAL_HEAP_SIZE = 32768, test: checker
+  after 120 x malloc(256):                 free    120 B in   1 blocks, largest    120 B
+  after freeing every other block:         free  16440 B in  61 blocks, largest    272 B
+  malloc(1024) now:                            FAILED
+  after freeing all of them:               free  32760 B in 121 blocks, largest    272 B
+  malloc(8192) now (the heap is all free):     FAILED
+heap_4, configTOTAL_HEAP_SIZE = 32768, test: checker
+  after 120 x malloc(256):                 free    112 B in   1 blocks, largest    112 B
+  after freeing every other block:         free  16432 B in  61 blocks, largest    272 B
+  malloc(1024) now:                            FAILED
+  after freeing all of them:               free  32752 B in   1 blocks, largest  32752 B
+  malloc(8192) now (the heap is all free):     succeeded
+heap_2, configTOTAL_HEAP_SIZE = 32768, test: churn
+  first failure: malloc(602) at step 2373
+  heap at that moment:                     free  24032 B in 181 blocks, largest    584 B
+  churn, 200000 steps, up to 48 live blocks of 16-615 B: 31161 failed allocations (first at step 2373)
+  after freeing everything:                free  32760 B in 290 blocks, largest    448 B
+heap_4, configTOTAL_HEAP_SIZE = 32768, test: churn
+  churn, 200000 steps, up to 48 live blocks of 16-615 B: 0 failed allocations
+  after freeing everything:                free  32752 B in   1 blocks, largest  32752 B
+heap_4, configTOTAL_HEAP_SIZE = 32768, test: timing
+  churn, 200000 steps, up to 48 live blocks of 16-615 B: 0 failed allocations
+  after freeing everything:                free  32752 B in   1 blocks, largest  32752 B
+  malloc(200)+free with   1 small free fragments ahead of it:    8.1 ns
+  malloc(200)+free with   8 small free fragments ahead of it:   14.6 ns
+  malloc(200)+free with  64 small free fragments ahead of it:  224.4 ns
+  fixed-block pool alloc+free (any state):                       0.3 ns
+```
+<p>Block sizes include each allocator's header (8–16 bytes on this 64-bit host, which is why a 256-byte allocation occupies a 272-byte block). On a 32-bit microcontroller the headers are smaller, but the behaviour is the same.</p>
+
+<h2>Test 1: the checkerboard</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Checkerboard fragmentation: 120 blocks of 256 bytes fill the 32 KB heap; freeing every other one leaves 16 KB free as 61 separate 272-byte holes, so malloc(1024) fails. Freeing the rest: heap_4 merges neighbours into one 32 KB block; heap_2 keeps 121 separate blocks, so malloc(8192) fails on an empty heap.">
+<g transform="translate(20,10)">
+<text class="h" x="0" y="14">every other block freed: 16 KB free, largest hole 272 B (both allocators)</text>
+<g transform="translate(0,24)">
+<rect class="wn" x="0" y="0" width="18" height="30"/><rect class="b" x="20" y="0" width="18" height="30"/><rect class="wn" x="40" y="0" width="18" height="30"/><rect class="b" x="60" y="0" width="18" height="30"/><rect class="wn" x="80" y="0" width="18" height="30"/><rect class="b" x="100" y="0" width="18" height="30"/><rect class="wn" x="120" y="0" width="18" height="30"/><rect class="b" x="140" y="0" width="18" height="30"/><rect class="wn" x="160" y="0" width="18" height="30"/><rect class="b" x="180" y="0" width="18" height="30"/><rect class="wn" x="200" y="0" width="18" height="30"/><rect class="b" x="220" y="0" width="18" height="30"/><rect class="wn" x="240" y="0" width="18" height="30"/><rect class="b" x="260" y="0" width="18" height="30"/>
+<text class="s" x="290" y="20">… 120 blocks; orange = in use, grey = free</text>
+</g>
+<text class="h" x="0" y="100">then all freed:</text>
+<text class="s" x="0" y="124">heap_2</text>
+<g transform="translate(70,108)"><rect class="b" x="0" y="0" width="18" height="26"/><rect class="b" x="20" y="0" width="18" height="26"/><rect class="b" x="40" y="0" width="18" height="26"/><rect class="b" x="60" y="0" width="18" height="26"/><rect class="b" x="80" y="0" width="18" height="26"/><rect class="b" x="100" y="0" width="18" height="26"/><rect class="b" x="120" y="0" width="18" height="26"/><rect class="b" x="140" y="0" width="18" height="26"/><rect class="b" x="160" y="0" width="18" height="26"/><rect class="b" x="180" y="0" width="18" height="26"/></g>
+<text class="s" x="290" y="126">121 free blocks of 272 B: malloc(8192) FAILS</text>
+<text class="s" x="0" y="170">heap_4</text>
+<rect class="sg" x="70" y="154" width="198" height="26" rx="4"/>
+<text class="s" x="290" y="172">1 free block of 32 752 B: malloc(8192) succeeds</text>
+<text class="s" x="0" y="214">Coalescing: heap_4 merges a freed block with free neighbours; heap_2 never does.</text>
+</g></svg><figcaption>Fragmentation while blocks are in use is unavoidable. Fragmentation after they're freed is the allocator's fault.</figcaption></figure>
+<p>Filling the heap with 120 blocks of 256 bytes and freeing every other one leaves both allocators in the same state: 16 KB free in 61 separate holes, the biggest 272 bytes. <code>malloc(1024)</code> fails in both. That's <strong>external fragmentation</strong>, and no allocator can fix it while the blocks between the holes are still in use.</p>
+<p>The difference appears when the remaining blocks are freed. heap_4 checks each freed block's neighbours in memory and merges them, ending with a single free block of 32,752 bytes. heap_2 only inserts each freed block into its free list (sorted by size, for best fit) and never merges: it ends with <strong>121 blocks of 272 bytes</strong>, and <code>malloc(8192)</code> fails on a completely empty heap. In heap_2, once memory has been carved up, it stays carved up forever.</p>
+
+<h2>Test 2: realistic churn</h2>
+<p>Something closer to a real system: 200,000 random steps over 48 slots, each step either freeing a slot's block or allocating a new one of 16–615 bytes, like message buffers coming and going.</p>
+<ul>
+<li><strong>heap_2</strong> first failed at step 2,373, asking for 602 bytes with 24,032 bytes free: three quarters of the heap was free, but split into 181 pieces, the largest 584 bytes. By the end, 31,161 allocations had failed, and after freeing everything the heap was 290 pieces with nothing bigger than 448 bytes.</li>
+<li><strong>heap_4</strong> never failed, and after freeing everything was a single 32,752-byte block again.</li>
+</ul>
+<p>So heap_2 is only safe when blocks are always the same few sizes (it will then reuse exact fits). For anything else, coalescing is essential, which is why heap_4 is the default recommendation.</p>
+
+<h2>Test 3: how long does an allocation take?</h2>
+<p>heap_4 is <strong>first fit</strong>: it walks its free list (kept in address order, which is what makes merging cheap) from the start until it finds a block big enough. We placed 1, 8 or 64 small free fragments in front of a request they can't satisfy:</p>
+```text
+malloc(200)+free with   1 small free fragments ahead of it:    8.1 ns
+malloc(200)+free with   8 small free fragments ahead of it:   14.6 ns
+malloc(200)+free with  64 small free fragments ahead of it:  224.4 ns
+fixed-block pool alloc+free (any state):                       0.3 ns
+```
+<p>The cost grows with the length of the list it has to search, and the length of the list depends on everything the program allocated and freed before. On a PC the numbers are small; on a microcontroller each step of the walk takes far longer, and the worst case is set by the most fragmented state the heap ever reaches, which is hard to predict and harder to test. That's the "unbounded time" problem: not that malloc is slow, but that its worst case is unknown.</p>
+
+<h2>Fixed-block pools</h2>
+<p>The classic embedded answer is a pool of equal-sized blocks with an intrusive free list (each free block stores the pointer to the next one):</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 180" role="img" aria-label="A fixed-block pool: a static array carved into equal 256-byte blocks; free blocks are linked through their first word. Allocation takes the head of the list, free pushes the block back on: both constant time. Any free block fits any request, so there is no external fragmentation.">
+<g transform="translate(20,10)">
+<rect class="sg" x="0" y="20" width="90" height="50" rx="4"/><rect class="wn" x="100" y="20" width="90" height="50" rx="4"/><rect class="sg" x="200" y="20" width="90" height="50" rx="4"/><rect class="wn" x="300" y="20" width="90" height="50" rx="4"/><rect class="wn" x="400" y="20" width="90" height="50" rx="4"/><rect class="sg" x="500" y="20" width="90" height="50" rx="4"/>
+<text class="s" x="10" y="50">free</text><text class="s" x="110" y="50">used</text><text class="s" x="210" y="50">free</text><text class="s" x="310" y="50">used</text><text class="s" x="410" y="50">used</text><text class="s" x="510" y="50">free</text>
+<path class="lc" d="M45 70v20h200v-20M245 90h300v-20"/>
+<text class="s" x="0" y="14">free → </text>
+<text class="s" x="0" y="130">alloc: take the head of the free list. free: push the block back. Both O(1), whatever the history.</text>
+<text class="s" x="0" y="150">Every block is the same size, so any free block fits any request: no external fragmentation.</text>
+</g></svg><figcaption>Equal-sized blocks and a linked free list: constant time, no external fragmentation.</figcaption></figure>
+```c
+typedef struct block { struct block *next; } block_t;
+typedef struct { block_t *free; } pool_t;
+
+void pool_init(pool_t *p, void *mem, size_t block_size, size_t count)
+{
+    p->free = NULL;
+    for (size_t i = 0; i < count; i++) { block_t *b = (block_t *)((char *)mem + i * block_size); b->next = p->free; p->free = b; }
+}
+void *pool_alloc(pool_t *p) { block_t *b = p->free; if (b) p->free = b->next; return b; }
+void pool_free(pool_t *p, void *v) { block_t *b = v; b->next = p->free; p->free = b; }
+```
+<p>Allocation and free are each a couple of instructions: 0.3 ns for the pair on the PC, the same regardless of history. Since every block has the same size, any free block satisfies any request: no external fragmentation, ever. The cost is <strong>internal fragmentation</strong>, the unused part of a block when the object is smaller (a 20-byte message in a 256-byte block wastes 236 bytes), so systems typically keep a few pools of different block sizes and take from the smallest that fits. Under an RTOS, protect <code>pool_alloc</code> and <code>pool_free</code> with a short critical section if several tasks or ISRs use the same pool, or give each producer its own pool. Many RTOSes provide pools directly, for example Zephyr's memory slabs and ThreadX's block pools.</p>
+
+<h2>Or don't free at all</h2>
+<p>The most robust option is to allocate everything once, at start-up, and never again:</p>
+<ul>
+<li>Use <code>heap_1</code>, or any heap with a rule (enforced in review or by a check) that allocation stops when the scheduler starts.</li>
+<li>Or go fully static: with <code>configSUPPORT_STATIC_ALLOCATION</code>, <code>xTaskCreateStatic()</code>, <code>xQueueCreateStatic()</code> and friends take memory you declare yourself, so the linker accounts for every byte, and a project that doesn't fit fails at build time, not in the field. Coding standards for safety-critical C, such as MISRA C, forbid the standard library's dynamic allocation for exactly these reasons.</li>
+</ul>
+
+<h2>If you do use a heap, watch it</h2>
+<ul>
+<li><code>xPortGetFreeHeapSize()</code>: free bytes now.</li>
+<li><code>xPortGetMinimumEverFreeHeapSize()</code> (heap_4, heap_5): the low-water mark since boot. Log it in long soak tests; it's the number that tells you how close you came.</li>
+<li><code>vPortGetHeapStats()</code> (heap_4, heap_5): free blocks, largest and smallest free block, successful allocations and frees. A growing number of free blocks with a shrinking largest block is fragmentation in progress.</li>
+<li><code>configUSE_MALLOC_FAILED_HOOK</code>: call a function the moment an allocation fails, while the state that caused it is still there to inspect.</li>
+<li>Don't mix heaps by accident: if the C library's <code>malloc</code> (used by <code>printf</code>, see <a href="newlib-bare-metal-printf-malloc.html">printf and malloc on bare metal</a>) and FreeRTOS's heap both exist, you have two heaps carving up the same RAM, and need to size both.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>FreeRTOS lets you link one of five allocators. Testing the real <code>heap_2.c</code> and <code>heap_4.c</code> with a 32 KB heap: a checkerboard of 256-byte blocks left both with 16 KB free and unable to allocate 1 KB. After freeing everything, heap_4 had merged back into one 32,752-byte block, while heap_2, which never merges, stayed as 121 pieces and failed an 8 KB request on an empty heap. Under 200,000 steps of random churn, heap_2 first failed with 75% of the heap free and failed 31,161 times in all; heap_4 never failed. heap_4's first-fit search took 8 ns with one fragment in the way and 224 ns with 64. A fixed-block pool takes constant time and can't fragment externally. The safest heap is often none at all after start-up.</p></div>
