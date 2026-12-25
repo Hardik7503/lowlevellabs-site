@@ -1098,6 +1098,339 @@
           ]
         }
       ]
+    },
+    {
+      "id": "cpu-baremetal-rtos",
+      "title": "CPU, bare metal and RTOS, measured",
+      "description": "Five narrated walkthroughs built on real measurements: the memory hierarchy, out-of-order execution, bare-metal start-up on a Cortex-M3, handing interrupts to RTOS tasks, and RTOS memory allocation.",
+      "videos": [
+        {
+          "slug": "measuring-the-memory-hierarchy",
+          "title": "Measuring the memory hierarchy: latency, bandwidth and the TLB",
+          "description": "How long does a load really take? Pointer chasing from 4 KB to 512 MB shows each cache level as a step, from 1.5 ns in L1 to over 200 ns from DRAM. Then huge pages expose the TLB's share, streaming reads show why bandwidth beats latency, and the prefetcher, power-of-two strides and software prefetch are put to the test.",
+          "file": "assets/videos/measuring-the-memory-hierarchy.mp4",
+          "poster": "assets/videos/measuring-the-memory-hierarchy.jpg",
+          "seconds": 477,
+          "date": "2026-12-25",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              45,
+              "Pointer chasing"
+            ],
+            [
+              87,
+              "The staircase"
+            ],
+            [
+              153,
+              "TLB misses and huge pages"
+            ],
+            [
+              217,
+              "Bandwidth"
+            ],
+            [
+              266,
+              "Hardware prefetching"
+            ],
+            [
+              301,
+              "Strides and aliasing"
+            ],
+            [
+              350,
+              "Software prefetch"
+            ],
+            [
+              384,
+              "Practical rules"
+            ],
+            [
+              431,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Pointer chasing through a random cycle measures true load latency.",
+            "Latency climbed in steps: 1.5 ns in L1, 5-8 ns in L2, ~50 ns in L3, 180-230 ns from DRAM.",
+            "2 MB huge pages cut a DRAM load from 230 to 186 ns: the TLB-miss cost.",
+            "Sequential reads reached 10.7 GB/s from DRAM because ~30 loads overlap.",
+            "A dependent chase in memory order cost 6 ns per load; in random order, 174 ns.",
+            "Power-of-two strides were slower than random access; software prefetch helped only far ahead."
+          ],
+          "related": [
+            "memory-hierarchy-latency-bandwidth",
+            "hardware-prefetching-access-patterns",
+            "cpu-caches-lines-sets-ways",
+            "virtual-memory-mmu-tlb"
+          ]
+        },
+        {
+          "slug": "out-of-order-execution",
+          "title": "Out-of-order execution: how one core runs many instructions at once",
+          "description": "Inside a superscalar out-of-order core, measured with inline assembly: a dependent add as a clock, 3.4 independent adds per cycle, a 3-cycle pipelined multiplier, register renaming, an add-immediate chain the renamer runs at 0.19 cycles, and 16 overlapping cache misses giving 14x the throughput.",
+          "file": "assets/videos/out-of-order-execution.mp4",
+          "poster": "assets/videos/out-of-order-execution.jpg",
+          "seconds": 424,
+          "date": "2026-12-25",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              40,
+              "The out-of-order engine"
+            ],
+            [
+              98,
+              "Measuring a cycle"
+            ],
+            [
+              127,
+              "Latency vs throughput"
+            ],
+            [
+              178,
+              "Register renaming"
+            ],
+            [
+              211,
+              "Adds folded at rename"
+            ],
+            [
+              252,
+              "Overlapping cache misses"
+            ],
+            [
+              288,
+              "Limits"
+            ],
+            [
+              336,
+              "Writing for the engine"
+            ],
+            [
+              379,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Instructions are renamed and retired in order but executed whenever their inputs are ready.",
+            "A chain of dependent register adds measured one cycle: 0.315 ns, about 3.18 GHz.",
+            "Independent adds ran 3.4 per cycle; imul had ~3-cycle latency and 1-per-cycle throughput.",
+            "Register renaming removes false dependencies from reused register names.",
+            "On this Golden Cove-family core, small-constant adds are folded at rename: 0.19 cycles each.",
+            "Sixteen independent DRAM misses gave 14x the throughput of one dependent chain."
+          ],
+          "related": [
+            "superscalar-out-of-order-execution",
+            "cpu-pipeline-hazards",
+            "branch-prediction-speculative-execution",
+            "memory-hierarchy-latency-bandwidth"
+          ]
+        },
+        {
+          "slug": "bare-metal-from-reset-to-printf",
+          "title": "Bare metal: from reset to printf on a Cortex-M3",
+          "description": "Everything between power-on and a working printf, with no OS: the two words the core reads at reset, the vector table, the linker script, the reset handler copying .data and zeroing .bss, a UART driver from the register map, newlib's _write and _sbrk hooks and their flash cost, malloc's hidden stdout buffer, and a fault handler that names the faulting instruction.",
+          "file": "assets/videos/bare-metal-from-reset-to-printf.mp4",
+          "poster": "assets/videos/bare-metal-from-reset-to-printf.jpg",
+          "seconds": 440,
+          "date": "2026-12-25",
+          "topic": "firmware",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              40,
+              "Reset"
+            ],
+            [
+              87,
+              "The vector table"
+            ],
+            [
+              133,
+              "Linker script"
+            ],
+            [
+              174,
+              "The reset handler"
+            ],
+            [
+              217,
+              "UART driver"
+            ],
+            [
+              265,
+              "printf and newlib"
+            ],
+            [
+              321,
+              "The heap"
+            ],
+            [
+              360,
+              "Faults"
+            ],
+            [
+              399,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "At reset a Cortex-M loads SP and PC from the first two words of memory.",
+            "The vector table is an array of handler addresses; weak aliases provide defaults.",
+            "The reset handler copies .data from flash and zeroes .bss before main().",
+            "A UART driver is a volatile struct at 0x40004000 and a status-polling loop.",
+            "newlib-nano printf took 7.7 KB of flash; float support 21.8 KB; full newlib 28.8 KB.",
+            "A fault handler printing the stacked PC found the exact faulting instruction."
+          ],
+          "related": [
+            "bare-metal-uart-driver",
+            "newlib-bare-metal-printf-malloc",
+            "bare-metal-interrupts-systick-exceptions",
+            "cortex-m-reset-to-main"
+          ]
+        },
+        {
+          "slug": "from-interrupt-to-task-in-an-rtos",
+          "title": "From interrupt to task in an RTOS",
+          "description": "How an interrupt hands work to a FreeRTOS task, measured with a hardware timer on a Cortex-M3: Cortex-M priorities and preemption, configMAX_SYSCALL_INTERRUPT_PRIORITY, notification vs queue, the missing portYIELD_FROM_ISR that costs up to a millisecond, task priority, the configASSERT that catches a wrong interrupt priority, and a UART bug that lost bytes.",
+          "file": "assets/videos/from-interrupt-to-task-in-an-rtos.mp4",
+          "poster": "assets/videos/from-interrupt-to-task-in-an-rtos.jpg",
+          "seconds": 405,
+          "date": "2026-12-25",
+          "topic": "rtos",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              38,
+              "NVIC priorities"
+            ],
+            [
+              80,
+              "configMAX_SYSCALL_INTERRUPT_PRIORITY"
+            ],
+            [
+              119,
+              "The experiment"
+            ],
+            [
+              165,
+              "portYIELD_FROM_ISR"
+            ],
+            [
+              218,
+              "Notifications vs queues"
+            ],
+            [
+              246,
+              "Task priorities"
+            ],
+            [
+              288,
+              "Wrong interrupt priority"
+            ],
+            [
+              324,
+              "Acknowledge first"
+            ],
+            [
+              358,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Keep ISRs short: acknowledge, capture, and wake a task.",
+            "Only ISRs at or below configMAX_SYSCALL_INTERRUPT_PRIORITY may call FromISR functions.",
+            "Notification plus portYIELD_FROM_ISR: the task ran 7 µs after the event; a queue took 10 µs.",
+            "Without the yield, the task waited for the next tick: average 479 µs, up to 971 µs.",
+            "A handler task below a busy task's priority waited up to 2.9 ms.",
+            "Clearing the UART interrupt after draining lost 4 of 6 bytes; clearing first fixed it."
+          ],
+          "related": [
+            "rtos-isr-deferred-processing",
+            "bare-metal-interrupts-systick-exceptions",
+            "cortex-m-nvic-interrupt-priorities",
+            "rtos-semaphore-mutex-queue"
+          ]
+        },
+        {
+          "slug": "memory-allocation-in-an-rtos",
+          "title": "Memory allocation in an RTOS: heaps, fragmentation and pools",
+          "description": "Why embedded developers fear malloc, shown with FreeRTOS's real heap_2 and heap_4: checkerboard fragmentation, coalescing, a random workload where heap_2 failed 31,161 times and heap_4 never, first-fit search time growing with fragments, constant-time fixed-block pools, and static allocation.",
+          "file": "assets/videos/memory-allocation-in-an-rtos.mp4",
+          "poster": "assets/videos/memory-allocation-in-an-rtos.jpg",
+          "seconds": 386,
+          "date": "2026-12-25",
+          "topic": "rtos",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              47,
+              "heap_1 to heap_5"
+            ],
+            [
+              89,
+              "External fragmentation"
+            ],
+            [
+              123,
+              "Coalescing"
+            ],
+            [
+              159,
+              "Random allocations"
+            ],
+            [
+              207,
+              "Allocation time"
+            ],
+            [
+              252,
+              "Memory pools"
+            ],
+            [
+              293,
+              "Static allocation and monitoring"
+            ],
+            [
+              344,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "FreeRTOS ships five heaps; you link one.",
+            "A checkerboard left both allocators with 16 KB free but no 1 KB block.",
+            "heap_2 never merges: with the whole heap free, an 8 KB request still failed.",
+            "Under random churn heap_2 failed 31,161 times; heap_4 never failed.",
+            "heap_4's first-fit search grew from 8 ns to 224 ns with free-list length.",
+            "Fixed-block pools are constant-time and can't fragment externally."
+          ],
+          "related": [
+            "rtos-memory-allocation-heaps-pools",
+            "newlib-bare-metal-printf-malloc",
+            "stack-overflow-detection",
+            "rtos-semaphore-mutex-queue"
+          ]
+        }
+      ]
     }
   ]
 }
