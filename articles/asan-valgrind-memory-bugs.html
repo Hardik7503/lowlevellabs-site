@@ -205,7 +205,7 @@ baud = 115200</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Memory bugs often run cleanly: here an overflow and a use-after-free exited with code 0. AddressSanitizer, compiled in with <code>-fsanitize=address</code>, stopped both at the exact line with allocation and free stacks, at about 2× cost. Valgrind needed no rebuild and also caught a branch on uninitialized memory, at a much bigger slowdown. Run sanitizers in your tests, remember that optimization can delete the code a tool would have flagged, and test embedded logic on the host.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="crc-checksums-embedded.html"><small>Previous in C for embedded</small><span>CRC Explained: Checksums That Catch Corrupted Data</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="crc-checksums-embedded.html"><small>Previous in C for embedded</small><span>CRC Explained: Checksums That Catch Corrupted Data</span></a><a class="pn next" href="compiler-optimization-levels-embedded.html"><small>Next in C for embedded</small><span>GCC Optimization Levels for Embedded: -O0 to -Oz, Measured</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

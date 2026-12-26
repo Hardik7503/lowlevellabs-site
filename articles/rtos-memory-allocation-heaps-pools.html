@@ -299,7 +299,7 @@ void pool_free(pool_t *p, void *v) { block_t *b = v; b-&gt;next = p-&gt;free; p-
 
 <div class="key"><strong>Key takeaway</strong>
 <p>FreeRTOS lets you link one of five allocators. Testing the real <code>heap_2.c</code> and <code>heap_4.c</code> with a 32 KB heap: a checkerboard of 256-byte blocks left both with 16 KB free and unable to allocate 1 KB. After freeing everything, heap_4 had merged back into one 32,752-byte block, while heap_2, which never merges, stayed as 121 pieces and failed an 8 KB request on an empty heap. Under 200,000 steps of random churn, heap_2 first failed with 75% of the heap free and failed 31,161 times in all; heap_4 never failed. heap_4's first-fit search took 8 ns with one fragment in the way and 224 ns with 64. A fixed-block pool takes constant time and can't fragment externally. The safest heap is often none at all after start-up.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-software-timers-tickless-idle.html"><small>Previous in RTOS & VxWorks</small><span>RTOS Software Timers and Tickless Idle</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-software-timers-tickless-idle.html"><small>Previous in RTOS & VxWorks</small><span>RTOS Software Timers and Tickless Idle</span></a><a class="pn next" href="rtos-deadlock-lock-ordering.html"><small>Next in RTOS & VxWorks</small><span>Deadlock in an RTOS: Reproduce It, Detect It, Fix It</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

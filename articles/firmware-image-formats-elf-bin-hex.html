@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firmware Image Formats: ELF, BIN, Intel HEX and S-Records | LowLevel Labs</title>
+<meta name="description" content="The same 912-byte Cortex-M application as an ELF, a raw binary, an Intel HEX file and Motorola S-records: what each contains, how to read them by hand, and the linker-script mistake that turns a 912-byte .bin into 512 MB.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/firmware-image-formats-elf-bin-hex.html">
+<meta property="og:title" content="Firmware Image Formats: ELF, BIN, Intel HEX and S-Records"><meta property="og:description" content="The same 912-byte Cortex-M application as an ELF, a raw binary, an Intel HEX file and Motorola S-records: what each contains, how to read them by hand, and the linker-script mistake that turns a 912-byte .bin into 512 MB.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/firmware-image-formats-elf-bin-hex.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/firmware-image-formats-elf-bin-hex.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/firmware-image-formats-elf-bin-hex.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Firmware Image Formats: ELF, BIN, Intel HEX and S-Records", "description": "The same 912-byte Cortex-M application as an ELF, a raw binary, an Intel HEX file and Motorola S-records: what each contains, how to read them by hand, and the linker-script mistake that turns a 912-byte .bin into 512 MB.", "datePublished": "2026-12-27", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/boot.html">Boot & platform</a></div>
+<h1>Firmware Image Formats: ELF, BIN, Intel HEX and S-Records</h1>
+<p class="lede">The linker produces an ELF file. Your flasher, bootloader or factory programmer usually wants something else: a raw .bin, an Intel HEX file or S-records. They hold the same bytes, but each answers the question "which byte goes at which address?" in a different way, and one of them can silently go very wrong.</p>
+<div class="byline"><span>11 min read</span><span>27 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/firmware-image-formats-elf-bin-hex.png" width="1600" height="840" alt="Cover diagram: Firmware Image Formats: ELF, BIN, Intel HEX and S-Records" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#one-program-four-files">One program, four files</a></li><li><a href="#elf-what-the-linker-produced">ELF: what the linker produced</a></li><li><a href="#bin-just-the-bytes">BIN: just the bytes</a></li><li><a href="#intel-hex-line-by-line">Intel HEX, line by line</a></li><li><a href="#s-records">S-records</a></li><li><a href="#the-512-mb-bin">The 512 MB .bin</a></li><li><a href="#which-one-to-use">Which one to use</a></li></ol></aside>
+<article class="prose">
+<h2 id="one-program-four-files">One program, four files</h2>
+<p>We take the application from <a href="cortex-m-bootloader-verify-jump.html">the bootloader article</a>: a small Cortex-M3 program linked to run at 0x4100, with 908 bytes of code and constants, a 4-byte initialised variable (<code>app_data = 0xA5A5A5A5</code>) and 4 bytes of <code>.bss</code>. <code>objcopy</code> converts the linker's ELF into the other formats:</p>
+<pre><code class="language-text">$ arm-none-eabi-objcopy -O binary app.elf app.bin
+$ arm-none-eabi-objcopy -O ihex   app.elf app.hex
+$ arm-none-eabi-objcopy -O srec   app.elf app.srec
+$ ls -l app.*        (sizes in bytes)
+  912 app.bin
+11896 app.elf
+ 2612 app.hex
+ 2560 app.srec</code></pre>
+<p>The .bin is exactly the 912 bytes that must end up in flash. Everything else is that payload plus a description of where it goes.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Four formats compared: ELF has headers, sections, symbols and debug info; BIN is raw bytes with no addresses; HEX and SREC are ASCII text records each carrying an address and checksum">
+<rect class="ink" x="20" y="30" width="150" height="190"/><text x="95" y="56" text-anchor="middle" class="h">ELF</text>
+<text x="95" y="82" text-anchor="middle" class="s">program headers</text><text x="95" y="102" text-anchor="middle" class="s">(where to load)</text><text x="95" y="126" text-anchor="middle" class="s">sections</text><text x="95" y="146" text-anchor="middle" class="s">symbols</text><text x="95" y="166" text-anchor="middle" class="s">debug info</text><text x="95" y="200" text-anchor="middle" class="m s">11896 B</text>
+<rect class="cu" x="185" y="30" width="150" height="190"/><text x="260" y="56" text-anchor="middle" class="h">BIN</text>
+<text x="260" y="82" text-anchor="middle" class="s">raw bytes only</text><text x="260" y="102" text-anchor="middle" class="s">no address at all:</text><text x="260" y="122" text-anchor="middle" class="s">byte 0 goes wherever</text><text x="260" y="142" text-anchor="middle" class="s">you tell the flasher</text><text x="260" y="200" text-anchor="middle" class="m s">912 B</text>
+<rect class="sg" x="350" y="30" width="150" height="190"/><text x="425" y="56" text-anchor="middle" class="h">Intel HEX</text>
+<text x="425" y="82" text-anchor="middle" class="s">ASCII lines</text><text x="425" y="102" text-anchor="middle" class="s">address + up to</text><text x="425" y="122" text-anchor="middle" class="s">16 bytes + checksum</text><text x="425" y="142" text-anchor="middle" class="s">gaps are skipped</text><text x="425" y="200" text-anchor="middle" class="m s">2612 B</text>
+<rect class="sg" x="515" y="30" width="150" height="190"/><text x="590" y="56" text-anchor="middle" class="h">S-records</text>
+<text x="590" y="82" text-anchor="middle" class="s">ASCII lines</text><text x="590" y="102" text-anchor="middle" class="s">same idea,</text><text x="590" y="122" text-anchor="middle" class="s">Motorola's syntax</text><text x="590" y="142" text-anchor="middle" class="s">gaps are skipped</text><text x="590" y="200" text-anchor="middle" class="m s">2560 B</text>
+</svg><figcaption>ELF is for tools. BIN is for a known, single address. HEX and S-records carry their own addresses, so they can describe several separate regions in one file.</figcaption></figure>
+
+<h2 id="elf-what-the-linker-produced">ELF: what the linker produced</h2>
+<p>An ELF file contains sections (for the linker and debugger) and <strong>program headers</strong>, also called segments, which say what to load where. The program headers are what a loader or a flasher reads (the full anatomy is in <a href="elf-sections-segments-symbols.html">ELF sections, segments and symbols</a>):</p>
+<pre><code class="language-text">$ arm-none-eabi-readelf -l app.elf
+  Type   Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD   0x000000 0x00004000 0x00004000 0x0048c 0x0048c R E 0x1000
+  LOAD   0x001000 0x20000000 0x0000448c 0x00004 0x00008 RW  0x1000
+   00     .text
+   01     .data .bss</code></pre>
+<p>Two columns of addresses matter:</p>
+<ul>
+<li><strong>VirtAddr</strong> (the VMA) is where the bytes live <em>while the program runs</em>.</li>
+<li><strong>PhysAddr</strong> (the LMA) is where they must be <em>stored</em> before it runs.</li>
+</ul>
+<p>For code they are the same. (The first segment starts at 0x4000, not 0x4100, because the linker rounded it down to the 0x1000 alignment, so it also covers the ELF header. <code>.text</code> itself starts at 0x4100.) For <code>.data</code> they differ: the variable runs at 0x20000000 in RAM, but its initial value 0xA5A5A5A5 is stored in flash at 0x448c, right after the code. The startup code copies it across before <code>main()</code>. MemSiz 8 vs FileSiz 4 is the <code>.bss</code> variable: it takes RAM but no bytes in the file, because it's just zeroed.</p>
+<p>The ELF is 11896 bytes mainly because of symbols and debug information. Stripping removes them, but the file is still 4516 bytes. The 0x1000 segment alignment pads the file so the second segment starts at file offset 0x1000. ELF is the right file for a debugger or a J-Link/OpenOCD <code>load</code>, and the wrong one for a bootloader with 16 KB of code.</p>
+
+<h2 id="bin-just-the-bytes">BIN: just the bytes</h2>
+<p><code>objcopy -O binary</code> takes every loadable byte at its <em>LMA</em>, from the lowest address to the highest, and writes them out, filling any gaps with zeros. Ours starts at 0x4100 and ends at 0x448f:</p>
+<pre><code class="language-text">$ od -A x -t x1 app.bin | head -2
+000000 00 00 40 20 c5 41 00 00 c1 41 00 00 c1 41 00 00
+000010 c1 41 00 00 c1 41 00 00 c1 41 00 00 00 00 00 00
+$ od -A x -t x1 app.bin | tail -3
+000370 6e 64 6c 65 72 0a 00 00 30 31 32 33 34 35 36 37
+000380 38 39 61 62 63 64 65 66 00 00 00 00 a5 a5 a5 a5
+000390</code></pre>
+<p>You can read it directly. It's little-endian, so the first word is 0x20400000, the initial stack pointer. The second is 0x000041c5, the reset handler with the Thumb bit set. Then come 0x000041c1 entries, the default handler, for the other exceptions. The last four bytes are <code>a5 a5 a5 a5</code>: the initial value of <code>app_data</code>, stored at its LMA. Just before them is the string "0123456789abcdef" from the hex-printing routine.</p>
+<p>Notice what the file doesn't say: <em>where</em> it goes. Offset 0 must be written to 0x4100, and only the build system and the person typing the flash command know that. That is BIN's strength (bootloaders and CRCs can work on it directly, as our <code>mkimage.py</code> does) and its weakness: flash it at the wrong address and nothing will tell you.</p>
+
+<h2 id="intel-hex-line-by-line">Intel HEX, line by line</h2>
+<p>Intel HEX is ASCII text. Each line is a <strong>record</strong>: a colon, then hex pairs.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="An Intel HEX record split into fields: colon, byte count 10, address 4100, type 00, sixteen data bytes, checksum 45">
+<text class="m h" x="30" y="60" style="font-size:17px">:</text><text class="m h tc" x="44" y="60" style="font-size:17px">10</text><text class="m h ts" x="70" y="60" style="font-size:17px">4100</text><text class="m h" x="118" y="60" style="font-size:17px">00</text><text class="m" x="146" y="60" style="font-size:17px">00004020C5410000C1410000C1410000</text><text class="m h tc" x="526" y="60" style="font-size:17px">45</text>
+<path class="ln" d="M50 70v40M90 70v40M128 70v40M330 70v40M538 70v40"/>
+<text class="s" x="34" y="128">count</text><text class="s" x="72" y="148">address</text><text class="s" x="110" y="128">type 00</text><text class="s" x="270" y="128">16 data bytes, in address order</text><text class="s" x="500" y="128">checksum</text>
+<text class="s" x="30" y="176">checksum = two's complement of the sum of all the other bytes: 0x100 − (0xbb) = 0x45</text>
+</svg><figcaption>The first data record of app.hex. Its 16 data bytes are exactly the first 16 bytes of app.bin, and the address says where they go.</figcaption></figure>
+<pre><code class="language-text">$ head -4 app.hex; tail -3 app.hex
+:1041000000004020C5410000C1410000C141000045
+:10411000C1410000C1410000C14100000000000099
+:10412000000000000000000000000000C14100008D
+:104130000000000000000000C14100002543000015
+:04448C00A5A5A5A598
+:04000003000041C5F3
+:00000001FF</code></pre>
+<p>We checked the first record's checksum by hand with a few lines of Python. The bytes sum to 0xbb, and (0x100 − 0xbb) &amp; 0xFF = 0x45, which matches the file. A flasher does this for every line, so a corrupted character is caught at once. The other record types in our file:</p>
+<ul>
+<li><code>:04448C00A5A5A5A598</code>: a 4-byte data record at 0x448c. That's <code>app_data</code>'s initial value, at its LMA.</li>
+<li><code>:04000003000041C5F3</code>: type <strong>03</strong>, the start address, in the old 8086 CS:IP form (0000:41C5). It records the ELF entry point. Flashers usually ignore it.</li>
+<li><code>:00000001FF</code>: type <strong>01</strong>, end of file.</li>
+</ul>
+<p>A data record's address field is only 16 bits. Our image is below 64 KB, so it needs nothing more. A program at 0x08000000 (typical for STM32) gets a type <strong>04</strong> record first, which sets the upper 16 bits for the records that follow. Because each record carries its own address, a HEX file can describe flash at 0x08000000 <em>and</em> an EEPROM or option bytes at a completely different address in one file, with nothing in between.</p>
+
+<h2 id="s-records">S-records</h2>
+<p>Motorola's format follows the same idea with different syntax. <code>S1</code> records carry 16-bit addresses (<code>S2</code> 24-bit, <code>S3</code> 32-bit), and the count covers the address and checksum bytes too. The checksum is the one's complement of the sum, rather than the two's complement:</p>
+<pre><code class="language-text">$ head -3 app.srec; tail -2 app.srec
+S00B00006170702E73726563D8
+S113410000004020C5410000C1410000C141000041
+S1134110C1410000C1410000C14100000000000095
+S107448CA5A5A5A594
+S90341C5F6</code></pre>
+<p>The <code>S0</code> header record carries the file name: 6170702E73726563 is ASCII for "app.srec". <code>S9</code> gives the entry point 0x41c5. S-records are common in automotive and with NXP/Freescale tools, and Intel HEX elsewhere. Any decent flasher reads both.</p>
+
+<h2 id="the-512-mb-bin">The 512 MB .bin</h2>
+<p>Here is the mistake that teaches people what the LMA is. We removed two words from the linker script: <code>AT &gt; FLASH</code> on the <code>.data</code> section.</p>
+<pre><code class="language-text">    .data : {
+        _sdata = .;
+        *(.data*)
+        . = ALIGN(4);
+        _edata = .;
+    } &gt; RAM AT &gt; FLASH      /* the broken script just says: } &gt; RAM */</code></pre>
+<p>The program still links without a warning. But now the LMA of <code>.data</code> is its VMA, 0x20000000:</p>
+<pre><code class="language-text">$ arm-none-eabi-readelf -l app_bad.elf
+  LOAD   0x000000 0x00004000 0x00004000 0x0048c 0x0048c R E 0x1000
+  LOAD   0x001000 0x20000000 0x20000000 0x00004 0x00008 RW  0x1000
+$ arm-none-eabi-objcopy -O binary app_bad.elf app_bad.bin; ls -l app_bad.bin
+536854276 app_bad.bin</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 180" role="img" aria-label="Without AT > FLASH, objcopy fills the gap from 0x4100 to 0x20000000 with zeros, producing a 512 MB binary">
+<rect class="cu" x="30" y="50" width="70" height="50"/><text x="65" y="80" text-anchor="middle" class="s">code</text>
+<rect class="wn" x="100" y="50" width="480" height="50"/><text x="340" y="80" text-anchor="middle" class="h">zeros: 0x4490 to 0x1FFFFFFF</text>
+<rect class="cu" x="580" y="50" width="70" height="50"/><text x="615" y="80" text-anchor="middle" class="s">.data</text>
+<text class="m s" x="30" y="40">0x4100</text><text class="m s" x="560" y="40">0x20000000</text>
+<text class="s" x="30" y="136">536,854,276 bytes = 0x20000000 + 4 − 0x4100.</text><text class="s" x="30" y="156">The .bin covers lowest LMA to highest LMA, and now the highest is in RAM.</text>
+</svg><figcaption>objcopy -O binary has no way to say "skip this gap", so it fills it with zeros.</figcaption></figure>
+<p>Two things went wrong at once. The .bin is 512 MB of mostly zeros (we deleted it right away). And even if you could flash it, the initial value of <code>app_data</code> is no longer stored in flash at all, so the startup code would copy whatever happens to be there. The HEX file of the same broken ELF would look almost normal, because HEX skips gaps. Its last data record would just carry a RAM address, which many flashers reject and some silently ignore. When a .bin is suddenly enormous, look for a section with no <code>AT &gt;</code>. See <a href="linker-scripts-memory-layout.html">linker scripts and memory layout</a> for the full story of VMA and LMA.</p>
+
+<h2 id="which-one-to-use">Which one to use</h2>
+<ul>
+<li><strong>ELF</strong> for the debugger, and for flashing from a debugger (it knows the addresses and keeps symbols).</li>
+<li><strong>BIN</strong> for anything that computes over the image (CRCs, signatures, <a href="cortex-m-bootloader-verify-jump.html">bootloader headers</a>) and for over-the-air updates, where the target address is fixed by the slot.</li>
+<li><strong>HEX or SREC</strong> for production programmers and vendor tools, and whenever the image spans several separate regions. The per-line checksums are a bonus.</li>
+<li>Whatever you ship, keep the matching ELF with the exact build, so crash addresses can be decoded later.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>ELF describes where to load each segment (LMA) and where it runs (VMA). BIN is just the bytes from the lowest to the highest LMA, with no address. HEX and S-records carry an address and a checksum on every line. A section without <code>AT &gt; FLASH</code> puts its LMA in RAM. The linker doesn't complain, but your .bin grows to hundreds of megabytes.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="cortex-m-bootloader-verify-jump.html"><small>Previous in Boot & platform</small><span>Writing a Cortex-M Bootloader: Verify, Then Jump</span></a><a class="pn next" href="firmware-image-signing-verification.html"><small>Next in Boot & platform</small><span>Signing Firmware Images: Why a CRC Isn&#x27;t Enough</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

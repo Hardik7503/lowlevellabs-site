@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GCC Optimization Levels for Embedded: -O0 to -Oz, Measured | LowLevel Labs</title>
+<meta name="description" content="The same firmware benchmark (CRC, sort, FIR filter, number formatting) built at -O0, -O1, -O2, -O3, -Os, -Oz and with LTO on a Cortex-M3: real code sizes, per-function sizes and timings, plus the benchmark that measured 0 µs because the optimiser moved the call.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/compiler-optimization-levels-embedded.html">
+<meta property="og:title" content="GCC Optimization Levels for Embedded: -O0 to -Oz, Measured"><meta property="og:description" content="The same firmware benchmark (CRC, sort, FIR filter, number formatting) built at -O0, -O1, -O2, -O3, -Os, -Oz and with LTO on a Cortex-M3: real code sizes, per-function sizes and timings, plus the benchmark that measured 0 µs because the optimiser moved the call.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/compiler-optimization-levels-embedded.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/compiler-optimization-levels-embedded.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/compiler-optimization-levels-embedded.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "GCC Optimization Levels for Embedded: -O0 to -Oz, Measured", "description": "The same firmware benchmark (CRC, sort, FIR filter, number formatting) built at -O0, -O1, -O2, -O3, -Os, -Oz and with LTO on a Cortex-M3: real code sizes, per-function sizes and timings, plus the benchmark that measured 0 \u00b5s because the optimiser moved the call.", "datePublished": "2026-12-27", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>GCC Optimization Levels for Embedded: -O0 to -Oz, Measured</h1>
+<p class="lede">"Which -O should I use?" usually gets answered from habit. We measured it instead: four typical firmware jobs, eight builds, code size and run time for each. The answers are less obvious than the names suggest, and along the way the optimiser broke our benchmark in a way worth knowing about.</p>
+<div class="byline"><span>12 min read</span><span>27 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/compiler-optimization-levels-embedded.png" width="1600" height="840" alt="Cover diagram: GCC Optimization Levels for Embedded: -O0 to -Oz, Measured" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-benchmark">The benchmark</a></li><li><a href="#code-size">Code size</a></li><li><a href="#speed">Speed</a></li><li><a href="#the-benchmark-that-measured-0-s">The benchmark that measured 0 µs</a></li><li><a href="#choosing">Choosing</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-benchmark">The benchmark</h2>
+<p>Four small jobs that look like real firmware, each in its own function:</p>
+<ul>
+<li><strong>crc32</strong> over 4 KB, the bitwise version (a tight loop with a shift and a conditional XOR),</li>
+<li><strong>isort</strong>, an insertion sort of 200 integers (data-dependent branches),</li>
+<li><strong>fir</strong>, a 32-tap Q15 FIR filter over 2000 samples (multiply-accumulate),</li>
+<li><strong>fmt</strong>, integer-to-decimal formatting of 2000 numbers (division by 10, small buffers).</li>
+</ul>
+<pre><code class="language-c">__attribute__((noipa)) void fir(const int16_t *x, int16_t *y, int n)          /* Q15 FIR filter, 32 taps */
+{
+    for (int i = 31; i &lt; n; i++) {
+        int32_t acc = 0;
+        for (int k = 0; k &lt; 32; k++) acc += (int32_t)x[i - k] * taps[k];
+        y[i] = (int16_t)(acc &gt;&gt; 15);
+    }
+}
+
+__attribute__((noipa)) int fmt(char *s, int32_t v)                              /* integer to decimal text */
+{
+    char t[12]; int n = 0, len = 0;
+    uint32_t u = v &lt; 0 ? (uint32_t)-v : (uint32_t)v;
+    do { t[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v &lt; 0) s[len++] = '-';
+    while (n) s[len++] = t[--n];
+    s[len] = 0;
+    return len;
+}</code></pre>
+<p>Each job is timed with the board's Timer0, which counts down at 25 MHz, on a Cortex-M3 in QEMU (<code>mps2-an385</code>). We ran QEMU with <code>-icount shift=0</code>, which makes emulated time deterministic: each instruction takes exactly 1 ns. So these timings are really <strong>instruction counts</strong>. That makes builds easy to compare, but it ignores pipeline stalls, flash wait states and caches. Real silicon will rank some results differently, and we come back to that below. Every build also prints a check line (the CRC, whether the array is sorted, one filter output and a character count), and all eight printed identical values. So every build computed the same results.</p>
+
+<h2 id="code-size">Code size</h2>
+<p><code>text</code> is all code and constants for the whole program: startup, UART driver, benchmark, and <code>main</code>:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Bar chart of code size: -O0 2156, -O1 1572, -O2 1596, -O3 2580, -Os 1364, -Oz 1364, -O2 LTO 1468, -Os LTO 1288 bytes">
+<text class="m s" x="110" y="42" text-anchor="end">-O0</text><rect class="wn" x="120" y="28" width="418" height="20"/><text class="m s" x="546" y="42">2156</text>
+<text class="m s" x="110" y="74" text-anchor="end">-O1</text><rect class="b" x="120" y="60" width="305" height="20"/><text class="m s" x="433" y="74">1572</text>
+<text class="m s" x="110" y="106" text-anchor="end">-O2</text><rect class="b" x="120" y="92" width="310" height="20"/><text class="m s" x="438" y="106">1596</text>
+<text class="m s" x="110" y="138" text-anchor="end">-O3</text><rect class="wn" x="120" y="124" width="500" height="20"/><text class="m s" x="628" y="138">2580</text>
+<text class="m s" x="110" y="170" text-anchor="end">-Os</text><rect class="sg" x="120" y="156" width="264" height="20"/><text class="m s" x="392" y="170">1364</text>
+<text class="m s" x="110" y="202" text-anchor="end">-Oz</text><rect class="sg" x="120" y="188" width="264" height="20"/><text class="m s" x="392" y="202">1364</text>
+<text class="m s" x="110" y="234" text-anchor="end">-O2 LTO</text><rect class="b" x="120" y="220" width="285" height="20"/><text class="m s" x="413" y="234">1468</text>
+<text class="m s" x="110" y="266" text-anchor="end">-Os LTO</text><rect class="sg" x="120" y="252" width="250" height="20"/><text class="m s" x="378" y="266">1288</text>
+<text class="s" x="120" y="292">bytes of .text, arm-none-eabi-gcc 13.2.1, Cortex-M3</text>
+</svg><figcaption>-O3 is the biggest build, bigger even than -O0. -Os plus link-time optimisation is the smallest.</figcaption></figure>
+<p>Per function, in bytes:</p>
+<pre><code class="language-text">function   -O0   -O1   -O2   -O3   -Os
+crc32      100    64    56   116    48
+isort      126    84    84    84    46
+fir        122    68    72    72    54
+fmt        172   104   112   600    90</code></pre>
+<p>A few things stand out. -O0 is big because every variable lives on the stack (see <a href="reading-compiler-output-arm-x86.html">reading compiler output</a>). -O3's size comes from two functions: it unrolled the CRC's inner 8-iteration bit loop, doubling crc32, and it grew <code>fmt</code> from 112 to 600 bytes. -Os is smallest everywhere, roughly half of -O0. On this compiler version <strong>-Oz produced byte-for-byte the same program as -Os</strong>. -Oz was added to GCC in version 12 and is more aggressive on some code, so try it, but don't assume it helps. Link-time optimisation (<code>-flto</code> together with <code>-ffunction-sections -fdata-sections -Wl,--gc-sections</code>) saved another 76–128 bytes by inlining across files and dropping unused code.</p>
+
+<h2 id="speed">Speed</h2>
+<pre><code class="language-text">            crc32 4 KB   isort 200   fir 32x2000   format 2000
+-O0           569 µs       248 µs      1368 µs        696 µs
+-O1           188 µs        70 µs       332 µs        285 µs
+-O2           184 µs        89 µs       330 µs        281 µs
+-O3           114 µs        89 µs       330 µs        266 µs
+-Os           188 µs        60 µs       336 µs        263 µs
+-Os -flto     188 µs        60 µs       336 µs        265 µs</code></pre>
+<p>(-Oz matched -Os exactly, and -O2 with LTO matched -O2.)</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Speed relative to -O0 for each job: all optimised builds two to four times faster; -O3 wins on crc32, -Os wins on isort, the rest are within a few percent">
+<text class="h" x="20" y="26">Time relative to -O2 (shorter is faster)</text>
+<text class="s" x="20" y="56">crc32</text><rect class="wn" x="120" y="44" width="309" height="16"/><text class="m s" x="436" y="57">-O0 3.1×</text>
+<rect class="sg" x="120" y="62" width="62" height="16"/><text class="m s" x="230" y="75">-O3 0.62×</text>
+<text class="s" x="20" y="110">isort</text><rect class="wn" x="120" y="98" width="279" height="16"/><text class="m s" x="406" y="111">-O0 2.8×</text>
+<rect class="sg" x="120" y="116" width="67" height="16"/><text class="m s" x="230" y="129">-Os 0.67×</text>
+<text class="s" x="20" y="164">fir</text><rect class="wn" x="120" y="152" width="415" height="16"/><text class="m s" x="542" y="165">-O0 4.1×</text>
+<rect class="b" x="120" y="170" width="100" height="16"/><text class="m s" x="230" y="183">-O1..-Os ≈ 1.0×</text>
+<text class="s" x="20" y="214">fmt</text><rect class="wn" x="120" y="202" width="248" height="16"/><text class="m s" x="376" y="215">-O0 2.5×   (-O3 0.95×, -Os 0.94×)</text>
+<path class="ln dash" d="M220 38v186"/><text class="s" x="224" y="244">-O2 = 1.0×</text>
+</svg><figcaption>Bars are scaled so 100 px equals the -O2 time. -O0 is 2.5–4× slower. Among the optimised levels, the winner changes from job to job.</figcaption></figure>
+<ul>
+<li><strong>-O0 is 2.5–4× slower</strong> than -O2. Never ship it, and don't profile it either: the hot spots are different.</li>
+<li><strong>-O1 gets almost all of the benefit.</strong> It even sorted faster than -O2.</li>
+<li><strong>-O3's unrolling paid off for the CRC</strong> (38% less time than -O2), did nothing for the sort and the filter, and bought 5% on <code>fmt</code> for 5× the code.</li>
+<li><strong>-Os sorted fastest of all</strong> (60 µs against 89 µs at -O2) and was otherwise within about 2% of -O2.</li>
+</ul>
+<p>Remember these are instruction counts. On a real microcontroller running from flash with wait states, bigger code costs extra cycles in instruction fetch that this measurement doesn't see. A Cortex-M3 at 72 MHz with two wait states fetches unrolled code no faster than it can read flash. So on real hardware -O3 usually looks <em>worse</em> than here, and -Os better. Measure on your board with the DWT cycle counter before deciding.</p>
+
+<h2 id="the-benchmark-that-measured-0-s">The benchmark that measured 0 µs</h2>
+<p>The first version of the benchmark didn't have the <code>__attribute__((noipa))</code> you see above. At -O2 and -Os it reported this:</p>
+<pre><code class="language-text">crc32 4 KB      0 us
+isort 200       89 us
+fir 32x2000     330 us</code></pre>
+<p>The timing code looked bulletproof, with compiler barriers around the timer reads:</p>
+<pre><code class="language-c">static uint32_t start(void) { __asm__ volatile("" ::: "memory"); return T0_VALUE; }
+static uint32_t us(uint32_t t0) { return (t0 - T0_VALUE) / 25; }   /* counts down at 25 MHz */
+...
+uint32_t t = start(); uint32_t c = crc32(buf, sizeof buf); KEEP(c); uint32_t tc = us(t);</code></pre>
+<p>The disassembly shows what happened (comments ours):</p>
+<pre><code class="language-text"> 400:	mov.w	r4, #1073741824	; r4 = 0x40000000, the timer
+ 404:	bl	240 &lt;crc32&gt;       ; the CRC runs FIRST...
+ 408:	ldr	r5, [r4, #4]      ; ...then start() reads the timer
+ 40a:	mov	sl, r0
+ 40c:	ldr	r3, [r4, #4]      ; ...and us() reads it again, 2 instructions later</code></pre>
+<p>GCC's interprocedural analysis looked inside <code>crc32</code> and proved it <strong>pure</strong>: it has no side effects, writes no memory, and its result depends only on its arguments and memory it reads. A pure call can be moved freely, because nothing else can observe when it runs. Not even a volatile access can: the timer read touches no memory <code>crc32</code> uses. And not even an <code>asm volatile("" ::: "memory")</code> barrier, because the barrier says memory may have changed, and <code>crc32</code> doesn't care about memory that changes later. The compiler scheduled the call before both timer reads, which is completely legal C. Compiling with <code>-fno-ipa-pure-const</code> confirmed the cause: crc32 4 KB took 184 µs again.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="What we wrote: read timer, crc32, read timer. What the compiler generated: crc32, read timer, read timer.">
+<text class="h" x="20" y="30">Written</text>
+<rect class="b" x="110" y="14" width="140" height="28"/><text x="180" y="33" text-anchor="middle" class="s">t = read timer</text>
+<rect class="cu" x="270" y="14" width="140" height="28"/><text x="340" y="33" text-anchor="middle" class="s">crc32(buf)</text>
+<rect class="b" x="430" y="14" width="140" height="28"/><text x="500" y="33" text-anchor="middle" class="s">read timer − t</text>
+<text class="h" x="20" y="100">Generated</text>
+<rect class="cu" x="110" y="84" width="140" height="28"/><text x="180" y="103" text-anchor="middle" class="s">crc32(buf)</text>
+<rect class="wn" x="270" y="84" width="140" height="28"/><text x="340" y="103" text-anchor="middle" class="s">t = read timer</text>
+<rect class="wn" x="430" y="84" width="140" height="28"/><text x="500" y="103" text-anchor="middle" class="s">read timer − t</text>
+<path class="lc dash" d="M340 42l-160 42"/>
+<text class="s" x="110" y="146">A pure function has no observable side effects, so moving it is invisible to the C abstract machine.</text>
+</svg><figcaption>The call moved before both timer reads, so the measured interval contained two instructions.</figcaption></figure>
+<p>Fixes, from narrowest to broadest:</p>
+<ul>
+<li><code>__attribute__((noipa))</code> on the function being timed: the compiler may not use facts about its body at the call site. That's what the final benchmark does.</li>
+<li>Pass the inputs through an empty <code>asm</code> that claims to modify them (<code>__asm__ volatile("" : "+r"(p))</code>) so the call depends on something produced after the first timer read.</li>
+<li>Put the function in a separate file and don't use LTO (fragile: turning on LTO brings the problem back).</li>
+</ul>
+<p>The lesson is broader than benchmarks: <em>timing code, delay loops and "touch this to warm the cache" code are invisible to the C language</em>. The compiler only promises the program's observable behaviour: volatile accesses and I/O, in order. If something you care about isn't observable, check the disassembly. See also <a href="c-undefined-behavior-embedded.html">undefined behaviour</a>, where the same "as-if" freedom produces more surprising results.</p>
+
+<h2 id="choosing">Choosing</h2>
+<ul>
+<li><strong>Default for microcontrollers: -Os</strong> with <code>-ffunction-sections -fdata-sections -Wl,--gc-sections</code>, and <code>-flto</code> if your toolchain and debugger handle it. Smallest code, and as fast as -O2 here.</li>
+<li><strong>-O2</strong> when you have flash to spare and have measured that it's faster on your part.</li>
+<li><strong>-O3 selectively.</strong> Put the hot file in its own compile rule, or use <code>__attribute__((optimize("O3")))</code> on one function, after measuring.</li>
+<li><strong>-Og for debugging.</strong> It optimises lightly but keeps variables visible, better than -O0 for both size and realism.</li>
+<li><strong>Debug what you ship.</strong> Code that works at -O0 and fails at -O2 almost always contains undefined behaviour, a missing <a href="c-volatile-memory-mapped-io.html">volatile</a>, or a data race with an interrupt. Very rarely is it a compiler bug.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>On our Cortex-M3 benchmark, -O0 was 2.5–4× slower and the largest after -O3. -O1, -O2 and -Os were within a few percent of each other, and -Os was smallest and sometimes fastest. -O3 grew some functions 2–5× for small gains. LTO and gc-sections saved another 5–8%. And a pure function can legally move out of your timed region: check the disassembly of anything you measure.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="asan-valgrind-memory-bugs.html"><small>Previous in C for embedded</small><span>Finding Memory Bugs with AddressSanitizer and Valgrind</span></a><a class="pn next" href="gcc-attributes-linker-sections.html"><small>Next in C for embedded</small><span>GCC Attributes and Custom Linker Sections in Firmware</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

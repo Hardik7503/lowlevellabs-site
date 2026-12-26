@@ -1,0 +1,194 @@
+<!--meta
+title: Writing a Cortex-M Bootloader: Verify, Then Jump
+description: A complete minimal bootloader for a Cortex-M3: flash layout, an image header with a CRC, the checks to run before trusting it, the exact steps of the jump, and what happens when you forget VTOR. Every output is real.
+topic: boot
+date: 2026-12-27
+read: 13 min read
+order: 70
+lede: A bootloader does two jobs. It decides whether the application in flash can be trusted, and then it hands the CPU over as if the chip had reset straight into it. Both are short pieces of code, and both have traps that only show up later. We build one, run it, and break it on purpose.
+-->
+<h2>What a bootloader is for</h2>
+<p>After reset, a Cortex-M core reads two words from address 0: the initial stack pointer and the address of the reset handler (the details are in <a href="cortex-m-reset-to-main.html">From reset to main()</a>). Whatever code sits at address 0 runs first. In most products that is not the application but a small, rarely changed program, the <strong>bootloader</strong>, which:</p>
+<ol>
+<li>checks that a valid application is installed and intact,</li>
+<li>if it is, starts it;</li>
+<li>if not, stays put and waits for a new image over UART, USB, CAN or the network.</li>
+</ol>
+<p>Because the bootloader can always fall back to step 3, a failed update cannot brick the device. That is the whole reason it exists. This article builds a real one for a Cortex-M3 (QEMU's <code>mps2-an385</code> board) and shows its actual output. The next two articles cover the <a href="firmware-image-formats-elf-bin-hex.html">image formats</a> it consumes and how to <a href="firmware-image-signing-verification.html">sign images</a> so the check is secure, not just accidental-damage-proof.</p>
+
+<h2>The flash layout</h2>
+<p>The bootloader and the application are two separately linked programs that share one flash. We split it like this:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Flash map: bootloader from 0x0000 to 0x3FFF, a 256-byte image header at 0x4000, then the application with its vector table at 0x4100">
+<rect class="ink" x="40" y="30" width="250" height="70"/><text class="h" x="56" y="58">Bootloader</text><text class="s" x="56" y="80">own vector table + code, 1460 B used</text>
+<rect class="wn" x="40" y="100" width="250" height="40"/><text class="h" x="56" y="125">Image header, 256 B</text>
+<rect class="cu" x="40" y="140" width="250" height="60"/><text class="h" x="56" y="166">Application vector table</text><text class="s" x="56" y="186">[0] SP, [1] Reset_Handler, ...</text>
+<rect class="cu" x="40" y="200" width="250" height="70"/><text class="h" x="56" y="228">Application code + .data image</text><text class="s" x="56" y="250">912 bytes in this example</text>
+<text class="m s" x="300" y="36">0x0000</text><text class="m s" x="300" y="98">0x4000</text><text class="m s" x="300" y="156">0x4100</text><text class="m s" x="300" y="276">end of image</text>
+<path class="ln" d="M290 120h130"/><rect class="b" x="420" y="60" width="230" height="130"/>
+<text class="h" x="436" y="86">struct image_header</text>
+<text class="m s" x="436" y="110">magic   0x464D4C4C "LLMF"</text><text class="m s" x="436" y="130">version 1.2.3</text><text class="m s" x="436" y="150">size    912</text><text class="m s" x="436" y="170">crc32   0x1f5f52fc</text>
+</svg><figcaption>Two programs, one flash. The bootloader owns the first 16 KB. A header written at build time describes the application that follows it.</figcaption></figure>
+<p>The header is a plain C struct, shared between the bootloader and the build script:</p>
+```c
+/* image.h: the header placed in front of every application image */
+#define APP_BASE      0x00004000u     /* header lives here */
+#define APP_VECTORS   0x00004100u     /* the application's vector table, 256 bytes later */
+#define IMAGE_MAGIC   0x464D4C4Cu     /* "LLMF" */
+#define APP_MAX_SIZE  (0x00400000u - APP_VECTORS)   /* 4 MB flash minus bootloader and header */
+typedef struct {
+    uint32_t magic;                   /* IMAGE_MAGIC */
+    uint32_t version;                 /* major << 16 | minor << 8 | patch */
+    uint32_t size;                    /* bytes of image after the header */
+    uint32_t crc32;                   /* CRC-32 (IEEE) of those bytes */
+} image_header_t;
+```
+<p>Why put the vector table at 0x4100 rather than straight after a 16-byte header? Because the application's table has to be relocated with the <strong>VTOR</strong> register, and VTOR requires the table to be aligned to its own size rounded up to a power of two. Our table is under 256 bytes, so 256-byte alignment is enough. A part with 100 interrupt vectors needs 512-byte alignment, so check your table size.</p>
+<p>The application's linker script simply starts flash at the new address. Nothing else in the application changes, and it knows nothing about the bootloader:</p>
+```text
+/* app.ld */
+MEMORY
+{
+    FLASH (rx)  : ORIGIN = 0x00004100, LENGTH = 4M - 0x4100
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 4M
+}
+```
+<p>A short script turns the application's raw binary into an image: it computes the CRC with Python's <code>zlib.crc32</code> (the same CRC-32/IEEE the bootloader uses, see <a href="crc-checksums-embedded.html">CRCs and checksums</a>) and pads the header to 256 bytes with 0xFF, the value of erased flash.</p>
+```python
+#!/usr/bin/env python3
+"""mkimage.py app.bin version out.img: prepend a 256-byte header (magic, version, size, CRC-32)."""
+import struct, sys, zlib
+body = open(sys.argv[1], "rb").read()
+major, minor, patch = (int(x) for x in sys.argv[2].split("."))
+hdr = struct.pack("<IIII", 0x464D4C4C, major << 16 | minor << 8 | patch, len(body), zlib.crc32(body))
+open(sys.argv[3], "wb").write(hdr.ljust(256, b"\xff") + body)        # pad header to 256 B (erased flash = 0xFF)
+```
+
+<h2>Step 1: decide whether to trust the image</h2>
+<p>The checks run from cheapest to most expensive, and each one protects the next:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Decision chain: magic number, then size range, then CRC; any failure stays in the bootloader, all passing jumps to the application">
+<rect class="b" x="20" y="40" width="130" height="56"/><text x="85" y="64" text-anchor="middle" class="h">magic ok?</text><text x="85" y="84" text-anchor="middle" class="s">anything there?</text>
+<rect class="b" x="190" y="40" width="130" height="56"/><text x="255" y="64" text-anchor="middle" class="h">size sane?</text><text x="255" y="84" text-anchor="middle" class="s">0 &lt; size ≤ max</text>
+<rect class="b" x="360" y="40" width="130" height="56"/><text x="425" y="64" text-anchor="middle" class="h">CRC matches?</text><text x="425" y="84" text-anchor="middle" class="s">intact?</text>
+<rect class="sg" x="530" y="40" width="130" height="56"/><text x="595" y="64" text-anchor="middle" class="h">jump</text><text x="595" y="84" text-anchor="middle" class="s">start the app</text>
+<path class="ls" d="M150 68h40M320 68h40M490 68h40"/>
+<path class="lc" d="M85 96v60M255 96v60M425 96v60M85 156h340"/>
+<rect class="wn" x="150" y="160" width="210" height="50"/><text x="255" y="182" text-anchor="middle" class="h">stay in bootloader</text><text x="255" y="200" text-anchor="middle" class="s">wait for a new image</text>
+</svg><figcaption>Each check guards the next: never use the size field before you know there is a header, and never trust the size before range-checking it.</figcaption></figure>
+```c
+int main(void)
+{
+    uart_init(25000000, 115200);
+    uart_puts("[boot] bootloader v1.0\n");
+    const image_header_t *h = (const image_header_t *)APP_BASE;
+    if (h->magic != IMAGE_MAGIC) {
+        uart_puts("[boot] no valid image at "); uart_puthex(APP_BASE); uart_puts(" (magic "); uart_puthex(h->magic); uart_puts(")\n");
+        uart_puts("[boot] staying in bootloader: waiting for an update\n"); qemu_exit();
+    }
+    /* ... print the version and size ... */
+    if (h->size == 0 || h->size > APP_MAX_SIZE) {      /* check the size BEFORE trusting it */
+        uart_puts("[boot] bad image size, staying in bootloader\n"); qemu_exit();
+    }
+    uint32_t c = crc32((const uint8_t *)APP_VECTORS, h->size);
+    uart_puts("[boot] CRC32 stored "); uart_puthex(h->crc32); uart_puts(", computed "); uart_puthex(c);
+    if (c != h->crc32) { uart_puts(" -> MISMATCH, image corrupt\n[boot] staying in bootloader\n"); qemu_exit(); }
+    uart_puts(" -> OK\n");
+    const uint32_t *v = (const uint32_t *)APP_VECTORS;
+    uart_puts("[boot] app SP "); uart_puthex(v[0]); uart_puts(", reset "); uart_puthex(v[1]); uart_puts("\n[boot] jumping\n");
+    jump_to_app(APP_VECTORS);
+    return 0;
+}
+```
+<p>In a real bootloader, <code>qemu_exit()</code> would be "enter update mode". The CRC function is the small bitwise version: slow, but tiny, which suits code that runs once per boot.</p>
+<p>We built it with <code>arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -ffreestanding -nostdlib</code>, loaded the bootloader as the kernel and the image at 0x4000 with QEMU's generic loader, and tried four different flash contents.</p>
+<p>A good image:</p>
+```text
+$ qemu-system-arm -M mps2-an385 -nographic -semihosting-config enable=on,target=native \
+      -kernel boot.elf -device loader,file=app.img,addr=0x4000
+[boot] bootloader v1.0
+[boot] image v1.2.3, 912 bytes
+[boot] CRC32 stored 0x1f5f52fc, computed 0x1f5f52fc -> OK
+[boot] app SP 0x20400000, reset 0x000041c5
+[boot] jumping
+[app] hello from the application at 0x00004335
+[app] VTOR = 0x00004100, SP = 0x203fffe8, app_data = 0xa5a5a5a5
+[app] 100 SysTick interrupts handled by the app's own handler
+```
+<p>The same image with one byte of the application changed:</p>
+```text
+[boot] bootloader v1.0
+[boot] image v1.2.3, 912 bytes
+[boot] CRC32 stored 0x1f5f52fc, computed 0xd19626eb -> MISMATCH, image corrupt
+[boot] staying in bootloader
+```
+<p>No image at all:</p>
+```text
+[boot] bootloader v1.0
+[boot] no valid image at 0x00004000 (magic 0x00000000)
+[boot] staying in bootloader: waiting for an update
+```
+<p>One caveat: QEMU fills unused memory with zeros, so the magic reads 0x00000000. Real erased NOR flash reads 0xFFFFFFFF. The check works either way, because neither value is the magic.</p>
+<p>And a header whose size field is garbage, here 0xFFFFFFFF, as a half-written header could be:</p>
+```text
+[boot] bootloader v1.0
+[boot] image v1.2.3, 4294967295 bytes
+[boot] bad image size, staying in bootloader
+```
+<p>Without the range check, the CRC loop would read 4 GB starting at 0x4100. It would walk off the end of flash into unmapped addresses and bus-fault, or, on some parts, take minutes and trip the watchdog. Either way the device would never reach update mode, which is the one thing the bootloader must always be able to do.</p>
+
+<h2>Step 2: the jump</h2>
+<p>Starting the application looks like one line: call the address in its reset vector. Doing it properly means making the chip look, to the application, as if it had just come out of reset:</p>
+```c
+static void jump_to_app(uint32_t vectors)
+{
+    uint32_t sp = ((uint32_t *)vectors)[0], pc = ((uint32_t *)vectors)[1];
+    __asm__ volatile("cpsid i");                        /* no interrupts during the switch */
+    SYST_CSR = 0;                                       /* leave peripherals as the app expects: off */
+    SCB_VTOR = vectors;                                 /* exceptions now use the APP's table */
+    __asm__ volatile("dsb\n\tisb");
+    __asm__ volatile("msr msp, %0\n\t"                  /* the app's initial stack pointer */
+                     "cpsie i\n\t"
+                     "bx %1" : : "r"(sp), "r"(pc));     /* its Reset_Handler; never returns */
+}
+```
+<ul>
+<li><strong>Disable interrupts</strong> while things are half-switched.</li>
+<li><strong>Undo what the bootloader started.</strong> Here that is only SysTick. A real bootloader that used a UART interrupt, USB or DMA must also stop those peripherals, disable their NVIC lines, and clear any pending interrupts, or the application's first <code>cpsie i</code> fires a stale interrupt into a handler that isn't ready.</li>
+<li><strong>Point VTOR at the application's table.</strong> From now on, every exception and interrupt is looked up there.</li>
+<li><strong>DSB, ISB</strong> make sure the VTOR write has taken effect before anything else happens.</li>
+<li><strong>Load MSP</strong> with the application's initial stack pointer. This is done in assembly because after the write, C code in this function can no longer use its stack.</li>
+<li><strong>Branch</strong> to the reset handler. The address has bit 0 set (0x41c5), which marks Thumb code. <code>bx</code> requires it.</li>
+</ul>
+<p>The application's output confirms each step: VTOR is 0x4100, the stack pointer is just below the top of RAM where its own vector table said, its <code>.data</code> variable has its initial value 0xA5A5A5A5 (so its own startup code ran and copied <code>.data</code>), and its own SysTick handler ran 100 times.</p>
+
+<h2>What happens if you forget VTOR</h2>
+<p>This is the classic bootloader bug, so we built a second bootloader with the <code>SCB_VTOR = vectors;</code> line removed. The bootloader's own SysTick handler, which it never otherwise uses, prints a message if it is ever called.</p>
+```text
+[boot] CRC32 stored 0x1f5f52fc, computed 0x1f5f52fc -> OK
+[boot] app SP 0x20400000, reset 0x000041c5
+[boot] jumping
+[app] hello from the application at 0x00004335
+[app] VTOR = 0x00000000, SP = 0x203fffe8, app_data = 0xa5a5a5a5
+[boot] SysTick taken through the BOOTLOADER's vector table: VTOR was never set!
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="With VTOR left at 0, the application's SysTick interrupt is looked up in the bootloader's vector table and runs bootloader code">
+<rect class="sg" x="30" y="30" width="180" height="56"/><text x="120" y="54" text-anchor="middle" class="h">app enables SysTick</text><text x="120" y="74" text-anchor="middle" class="s">runs fine until here</text>
+<rect class="b" x="250" y="30" width="180" height="56"/><text x="340" y="54" text-anchor="middle" class="h">SysTick fires</text><text x="340" y="74" text-anchor="middle" class="s">CPU reads VTOR + 0x3C</text>
+<path class="ln" d="M210 58h40"/>
+<rect class="wn" x="470" y="20" width="190" height="76"/><text x="565" y="44" text-anchor="middle" class="h">VTOR = 0x0000</text><text x="565" y="64" text-anchor="middle" class="s">bootloader's table:</text><text x="565" y="82" text-anchor="middle" class="s">bootloader's handler runs</text>
+<path class="lc" d="M430 58h40"/>
+<rect class="cu" x="470" y="130" width="190" height="66"/><text x="565" y="156" text-anchor="middle" class="h">VTOR = 0x4100</text><text x="565" y="176" text-anchor="middle" class="s">app's own handler runs</text>
+<path class="ls dash" d="M340 86v76h130"/>
+</svg><figcaption>Forgetting VTOR doesn't break the jump. It breaks the first interrupt, possibly much later, which is what makes it hard to find.</figcaption></figure>
+<p>Note what <em>didn't</em> fail: the jump worked, the application started, printed, and set up its timer. Everything looked fine until the first interrupt. On a real product, the bootloader's handler then runs with the application's stack and data. You get a HardFault, a hang, or random corruption, often a long way from the cause. If an application works when flashed directly but crashes on its first interrupt when started by the bootloader, check VTOR first.</p>
+<p>(Cortex-M0 has no VTOR. Bootloaders on M0 parts copy the application's vector table to the start of RAM and remap RAM to address 0 with a vendor-specific register. Cortex-M0+ makes VTOR optional, so check your part.)</p>
+
+<h2>What this bootloader still lacks</h2>
+<ul>
+<li><strong>Authenticity.</strong> A CRC catches accidents, not attackers. Anyone can compute one, and in the <a href="firmware-image-signing-verification.html">signing article</a> our bootloader happily runs a tampered image whose CRC was recomputed. Use a signature, and see <a href="secure-boot-chain-of-trust.html">the chain of trust</a> for where the key must live.</li>
+<li><strong>A second slot.</strong> With one slot, an update overwrites the only working image. Two slots plus a "boot confirmed" flag give rollback: see <a href="ab-firmware-updates-rollback.html">A/B updates and rollback</a>.</li>
+<li><strong>A way to be asked to stay.</strong> Applications usually request an update by writing a magic value to a RAM word the bootloader does not clear, then resetting. The <a href="gcc-attributes-linker-sections.html">.noinit section</a> is exactly that.</li>
+<li><strong>A watchdog.</strong> Start it before jumping, so an application that hangs on boot is reset and the bootloader can fall back.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A bootloader checks the header in order (magic, then size range, then CRC) and stays in update mode on any failure. To jump: disable interrupts, stop what it started, set VTOR, barrier, load MSP, branch to the reset vector. Forgetting VTOR doesn't break the jump. It breaks the application's first interrupt.</p></div>

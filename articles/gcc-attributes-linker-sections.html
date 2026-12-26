@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GCC Attributes and Custom Linker Sections in Firmware | LowLevel Labs</title>
+<meta name="description" content="Put a version string at a fixed flash address, run a function from RAM, keep a variable across resets, provide weak default hooks, align DMA buffers and pack wire structures. Each with the attribute, the linker-script lines and real output from a Cortex-M3.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/gcc-attributes-linker-sections.html">
+<meta property="og:title" content="GCC Attributes and Custom Linker Sections in Firmware"><meta property="og:description" content="Put a version string at a fixed flash address, run a function from RAM, keep a variable across resets, provide weak default hooks, align DMA buffers and pack wire structures. Each with the attribute, the linker-script lines and real output from a Cortex-M3.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/gcc-attributes-linker-sections.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/gcc-attributes-linker-sections.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/gcc-attributes-linker-sections.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "GCC Attributes and Custom Linker Sections in Firmware", "description": "Put a version string at a fixed flash address, run a function from RAM, keep a variable across resets, provide weak default hooks, align DMA buffers and pack wire structures. Each with the attribute, the linker-script lines and real output from a Cortex-M3.", "datePublished": "2026-12-27", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>GCC Attributes and Custom Linker Sections in Firmware</h1>
+<p class="lede">Standard C has no way to say "put this at address 0x200", "run this from RAM" or "don't clear this at reset". Firmware needs all three, and more. GCC's attributes, together with a few lines of linker script, provide them. Here are the six you'll use most, each shown working.</p>
+<div class="byline"><span>13 min read</span><span>27 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/gcc-attributes-linker-sections.png" width="1600" height="840" alt="Cover diagram: GCC Attributes and Custom Linker Sections in Firmware" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#sections-and-the-linker-script">Sections and the linker script</a></li><li><a href="#1-a-record-at-a-fixed-address">1. A record at a fixed address</a></li><li><a href="#2-a-function-that-runs-from-ram">2. A function that runs from RAM</a></li><li><a href="#3-a-variable-that-survives-reset">3. A variable that survives reset</a></li><li><a href="#4-weak-symbols-defaults-you-can-override">4. Weak symbols: defaults you can override</a></li><li><a href="#5-alignment-for-dma-and-caches">5. Alignment for DMA and caches</a></li><li><a href="#6-packed-structures">6. Packed structures</a></li><li><a href="#other-attributes-worth-knowing">Other attributes worth knowing</a></li></ol></aside>
+<article class="prose">
+<h2 id="sections-and-the-linker-script">Sections and the linker script</h2>
+<p>The compiler puts everything it emits into named <strong>sections</strong>: code in <code>.text</code>, initialised variables in <code>.data</code>, zero-initialised ones in <code>.bss</code>, constants in <code>.rodata</code>. The linker script then decides where each section goes in memory (the basics are in <a href="linker-scripts-memory-layout.html">linker scripts and memory layout</a>). The key attribute is <code>section("name")</code>: it puts one variable or function into a section you choose, and the linker script gives that section a place. Our linker script for the Cortex-M3 (QEMU <code>mps2-an385</code>) adds three special sections to the usual ones:</p>
+<pre><code class="language-text">/* link.ld: the AN385 layout, plus three special sections */
+MEMORY
+{
+    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 4M
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 4M
+}
+SECTIONS
+{
+    .text : {
+        KEEP(*(.vectors))
+        . = 0x200;                                      /* fixed offset: tools can find the version */
+        KEEP(*(.fw_version))
+        *(.text*) *(.rodata*)
+        . = ALIGN(4);
+    } &gt; FLASH
+    .data : {
+        _sdata = .;
+        *(.ramfunc*)                                    /* code that runs from RAM: copied like data */
+        *(.data*)
+        . = ALIGN(4);
+        _edata = .;
+    } &gt; RAM AT &gt; FLASH
+    _sidata = LOADADDR(.data);
+    .bss (NOLOAD) : { _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; } &gt; RAM
+    .noinit (NOLOAD) : { *(.noinit*) } &gt; RAM           /* never copied, never zeroed */
+}</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="Memory map: flash holds vectors, fw_version at 0x200, code, and the load image of .data including .ramfunc; RAM holds .ramfunc and .data copied at startup, .bss zeroed, and .noinit left untouched">
+<text class="h" x="30" y="24">Flash</text><text class="h" x="380" y="24">RAM</text>
+<rect class="b" x="30" y="34" width="250" height="34"/><text x="46" y="56" class="s">vector table</text><text class="m s" x="226" y="56">0x000</text>
+<rect class="cu" x="30" y="68" width="250" height="34"/><text x="46" y="90" class="h">.fw_version</text><text class="m s" x="226" y="90">0x200</text>
+<rect class="b" x="30" y="102" width="250" height="56"/><text x="46" y="126" class="s">.text, .rodata</text><text x="46" y="146" class="s">main() runs at 0x428</text>
+<rect class="sg" x="30" y="158" width="250" height="46"/><text x="46" y="178" class="s">load image of .data</text><text x="46" y="196" class="s">(incl. .ramfunc code)</text>
+<rect class="sg" x="380" y="34" width="270" height="56"/><text x="396" y="56" class="h">.ramfunc</text><text x="396" y="76" class="s">ram_checksum() at 0x20000000</text>
+<rect class="sg" x="380" y="90" width="270" height="40"/><text x="396" y="115" class="s">.data</text>
+<rect class="b" x="380" y="130" width="270" height="46"/><text x="396" y="152" class="s">.bss</text><text x="396" y="168" class="s">zeroed by the reset handler</text>
+<rect class="wn" x="380" y="176" width="270" height="56"/><text x="396" y="198" class="h">.noinit (NOLOAD)</text><text x="396" y="218" class="s">left exactly as it was: survives reset</text>
+<path class="ls" d="M280 181h50v-120h50"/><text x="290" y="252" class="s">copied by the reset handler before main()</text>
+<path class="ln dash" d="M305 181v60"/>
+</svg><figcaption>Three custom sections: one pinned at a fixed flash address, one copied to RAM with the initialised data, and one the startup code never touches.</figcaption></figure>
+<p>The test program exercises six attributes and prints what happened. All output below comes from that one run, including two real resets.</p>
+
+<h2 id="1-a-record-at-a-fixed-address">1. A record at a fixed address</h2>
+<pre><code class="language-c">__attribute__((section(".fw_version"), used))
+const char fw_version[32] = "LLL-FW v2.4.1 " __DATE__;</code></pre>
+<pre><code class="language-text">  fw_version at 0x00000200: LLL-FW v2.4.1 Dec 27 2026</code></pre>
+<p>The linker script puts <code>.fw_version</code> right after the vector table, at offset 0x200, so any tool can find the version in any build of this firmware without symbol files: a bootloader deciding whether an update is newer, a production tester, or someone with a hex dump of a field return. <code>arm-none-eabi-strings -t x</code> or a two-line script reads it straight from the .bin.</p>
+<p>Two safeguards make it survive. Nothing in the program reads <code>fw_version</code>, so an optimising compiler may delete it, and <code>used</code> forbids that. And with <code>--gc-sections</code> the linker discards unreferenced sections, so <code>KEEP()</code> in the script forbids <em>that</em>. You need both. The map file (<code>-Wl,-Map=attr.map</code>) confirms the placement (the object file has a temporary name because we compiled and linked in one command):</p>
+<pre><code class="language-text"> .fw_version    0x00000200       0x20 /tmp/cc46eJL6.o
+                0x00000200                fw_version</code></pre>
+<h2 id="2-a-function-that-runs-from-ram">2. A function that runs from RAM</h2>
+<pre><code class="language-c">__attribute__((section(".ramfunc"), noinline, long_call))
+uint32_t ram_checksum(const uint8_t *p, uint32_t n) { uint32_t s = 0; while (n--) s += *p++; return s; }</code></pre>
+<pre><code class="language-text">  ram_checksum() at 0x20000001 (main runs at 0x00000428), result 823</code></pre>
+<p>The function's address is in RAM. 0x20000001 is 0x20000000 plus the Thumb bit. It runs correctly and returns the sum of the first 13 bytes of the version string. Nothing special was needed at startup: <code>.ramfunc</code> is placed inside the <code>.data</code> output section, so the reset handler's ordinary "copy <code>.data</code> from flash to RAM" loop (see <a href="cortex-m-reset-to-main.html">from reset to main()</a>) copies the code along with the initialised variables.</p>
+<ul>
+<li><code>noinline</code> stops the compiler copying the body into its callers, which are in flash, and that would defeat the purpose.</li>
+<li><code>long_call</code> makes calls to it load the full address into a register and use <code>blx</code>. A normal <code>bl</code> reaches only ±16 MB, and RAM at 0x20000000 is 512 MB away from flash. (Recent linkers insert a "veneer" automatically, but <code>long_call</code> makes it explicit and avoids the veneer living in flash.)</li>
+</ul>
+<p>Why do it? On most microcontrollers, flash can't be read while it's being erased or programmed, so the code that writes flash during a firmware update, and everything it calls, must run from RAM. Some parts also run RAM code faster than flash with wait states. Interrupt handlers that must keep running during a flash write must live in RAM too, along with a vector table there.</p>
+
+<h2 id="3-a-variable-that-survives-reset">3. A variable that survives reset</h2>
+<pre><code class="language-c">__attribute__((section(".noinit"))) uint32_t boot_count, boot_magic;
+
+if (boot_magic != 0xB007C0DE) { boot_magic = 0xB007C0DE; boot_count = 0; }   /* first power-up */
+boot_count++;
+...
+if (boot_count &lt; 3) {
+    AIRCR = 0x05FA0004;                       /* VECTKEY + SYSRESETREQ */
+    for (;;) ;
+}</code></pre>
+<pre><code class="language-text">boot #1
+  ...
+  requesting a system reset (AIRCR.SYSRESETREQ)
+boot #2
+  requesting a system reset (AIRCR.SYSRESETREQ)
+boot #3
+  .noinit kept boot_count across 2 resets; .bss would have been zeroed each time</code></pre>
+<p><code>(NOLOAD)</code> tells the linker the section has no contents to load, and because <code>.noinit</code> lies outside both <code>.data</code> and <code>.bss</code>, the reset handler neither copies nor zeroes it. Writing <code>0x05FA0004</code> to the AIRCR register (the upper half is a required key) requests a system reset. The core and peripherals reset, but SRAM keeps its contents, so <code>boot_count</code> counted 1, 2, 3.</p>
+<p>After a power cycle, SRAM holds random garbage, which is why the code checks a magic value first. Uses: counting resets for a watchdog-reset loop detector, storing the reason for a reset or a crash dump (fault registers, stacked PC) for the application to report after it restarts, or a "stay in bootloader" flag the application sets before resetting into the <a href="cortex-m-bootloader-verify-jump.html">bootloader</a>. Add a CRC over the whole area if the data is larger than a word or two.</p>
+
+<h2 id="4-weak-symbols-defaults-you-can-override">4. Weak symbols: defaults you can override</h2>
+<pre><code class="language-c">/* attr.c, the "library" */
+__attribute__((weak)) void board_led(int on) { (void)on; uart_puts("  board_led: weak default (no LED on this board)\n"); }
+
+/* board.c, the "application", linked in for the second build */
+void board_led(int on) { uart_puts(on ? "  board_led: the application's own version, LED on\n" : ""); }</code></pre>
+<p>Built without <code>board.c</code> (the run above):</p>
+<pre><code class="language-text">  board_led: weak default (no LED on this board)</code></pre>
+<p>Built again with <code>board.c</code> added to the link:</p>
+<pre><code class="language-text">  board_led: the application's own version, LED on</code></pre>
+<p>If the linker finds an ordinary ("strong") definition anywhere, it uses that and discards the weak one, without an error about duplicate symbols. If not, the weak default is used. No registration call, no function pointer, no <code>#ifdef</code>. This is exactly how CMSIS startup files provide every interrupt handler: each vector points at a weak alias of <code>Default_Handler</code>, and defining <code>void USART1_IRQHandler(void)</code> in your code replaces it.</p>
+<p>The trap: a typo in the override (<code>USART1_IRQhandler</code>) is not an error. Your function is silently unused and the default runs. A weak <em>declaration</em> with no definition anywhere resolves to address 0, so check <code>if (hook) hook();</code> before calling it.</p>
+
+<h2 id="5-alignment-for-dma-and-caches">5. Alignment for DMA and caches</h2>
+<pre><code class="language-c">__attribute__((aligned(32))) uint8_t dma_buf[64];
+uint8_t odd_byte = 1;
+__attribute__((aligned(32))) uint8_t dma_buf2[64];</code></pre>
+<pre><code class="language-text">  dma_buf 0x20000020, odd_byte 0x20000018, dma_buf2 0x20000060</code></pre>
+<p>Both buffers start on a multiple of 32. Many DMA controllers need aligned buffers, and on cores with a data cache (Cortex-M7, Cortex-A) cache maintenance works in whole 32-byte lines. A buffer that shares a cache line with another variable can have that variable corrupted by an invalidate. For that reason, also round the buffer's <em>size</em> up to a whole number of lines, which 64 is. See <a href="dma-cache-coherency.html">DMA and cache coherency</a>. <code>aligned</code> on a type (or C11's <code>_Alignas</code>) works too.</p>
+
+<h2 id="6-packed-structures">6. Packed structures</h2>
+<pre><code class="language-c">struct natural { uint8_t type; uint32_t addr; uint16_t len; };
+struct __attribute__((packed)) wire { uint8_t type; uint32_t addr; uint16_t len; };
+uint32_t read_addr(const struct wire *w) { return w-&gt;addr; }</code></pre>
+<pre><code class="language-text">  sizeof natural 12, packed 7, offsetof(addr): 4 vs 1</code></pre>
+<p>Without <code>packed</code>, the compiler pads after <code>type</code> so <code>addr</code> is 4-byte aligned, and pads the end so arrays stay aligned: 12 bytes. Packed, it's 7 bytes with no gaps, matching a byte stream on a wire or a file format (more on padding in <a href="c-struct-padding-alignment-endianness.html">struct padding, alignment and endianness</a>). The price is in reading <code>addr</code>, now at an odd offset:</p>
+<pre><code class="language-text">== read_addr, cortex-m3                 == read_addr, cortex-m0
+   ldr.w  r0, [r0, #1]                     ldrb  r2, [r0, #2]
+   bx     lr                               ldrb  r3, [r0, #1]
+                                           lsls  r2, r2, #8
+                                           orrs  r2, r3
+                                           ldrb  r3, [r0, #3]
+                                           ldrb  r0, [r0, #4]
+                                           lsls  r3, r3, #16
+                                           orrs  r3, r2
+                                           lsls  r0, r0, #24
+                                           orrs  r0, r3
+                                           bx    lr</code></pre>
+<p>The Cortex-M3 supports unaligned word loads, so it's one instruction (slightly slower in hardware). The Cortex-M0 doesn't, so the compiler assembles the word from four byte loads. Both are correct, because the compiler <em>knows</em> the member is packed. The danger is taking a pointer: <code>uint32_t *p = &amp;w-&gt;addr;</code> loses that knowledge, and <code>*p</code> on a Cortex-M0 is a HardFault. GCC warns about this (<code>-Waddress-of-packed-member</code>, on by default). A common alternative is to keep structs natural and convert at the edge with <code>memcpy</code> or explicit byte shifts.</p>
+
+<h2 id="other-attributes-worth-knowing">Other attributes worth knowing</h2>
+<ul>
+<li><code>noreturn</code> on functions like a fault handler's final loop or <code>reset_system()</code>: better code and fewer false warnings.</li>
+<li><code>naked</code>: no prologue or epilogue, for functions written entirely in inline assembly, such as a context switch (see <a href="rtos-context-switch-cortex-m.html">RTOS context switch</a>).</li>
+<li><code>always_inline</code> / <code>noinline</code>: override the inliner where it matters, for example for code that must be in a particular section.</li>
+<li><code>noipa</code>: hide a function's body from interprocedural optimisation. It's what fixed the benchmark in <a href="compiler-optimization-levels-embedded.html">optimisation levels, measured</a>.</li>
+<li><code>cleanup(fn)</code>: call <code>fn</code> when a variable goes out of scope. Useful for releasing locks on every return path.</li>
+<li><code>format(printf, 1, 2)</code>: printf-style argument checking for your own logging functions.</li>
+</ul>
+<p>Attributes are a GCC/Clang extension. C23 adds standard <code>[[...]]</code> syntax for a few (<code>[[noreturn]]</code>, <code>[[maybe_unused]]</code>, <code>[[deprecated]]</code>), and both compilers accept <code>[[gnu::section(".x")]]</code>. Wrap them in macros if you need other compilers.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>section()</code> plus a linker-script rule places anything anywhere: a version at 0x200, code in RAM via <code>.data</code>'s copy loop, or variables in a NOLOAD region that survived two real resets. Add <code>used</code> and <code>KEEP()</code> for data nothing references. Weak symbols give overridable defaults, but a typo silently keeps the default. <code>aligned</code> serves DMA and caches. <code>packed</code> matches wire formats, at a cost on cores without unaligned access.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="compiler-optimization-levels-embedded.html"><small>Previous in C for embedded</small><span>GCC Optimization Levels for Embedded: -O0 to -Oz, Measured</span></a><a class="pn next" href="static-analysis-warnings-c.html"><small>Next in C for embedded</small><span>Compiler Warnings and Static Analysis for C: What Catches What</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

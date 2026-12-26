@@ -1,0 +1,124 @@
+<!--meta
+title: Signing Firmware Images: Why a CRC Isn't Enough
+description: An attacker edits a firmware image, recomputes its CRC, and a real bootloader runs it. Then the same image signed with ECDSA P-256 and Ed25519, verified with OpenSSL: key and signature sizes, what to sign, and where the public key must live.
+topic: boot
+date: 2026-12-27
+read: 11 min read
+order: 90
+lede: A CRC tells you an image was not damaged by accident. It says nothing about who built it, because anyone can compute a CRC. We prove that by getting a modified image past a real bootloader, then fix it the way production bootloaders do, with a digital signature.
+-->
+<h2>The attack, for real</h2>
+<p>The <a href="cortex-m-bootloader-verify-jump.html">bootloader we built</a> checks a magic number, a size and a CRC-32, then jumps. Here is what an attacker with access to the update file can do. The steps come from our <code>sign_demo.sh</code>:</p>
+```python
+import struct, zlib
+d = bytearray(open('app.img', 'rb').read())
+body = bytearray(d[256:])
+i = body.find(b'hello from the application')
+body[i:i+5] = b'pwned'                              # the attacker's "new code"
+struct.pack_into('<I', d, 12, zlib.crc32(body))     # ...and a fresh, valid CRC
+d[256:] = body
+open('evil.img', 'wb').write(d)
+```
+<p>Changing a string stands in for changing code. Anything is possible once you can rewrite the bytes. The CRC algorithm is public, so the attacker simply computes the new one and writes it into the header. We flashed the result behind our bootloader on the Cortex-M3 in QEMU:</p>
+```text
+[boot] bootloader v1.0
+[boot] image v1.2.3, 912 bytes
+[boot] CRC32 stored 0x5ce8194a, computed 0x5ce8194a -> OK
+[boot] app SP 0x20400000, reset 0x000041c5
+[boot] jumping
+[app] pwned from the application at 0x00004335
+```
+<p>The bootloader did exactly its job. A CRC, a checksum, or even a plain SHA-256 stored in the header cannot help, because the attacker recomputes whatever the device recomputes. Defending against that needs something the device can check but an attacker <em>cannot produce</em>.</p>
+
+<h2>Signatures: a private key to sign, a public key to check</h2>
+<p>A digital signature uses a key pair. The <strong>private key</strong> stays on the build server, or better, in a hardware security module, and is used to sign each release. The <strong>public key</strong> is built into the bootloader. It can verify signatures but cannot make them, so it doesn't matter if someone reads it out of the chip.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Build server hashes the image and signs the hash with the private key; the device hashes the received image and verifies the signature with the public key before jumping">
+<text class="h" x="30" y="30">Build server</text><text class="h" x="380" y="30">Device (bootloader)</text>
+<rect class="cu" x="30" y="45" width="140" height="44"/><text x="100" y="72" text-anchor="middle" class="h">image</text>
+<rect class="b" x="30" y="115" width="140" height="44"/><text x="100" y="142" text-anchor="middle">SHA-256</text>
+<rect class="wn" x="30" y="185" width="140" height="56"/><text x="100" y="208" text-anchor="middle" class="h">sign</text><text x="100" y="228" text-anchor="middle" class="s">with PRIVATE key</text>
+<path class="ln" d="M100 89v26M100 159v26"/>
+<path class="lc" d="M170 213h80M170 67h80"/><text class="s" x="180" y="60">image</text><text class="s" x="176" y="206">signature</text>
+<rect class="b" x="250" y="45" width="110" height="196"/><text x="305" y="140" text-anchor="middle" class="s">update file</text><text x="305" y="158" text-anchor="middle" class="s">(untrusted)</text>
+<path class="lc" d="M360 67h20M360 213h20"/>
+<rect class="cu" x="380" y="45" width="140" height="44"/><text x="450" y="72" text-anchor="middle" class="h">image</text>
+<rect class="b" x="380" y="115" width="140" height="44"/><text x="450" y="142" text-anchor="middle">SHA-256</text>
+<rect class="sg" x="380" y="185" width="140" height="56"/><text x="450" y="208" text-anchor="middle" class="h">verify</text><text x="450" y="228" text-anchor="middle" class="s">with PUBLIC key</text>
+<path class="ln" d="M450 89v26M450 159v26"/>
+<rect class="sg" x="560" y="185" width="100" height="56"/><text x="610" y="210" text-anchor="middle" class="h">jump</text><text x="610" y="228" text-anchor="middle" class="s">only if OK</text>
+<path class="ls" d="M520 213h40"/>
+</svg><figcaption>Anyone can recompute a hash. Only the holder of the private key can produce a signature that the public key accepts.</figcaption></figure>
+<p>We generated two kinds of key, the two most common choices for firmware, with OpenSSL 3.0:</p>
+```text
+$ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ecdsa.key
+$ openssl genpkey -algorithm ED25519 -out ed.key
+
+# public keys as stored in the bootloader (DER, bytes):
+ECDSA P-256: 91   Ed25519: 44
+```
+<p>Both are tiny. The DER encoding adds a small header that says which algorithm the key is for. The key material itself is a 65-byte uncompressed curve point for P-256 and 32 bytes for Ed25519, and many bootloaders store just that.</p>
+
+<h2>Sign, verify, attack</h2>
+```text
+$ sha256sum app.img
+48140309b6b8e404572096fc91a1b135ceacb61ed35bfec0eb1c0eadcab50c52  app.img
+
+# sign (the build server holds the private key)
+$ openssl dgst -sha256 -sign ecdsa.key -out app.img.ecdsa app.img
+$ openssl pkeyutl -sign -inkey ed.key -rawin -in app.img -out app.img.ed25519
+ECDSA P-256 signature: 71 bytes (DER)   Ed25519 signature: 64 bytes
+
+# verify (the device holds only the public key)
+ECDSA:   Verified OK
+Ed25519: Signature Verified Successfully
+
+# attack 1: one bit flipped in transit
+ECDSA:   Verification failure
+
+# attack 2: change the code AND recompute the CRC, so the CRC check passes
+evil.img: CRC field 0x5ce8194a, CRC of body 0x5ce8194a -> CRC check PASSES
+ECDSA:   Verification failure
+Ed25519: Signature Verification Failure
+```
+<p>The same <code>evil.img</code> that our CRC bootloader ran now fails both signature checks. To pass, the attacker would need to produce a new signature, and that requires the private key.</p>
+<p>The ECDSA signature is 71 bytes here because OpenSSL wraps the two 32-byte numbers r and s in DER, whose length varies by a byte or two from signature to signature. Embedded libraries usually store the raw 64-byte r‖s instead. Ed25519 signatures are always exactly 64 bytes.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Comparison: CRC check passes the attacker's image; signature check rejects it">
+<rect class="wn" x="30" y="30" width="300" height="140"/><text x="180" y="58" text-anchor="middle" class="h">CRC-32 in the header</text>
+<text x="180" y="86" text-anchor="middle" class="s">accidental bit flip: caught</text><text x="180" y="108" text-anchor="middle" class="s">attacker edits + recomputes: PASSES</text><text x="180" y="140" text-anchor="middle" class="tc h">integrity, not authenticity</text>
+<rect class="sg" x="350" y="30" width="300" height="140"/><text x="500" y="58" text-anchor="middle" class="h">ECDSA / Ed25519 signature</text>
+<text x="500" y="86" text-anchor="middle" class="s">accidental bit flip: caught</text><text x="500" y="108" text-anchor="middle" class="s">attacker edits: FAILS (no private key)</text><text x="500" y="140" text-anchor="middle" class="ts h">integrity and authenticity</text>
+</svg><figcaption>Keep the CRC for fast detection of corrupted downloads if you like, but only the signature decides whether code runs.</figcaption></figure>
+
+<h2>What to sign</h2>
+<p>Sign <strong>the header and the body together</strong>, everything except the signature itself. In our image that's the whole <code>app.img</code>, including the version field. If only the body were signed, an attacker could take a genuine old image, change the version number in the header, and present it as new.</p>
+<p>Signing the version is necessary but not enough to stop a <strong>rollback</strong>. A genuine old image, version and all, still has a valid signature. If version 1.2.3 had a security bug fixed in 1.2.4, an attacker can reinstall 1.2.3. The fix is a monotonic minimum version the bootloader stores somewhere the application cannot lower, such as OTP fuses, a write-protected flash page or a secure element, and refuses anything older.</p>
+
+<h2>Where the public key lives</h2>
+<p>The public key isn't secret, but it must be <strong>unchangeable</strong>. If the application, or an attacker with code execution, can overwrite the key, they install their own and sign anything. Options, from weakest to strongest:</p>
+<ul>
+<li>Compiled into the bootloader, with the bootloader's flash pages write-protected or locked by option bytes.</li>
+<li>A hash of the key in OTP/eFuse memory. The bootloader carries the key, and checks the key against the hash before using it.</li>
+<li>The chip's own ROM bootloader checks a signed first-stage bootloader against a fused key hash: hardware secure boot. Each stage then verifies the next. That chain is described in <a href="secure-boot-chain-of-trust.html">secure boot and the chain of trust</a>.</li>
+</ul>
+<p>And the private key: a leaked signing key compromises every device ever shipped with that public key. Keep it in an HSM or a cloud KMS, sign in CI, never on a laptop, and plan for revocation, for example by fusing slots for several key hashes.</p>
+
+<h2>Cost</h2>
+<p>On the build host, OpenSSL's own benchmark (<code>openssl speed</code>) gave:</p>
+```text
+                              sign    verify    sign/s verify/s
+ 256 bits ecdsa (nistp256)   0.0000s   0.0001s  41604.5  14061.5
+ 253 bits EdDSA (Ed25519)   0.0000s   0.0001s  23514.0   8728.0
+```
+<p>These are numbers for a desktop CPU with optimised assembly, and they only tell you that signing in CI is free. On a microcontroller, verification is far slower and depends heavily on the library (e.g. micro-ecc, Monocypher, mbedTLS, or the vendor's crypto accelerator) and on the clock speed. We didn't measure it here, so benchmark the library you pick on your target. It runs once per boot, so even a few hundred milliseconds is usually acceptable. Hashing a large image with SHA-256 can cost as much as the signature check itself.</p>
+
+<h2>Putting it together</h2>
+<ol>
+<li>CI builds the image, prepends the header (with a version), and signs header + body with the private key in an HSM.</li>
+<li>The update is delivered by any untrusted means: radio, USB, a technician's laptop.</li>
+<li>The bootloader checks magic and size, hashes the image, verifies the signature with its locked-in public key, and checks the version against its stored minimum.</li>
+<li>Only then does it <a href="cortex-m-bootloader-verify-jump.html">jump</a>, ideally after copying into the inactive slot of an <a href="ab-firmware-updates-rollback.html">A/B scheme</a> so a failed update can fall back.</li>
+</ol>
+<p>You don't have to write this yourself: MCUboot (used by Zephyr and others), TF-M and vendor secure-boot frameworks implement exactly this flow. But knowing the steps is how you configure them correctly and recognise when a "secure" bootloader is only checking a CRC.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A CRC proves an image wasn't damaged, not who made it. Our bootloader ran an attacker's image because its CRC had been recomputed. A signature over the header and body (ECDSA P-256: 91-byte public key; Ed25519: 44) rejects it. Lock the public key in place, keep the private key in an HSM, and enforce a minimum version to stop rollbacks.</p></div>
