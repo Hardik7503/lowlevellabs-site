@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading Compiler Output on Arm and x86 | LowLevel Labs</title>
+<meta name="description" content="How to read the assembly GCC produces for ordinary C: loops, division by a constant, switch tables, struct access and tail calls, on a Cortex-M3 and on x86-64, at -O0 and -O2, with every listing real and every jump-table byte decoded.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/reading-compiler-output-arm-x86.html">
+<meta property="og:title" content="Reading Compiler Output on Arm and x86"><meta property="og:description" content="How to read the assembly GCC produces for ordinary C: loops, division by a constant, switch tables, struct access and tail calls, on a Cortex-M3 and on x86-64, at -O0 and -O2, with every listing real and every jump-table byte decoded.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/reading-compiler-output-arm-x86.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/reading-compiler-output-arm-x86.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/reading-compiler-output-arm-x86.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Reading Compiler Output on Arm and x86", "description": "How to read the assembly GCC produces for ordinary C: loops, division by a constant, switch tables, struct access and tail calls, on a Cortex-M3 and on x86-64, at -O0 and -O2, with every listing real and every jump-table byte decoded.", "datePublished": "2026-12-27", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/asm.html">Assembly</a></div>
+<h1>Reading Compiler Output on Arm and x86</h1>
+<p class="lede">You rarely need to write assembly, but you constantly need to read it: to check what the optimiser did, to understand a crash address, or to see why one version of a loop is faster. It takes less than you think. A handful of patterns covers most of what the compiler emits.</p>
+<div class="byline"><span>13 min read</span><span>27 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/reading-compiler-output-arm-x86.png" width="1600" height="840" alt="Cover diagram: Reading Compiler Output on Arm and x86" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#how-to-get-the-listing">How to get the listing</a></li><li><a href="#instruction-counts">Instruction counts</a></li><li><a href="#o0-everything-goes-through-the-stack">-O0: everything goes through the stack</a></li><li><a href="#o2-registers-and-addressing-modes">-O2: registers and addressing modes</a></li><li><a href="#division-by-a-constant-becomes-a-multiply">Division by a constant becomes a multiply</a></li><li><a href="#a-switch-that-returns-constants-becomes-a-table-of-values">A switch that returns constants becomes a table of values</a></li><li><a href="#a-switch-that-does-work-becomes-a-jump-table">A switch that does work becomes a jump table</a></li><li><a href="#tail-calls-a-branch-instead-of-a-call">Tail calls: a branch instead of a call</a></li><li><a href="#struct-access-offsets-are-the-layout">Struct access: offsets are the layout</a></li><li><a href="#a-reading-checklist">A reading checklist</a></li></ol></aside>
+<article class="prose">
+<h2 id="how-to-get-the-listing">How to get the listing</h2>
+<p>Write small functions in a file of their own, compile to an object file, and disassemble it. No linking, no <code>main</code>:</p>
+<pre><code class="language-text">$ arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2 -c cgen.c -o cm3_O2.o
+$ arm-none-eabi-objdump -d --no-show-raw-insn cm3_O2.o
+$ gcc -O2 -c cgen.c -o x86_O2.o &amp;&amp; objdump -d --no-show-raw-insn x86_O2.o</code></pre>
+<p>(<code>gcc -S</code> gives the compiler's assembly text instead, and Compiler Explorer at godbolt.org does the same in a browser.) The source is six tiny functions, each written to show one pattern:</p>
+<pre><code class="language-c">uint32_t sum(const uint32_t *a, int n)           /* a loop */
+{
+    uint32_t s = 0;
+    for (int i = 0; i &lt; n; i++) s += a[i];
+    return s;
+}
+uint32_t div10(uint32_t x) { return x / 10; }    /* division by a constant */
+int classify(int cmd)                            /* a dense switch */
+{
+    switch (cmd) {
+    case 0: return 11; case 1: return 23; case 2: return 37; case 3: return 41;
+    case 4: return 59; case 5: return 61; case 6: return 79; default: return -1;
+    }
+}
+struct pkt { uint8_t type; uint16_t len; uint32_t addr; };
+uint32_t field(const struct pkt *p) { return p-&gt;addr + p-&gt;len; }   /* struct access */
+int helper(int x);
+int wrapper(int x) { return helper(x + 1); }    /* a call in tail position */
+void dispatch(int cmd)                           /* cases that do different work */
+{
+    switch (cmd) {
+    case 0: on_read(); break;   case 1: on_write(); break;  case 2: on_erase(); break;
+    case 3: on_reset(); break;  case 4: on_status(); break; default: break;
+    }
+}</code></pre>
+<p>Before reading, you need one piece of background: <strong>where arguments and results go</strong>. On Arm (AAPCS), the first four arguments arrive in <code>r0</code>–<code>r3</code> and the result goes back in <code>r0</code>. On x86-64 Linux (System V), arguments arrive in <code>rdi</code>, <code>rsi</code>, <code>rdx</code>, <code>rcx</code>… and the result goes in <code>rax</code> (<code>eax</code> for 32 bits). The details are in <a href="calling-conventions-aarch64-x86-64.html">calling conventions</a>.</p>
+
+<h2 id="instruction-counts">Instruction counts</h2>
+<p>Counting the instructions in each function (not padding) already tells a story:</p>
+<pre><code class="language-text">function    Cortex-M3 -O0   Cortex-M3 -O2   x86-64 -O2
+sum              31              12             13
+div10            13               4              7
+classify         29               6              8
+field            14               4              4
+wrapper          13               2              3</code></pre>
+<p>The x86 counts include an <code>endbr64</code> at the start of each function, a control-flow-integrity marker that Ubuntu's GCC adds by default. It does nothing at run time on CPUs without the feature.</p>
+
+<h2 id="o0-everything-goes-through-the-stack">-O0: everything goes through the stack</h2>
+<p>Unoptimised code is the easiest to read because it's a literal translation. Here is the <code>sum</code> loop at -O0:</p>
+<pre><code class="language-text">   6:	str	r0, [r7, #4]        ; a  -&gt; stack
+   8:	str	r1, [r7, #0]        ; n  -&gt; stack
+   a:	movs	r3, #0
+   c:	str	r3, [r7, #12]       ; s = 0
+   e:	movs	r3, #0
+  10:	str	r3, [r7, #8]        ; i = 0
+  12:	b.n	2a                  ; jump to the loop test
+  14:	ldr	r3, [r7, #8]        ; i
+  16:	lsls	r3, r3, #2          ; i * 4
+  18:	ldr	r2, [r7, #4]        ; a
+  1a:	add	r3, r2              ; &amp;a[i]
+  1c:	ldr	r3, [r3, #0]        ; a[i]
+  1e:	ldr	r2, [r7, #12]       ; s
+  20:	add	r3, r2
+  22:	str	r3, [r7, #12]       ; s += a[i]
+  24:	ldr	r3, [r7, #8]
+  26:	adds	r3, #1
+  28:	str	r3, [r7, #8]        ; i++
+  2a:	ldr	r2, [r7, #8]        ; i
+  2c:	ldr	r3, [r7, #0]        ; n
+  2e:	cmp	r2, r3
+  30:	blt.n	14                  ; if i &lt; n, go round again</code></pre>
+<p>(The comments are ours.) Every variable has a home on the stack, at a fixed offset from <code>r7</code>, the frame pointer. Every use is a load, every assignment a store, and the loop is 15 instructions per element. Ugly, but it's why the debugger can show and change any variable at any line, and why -O0 is the build for stepping through code.</p>
+
+<h2 id="o2-registers-and-addressing-modes">-O2: registers and addressing modes</h2>
+<pre><code class="language-text">00000000 &lt;sum&gt;:
+   0:	cmp	r1, #0
+   2:	mov	r3, r0
+   4:	mov.w	r0, #0              ; s = 0, already in the return register
+   8:	ble.n	1c                  ; n &lt;= 0: return 0
+   a:	subs	r3, #4              ; p = a - 1 element
+   c:	add.w	r1, r3, r1, lsl #2  ; end = p + n elements
+  10:	ldr.w	r2, [r3, #4]!       ; p += 1 element, then r2 = *p
+  14:	cmp	r3, r1
+  16:	add	r0, r2              ; s += *p
+  18:	bne.n	10
+  1a:	bx	lr</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="At -O0 the loop variables live in stack slots and are loaded and stored every iteration; at -O2 they live in registers and the loop is four instructions">
+<text class="h" x="30" y="28">-O0: 15 instructions per element</text>
+<rect class="b" x="30" y="40" width="70" height="34"/><text x="65" y="62" text-anchor="middle" class="m s">n</text>
+<rect class="b" x="100" y="40" width="70" height="34"/><text x="135" y="62" text-anchor="middle" class="m s">a</text>
+<rect class="wn" x="170" y="40" width="70" height="34"/><text x="205" y="62" text-anchor="middle" class="m s">i</text>
+<rect class="wn" x="240" y="40" width="70" height="34"/><text x="275" y="62" text-anchor="middle" class="m s">s</text>
+<text class="s" x="30" y="96">stack slots at r7+0, +4, +8, +12</text>
+<path class="lc" d="M205 74v30M275 74v30"/><text class="s" x="170" y="122">load + store every iteration</text>
+<text class="h" x="380" y="28">-O2: 4 instructions per element</text>
+<rect class="sg" x="380" y="40" width="80" height="34"/><text x="420" y="62" text-anchor="middle" class="m s">r3 = p</text>
+<rect class="sg" x="460" y="40" width="90" height="34"/><text x="505" y="62" text-anchor="middle" class="m s">r1 = end</text>
+<rect class="sg" x="550" y="40" width="80" height="34"/><text x="590" y="62" text-anchor="middle" class="m s">r0 = s</text>
+<text class="s" x="380" y="96">no i at all: a pointer walks to the end</text>
+<rect class="cu" x="380" y="140" width="280" height="56"/><text x="396" y="162" class="m s">ldr.w r2, [r3, #4]!</text><text x="396" y="182" class="s">write-back: advance, then load</text>
+<rect class="b" x="30" y="140" width="280" height="56"/><text x="46" y="162" class="m s">ldr r3,[r7,#8] ... str r3,[r7,#8]</text><text x="46" y="182" class="s">i lives in memory, not in a register</text>
+</svg><figcaption>The optimiser keeps everything in registers and replaces the index with a pointer. The <code>!</code> in the load means "update the base register".</figcaption></figure>
+<p>Three things to recognise. The loop counter <code>i</code> is gone, replaced by a pointer compared against an end pointer (this is called strength reduction). The load uses a <strong>pre-indexed addressing mode with write-back</strong>: <code>[r3, #4]!</code> adds 4 to r3 <em>and</em> loads from the new address in one instruction, which is why the pointer starts one element early. And the sum is accumulated directly in <code>r0</code>, the return register, so there's nothing to move at the end.</p>
+<p>x86-64 does the same with different syntax. Note the AT&amp;T operand order: source first, destination last.</p>
+<pre><code class="language-text">  18:	add    (%rdi),%eax          ; s += *p   (x86 can add straight from memory)
+  1a:	add    $0x4,%rdi            ; p++
+  1e:	cmp    %rdx,%rdi            ; p == end?
+  21:	jne    18</code></pre>
+<h2 id="division-by-a-constant-becomes-a-multiply">Division by a constant becomes a multiply</h2>
+<pre><code class="language-text">00000020 &lt;div10&gt;:                           0000000000000030 &lt;div10&gt;:
+  20:	ldr	r3, [pc, #8]                 34:	mov    %edi,%eax
+  22:	umull	r3, r0, r3, r0              36:	mov    $0xcccccccd,%edx
+  26:	lsrs	r0, r0, #3                 3b:	imul   %rdx,%rax
+  28:	bx	lr                           3f:	shr    $0x23,%rax
+  2c:	.word	0xcccccccd                    43:	ret</code></pre>
+<p>No divide instruction in either. Both multiply by 0xCCCCCCCD, which is 2<sup>35</sup>/10 rounded up, and shift right by 35. On Arm, <code>umull</code> produces a 64-bit product in two registers. Keeping only the high one is a shift by 32, then <code>lsrs #3</code> adds 3 more. x86 does the 64-bit multiply and shifts by 0x23 = 35. The result is exact for every 32-bit input, and much faster than a hardware divide (the Cortex-M3's takes up to 12 cycles, and Cortex-M0 has none at all). GCC does this even at -O0, because it's considered part of how division is expanded, not an optimisation.</p>
+<p>When you see a strange large constant followed by a high multiply and a shift, it's a division. Signed division adds a correction for negative numbers, so expect an extra shift-and-add.</p>
+
+<h2 id="a-switch-that-returns-constants-becomes-a-table-of-values">A switch that returns constants becomes a table of values</h2>
+<pre><code class="language-text">00000030 &lt;classify&gt;:
+  30:	cmp	r0, #6
+  32:	itte	ls                     ; if (unsigned) r0 &lt;= 6: next two run, else the third
+  34:	ldrls	r3, [pc, #8]           ; r3 = address of a 7-entry table
+  36:	ldrls.w	r0, [r3, r0, lsl #2]   ; r0 = table[cmd]
+  3a:	movhi.w	r0, #4294967295        ; else r0 = -1
+  3e:	bx	lr</code></pre>
+<p>Since every case just returns a number, GCC built an array {11, 23, 37, 41, 59, 61, 79} in read-only data and indexes it. There are no branches at all, just an <strong>IT block</strong> (If-Then): Thumb-2's way of making the following instructions conditional. <code>itte ls</code> means "then, then, else, on unsigned lower-or-same". One unsigned comparison checks both <code>cmd &lt; 0</code> and <code>cmd &gt; 6</code>, because a negative int is a huge unsigned number. The <code>.word 0x00000000</code> after it is a placeholder the linker fills with the table's address. x86 does the same with a <code>lea</code> and an indexed <code>mov</code>.</p>
+
+<h2 id="a-switch-that-does-work-becomes-a-jump-table">A switch that does work becomes a jump table</h2>
+<p>When the cases call different functions, GCC can't use a table of values, so it builds a table of <em>branch offsets</em>. On Thumb-2 that's the <strong>TBB</strong> instruction (table branch byte):</p>
+<pre><code class="language-text">00000054 &lt;dispatch&gt;:
+  54:	cmp	r0, #4
+  56:	bhi.n	76                   ; cmd &gt; 4 (or negative): default, return
+  58:	tbb	[pc, r0]             ; branch forward by 2 x table[cmd]
+  5c:	.word	0x0b090705           ; table bytes: 05 07 09 0b ...
+  60:	.byte	0x03                 ; ... 03
+  62:	b.w	0 &lt;on_status&gt;
+  66:	b.w	0 &lt;on_read&gt;
+  6a:	b.w	0 &lt;on_write&gt;
+  6e:	b.w	0 &lt;on_erase&gt;
+  72:	b.w	0 &lt;on_reset&gt;
+  76:	bx	lr</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Decoding the TBB table: each byte times two plus 0x5c gives the address of the branch to the right handler">
+<text class="s" x="30" y="26">PC reads as 0x58 + 4 = 0x5c (the table's address). Target = 0x5c + 2 × byte.</text>
+<rect class="b" x="30" y="44" width="110" height="30"/><text x="85" y="64" text-anchor="middle" class="m s">cmd 0: 0x05</text>
+<rect class="b" x="30" y="78" width="110" height="30"/><text x="85" y="98" text-anchor="middle" class="m s">cmd 1: 0x07</text>
+<rect class="b" x="30" y="112" width="110" height="30"/><text x="85" y="132" text-anchor="middle" class="m s">cmd 2: 0x09</text>
+<rect class="b" x="30" y="146" width="110" height="30"/><text x="85" y="166" text-anchor="middle" class="m s">cmd 3: 0x0b</text>
+<rect class="b" x="30" y="180" width="110" height="30"/><text x="85" y="200" text-anchor="middle" class="m s">cmd 4: 0x03</text>
+<text class="m s" x="160" y="64">0x5c + 0x0a = 0x66</text><text class="m s" x="160" y="98">0x5c + 0x0e = 0x6a</text><text class="m s" x="160" y="132">0x5c + 0x12 = 0x6e</text><text class="m s" x="160" y="166">0x5c + 0x16 = 0x72</text><text class="m s" x="160" y="200">0x5c + 0x06 = 0x62</text>
+<path class="ls" d="M300 60h60M300 94h60M300 128h60M300 162h60M300 196h60"/>
+<rect class="sg" x="360" y="44" width="200" height="30"/><text x="372" y="64" class="m s">0x66  b.w on_read</text>
+<rect class="sg" x="360" y="78" width="200" height="30"/><text x="372" y="98" class="m s">0x6a  b.w on_write</text>
+<rect class="sg" x="360" y="112" width="200" height="30"/><text x="372" y="132" class="m s">0x6e  b.w on_erase</text>
+<rect class="sg" x="360" y="146" width="200" height="30"/><text x="372" y="166" class="m s">0x72  b.w on_reset</text>
+<rect class="sg" x="360" y="180" width="200" height="30"/><text x="372" y="200" class="m s">0x62  b.w on_status</text>
+</svg><figcaption>We decoded every byte by hand. All five land on the right call. The compiler put the last case's branch first, right after the table.</figcaption></figure>
+<p>Two details. The disassembler shows the five table bytes as a <code>.word</code> plus a <code>.byte</code> because it doesn't know they're a table. Read the word little-endian to get 05 07 09 0b. And each case is a <code>b.w</code>, a plain branch, not <code>bl</code>, because each call is the last thing the function does. That's the next pattern.</p>
+
+<h2 id="tail-calls-a-branch-instead-of-a-call">Tail calls: a branch instead of a call</h2>
+<pre><code class="language-text">0000004c &lt;wrapper&gt;:                        -O0 for comparison:
+  4c:	adds	r0, #1                    d6: push  {r7, lr}
+  4e:	b.w	0 &lt;helper&gt;                ...
+                                          e4: bl    0 &lt;helper&gt;
+                                          ...
+                                          f0: pop   {r7, pc}</code></pre>
+<p>Because <code>wrapper</code> returns whatever <code>helper</code> returns, it doesn't need to come back at all. It adjusts the argument and branches. <code>helper</code> will return straight to <code>wrapper</code>'s caller, using the <code>lr</code> that's still intact. No stack frame, no return trip. The x86 version is <code>add $0x1,%edi</code> then <code>jmp</code>.</p>
+<p>A side effect: in a backtrace, <code>wrapper</code> will not appear, because its frame is gone. That surprises people when debugging optimised code, and it's covered in <a href="stack-frames-unwinding-backtraces.html">stack frames and unwinding</a>.</p>
+
+<h2 id="struct-access-offsets-are-the-layout">Struct access: offsets are the layout</h2>
+<pre><code class="language-text">00000044 &lt;field&gt;:                          0000000000000070 &lt;field&gt;:
+  44:	ldrh	r2, [r0, #2]     ; p-&gt;len     74:	movzwl 0x2(%rdi),%eax
+  46:	ldr	r0, [r0, #4]     ; p-&gt;addr    78:	add    0x4(%rdi),%eax
+  48:	add	r0, r2                        7b:	ret
+  4a:	bx	lr</code></pre>
+<p>The offsets in the loads <em>are</em> the struct layout: <code>len</code> at offset 2 (one byte of padding after <code>type</code>) and <code>addr</code> at 4. <code>ldrh</code> and <code>movzwl</code> are 16-bit loads that zero-extend. This is the fastest way to check a layout you're unsure of. See <a href="c-struct-padding-alignment-endianness.html">struct padding and alignment</a>.</p>
+
+<h2 id="a-reading-checklist">A reading checklist</h2>
+<ol>
+<li><strong>Find the arguments and the result</strong> (r0–r3 / rdi, rsi… in; r0 / eax out).</li>
+<li><strong>Skip the prologue and epilogue.</strong> Pushes, pops and stack adjustments at the edges are bookkeeping.</li>
+<li><strong>Find the loops</strong>: a branch backwards. The instructions between the target and the branch are the loop body, and their count is your cost per iteration.</li>
+<li><strong>Recognise the idioms</strong>: magic multiply = division; table + index = switch; <code>b</code>/<code>jmp</code> to a function = tail call; <code>it</code>/<code>cmov</code> = a branch-free if.</li>
+<li><strong>Match offsets to fields and constants to source</strong>, and annotate as you go.</li>
+</ol>
+<p>For larger code, <code>objdump -S</code> interleaves source lines if you compiled with <code>-g</code>. At -O2 the interleaving gets jumbled, because instructions from different lines are mixed together, but it still anchors you.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>-O0 is a literal translation with every variable on the stack. Optimised code keeps values in registers, walks pointers instead of indexes, turns division by a constant into a multiply and shift, turns switches into value tables or jump tables (TBB on Thumb-2), and turns final calls into branches. Learn those few patterns and most compiler output reads like the C it came from.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="arm-assembly.html"><small>Previous in Assembly</small><span>ARM Assembly</span></a><a class="pn next" href="x86-64-assembly-programming.html"><small>Next in Assembly</small><span>x86-64 Assembly Programming: NASM and GAS</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

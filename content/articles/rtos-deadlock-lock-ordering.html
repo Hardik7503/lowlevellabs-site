@@ -1,0 +1,141 @@
+<!--meta
+title: Deadlock in an RTOS: Reproduce It, Detect It, Fix It
+description: Two FreeRTOS tasks and two mutexes deadlock within a millisecond. We reproduce it on a Cortex-M3, detect it with a progress monitor that names who holds what, then fix it with lock ordering and with timeouts and back-off, and measure the cost of each fix, including one that starves a task.
+topic: rtos
+date: 2026-12-27
+read: 12 min read
+order: 85
+lede: Deadlock needs nothing exotic: two tasks, two mutexes, taken in opposite orders. It may not show up in a week of testing, then freeze a device in the field. We make it happen on purpose under FreeRTOS, build a monitor that reports exactly who is waiting for whom, and compare the two standard fixes with real numbers.
+-->
+<h2>The deadly embrace</h2>
+<p>Task T1 needs two resources, say the SPI bus (mutex A) and a shared buffer (mutex B). It takes A, then B. Task T2 needs the same two, but its code was written by someone else and takes B, then A. Most of the time one task gets both before the other starts, and everything works. But if T1 holds A and T2 holds B at the same moment, T1 blocks waiting for B, T2 blocks waiting for A, and neither will ever release what the other needs.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="Wait-for cycle: T1 holds mutex A and waits for B; T2 holds B and waits for A">
+<rect class="cu" x="60" y="90" width="120" height="60"/><text x="120" y="118" text-anchor="middle" class="h">T1</text><text x="120" y="138" text-anchor="middle" class="s">blocked</text>
+<rect class="cu" x="500" y="90" width="120" height="60"/><text x="560" y="118" text-anchor="middle" class="h">T2</text><text x="560" y="138" text-anchor="middle" class="s">blocked</text>
+<rect class="wn" x="280" y="20" width="120" height="50"/><text x="340" y="50" text-anchor="middle" class="h">mutex A</text>
+<rect class="wn" x="280" y="170" width="120" height="50"/><text x="340" y="200" text-anchor="middle" class="h">mutex B</text>
+<path class="ls" d="M180 100L280 50"/><text x="170" y="64" class="s">holds</text>
+<path class="lc dash" d="M180 140L280 190"/><text x="170" y="190" class="s">waits for</text>
+<path class="ls" d="M500 140L400 190"/><text x="470" y="190" class="s">holds</text>
+<path class="lc dash" d="M500 100L400 50"/><text x="450" y="64" class="s">waits for</text>
+</svg><figcaption>A cycle in the "waits for" graph. Nothing inside the cycle can ever move again.</figcaption></figure>
+<p>Deadlock requires four conditions at once (Coffman, 1971): <strong>mutual exclusion</strong> (one holder at a time), <strong>hold and wait</strong> (a task keeps one lock while waiting for another), <strong>no preemption</strong> (nobody can take a lock away), and a <strong>circular wait</strong>. Remove any one and deadlock is impossible. In practice, firmware breaks either the circular wait (lock ordering) or hold-and-wait (timeouts with release).</p>
+
+<h2>The experiment</h2>
+<p>FreeRTOS on a Cortex-M3 (QEMU <code>mps2-an385</code>, 1 ms tick). Two equal-priority worker tasks loop forever: take the first mutex, do about 1 ms of work, take the second, count one completed operation, release both. A higher-priority monitor task runs each strategy for one second:</p>
+```c
+static void worker(void *arg)
+{
+    int me = (int)(intptr_t)arg;
+    SemaphoreHandle_t first = A, second = B;
+    if (strategy != ORDERED && me == 1) { first = B; second = A; }   /* T2 locks in the opposite order */
+    uint32_t seed = 12345u + me;
+    for (;;) {
+        xSemaphoreTake(first, portMAX_DELAY);
+        work();                                                       /* hold the first lock ~1 ms */
+        TickType_t wait = (strategy == TIMEOUT) ? pdMS_TO_TICKS(5) : portMAX_DELAY;
+        if (xSemaphoreTake(second, wait) != pdTRUE) {                 /* timed out: give up, back off, retry */
+            xSemaphoreGive(first);
+            backoffs++;
+            seed = seed * 1103515245u + 12345u;
+            vTaskDelay(1 + (seed >> 16) % 4);
+            continue;
+        }
+        done[me]++;
+        xSemaphoreGive(second);
+        xSemaphoreGive(first);
+        taskYIELD();
+    }
+}
+```
+<p>The 1 ms of work while holding the first lock is what makes the bad interleaving certain rather than rare. In real code the window is often microseconds, which is why such bugs survive testing.</p>
+
+<h2>Detecting it</h2>
+<p>A deadlocked task looks exactly like a task waiting for work: it's blocked, using no CPU. You can't detect deadlock from CPU load. You detect it from a <strong>lack of progress</strong>. Our monitor samples the completion counters every 200 ms. If they haven't moved for 400 ms, it asks FreeRTOS who holds each mutex and what state each task is in:</p>
+```c
+if (stuck_ms >= 400) {                                    /* no progress for 400 ms: report */
+    TaskHandle_t ha = xSemaphoreGetMutexHolder(A), hb = xSemaphoreGetMutexHolder(B);
+    uart_puts("  DEADLOCK: no progress for 400 ms\n");
+    uart_puts("    mutex A held by "); uart_puts(ha ? pcTaskGetName(ha) : "nobody");
+    uart_puts(", mutex B held by "); uart_puts(hb ? pcTaskGetName(hb) : "nobody"); uart_puts("\n");
+    uart_puts("    T1 is "); uart_puts(state(eTaskGetState(t[0]))); uart_puts(", T2 is "); uart_puts(state(eTaskGetState(t[1])));
+    uart_puts(": each waits for the mutex the other holds\n");
+    break;
+}
+```
+<p>(<code>xSemaphoreGetMutexHolder</code> and <code>eTaskGetState</code> need <code>INCLUDE_xSemaphoreGetMutexHolder</code> and <code>INCLUDE_eTaskGetState</code> set to 1 in <code>FreeRTOSConfig.h</code>.) The naive version:</p>
+```text
+naive: T1 takes A then B, T2 takes B then A
+  t=200 ms: T1 0, T2 0
+  t=400 ms: T1 0, T2 0
+  DEADLOCK: no progress for 400 ms
+    mutex A held by T1, mutex B held by T2
+    T1 is blocked, T2 is blocked: each waits for the mutex the other holds
+```
+<p>Not a single operation completed. Both tasks were stuck within the first millisecond, and the report names the cycle exactly. In a product, the same idea is a <strong>task watchdog</strong>: each task checks in periodically, a supervisor feeds the hardware watchdog only if every task has checked in, and before resetting it saves the holder and state information to a <a href="gcc-attributes-linker-sections.html"><code>.noinit</code></a> area so the cause survives the reset. See <a href="watchdog-timers-embedded-linux.html">watchdog timers</a> for the hardware side.</p>
+
+<h2>Fix 1: lock ordering</h2>
+<p>Give every mutex a rank and always take them in increasing rank order. Then a cycle is impossible: a task holding a high-ranked lock never waits for a lower-ranked one, so the arrows in the wait-for graph can only point one way. In the experiment, both tasks take A, then B:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="With a global lock order, both tasks take A before B, so the second task waits for A while holding nothing, and no cycle can form">
+<rect class="wn" x="250" y="20" width="120" height="44"/><text x="310" y="47" text-anchor="middle" class="h">A  (rank 1)</text>
+<rect class="wn" x="250" y="106" width="120" height="44"/><text x="310" y="133" text-anchor="middle" class="h">B  (rank 2)</text>
+<path class="ln" d="M310 64v42"/>
+<rect class="cu" x="50" y="60" width="110" height="50"/><text x="105" y="90" text-anchor="middle" class="h">T1</text>
+<rect class="cu" x="520" y="60" width="120" height="50"/><text x="580" y="84" text-anchor="middle" class="h">T2</text><text x="580" y="102" text-anchor="middle" class="s">holds nothing</text>
+<path class="ls" d="M160 75L250 42M160 95L250 128"/><text x="60" y="130" class="s">holds both</text>
+<path class="lc dash" d="M520 75L370 42"/><text x="420" y="100" class="s">waits for A only</text>
+</svg><figcaption>Everyone climbs the ranks in the same direction. Whoever waits holds nothing the others need.</figcaption></figure>
+```text
+fixed 1: both take A then B (lock ordering)
+  t=200 ms: T1 100, T2 99
+  t=400 ms: T1 200, T2 199
+  t=600 ms: T1 300, T2 299
+  t=800 ms: T1 400, T2 399
+  t=1000 ms: T1 500, T2 499
+```
+<p>999 operations in one second, the maximum possible with 1 ms of work each, shared fairly. Lock ordering costs nothing at run time. Its cost is discipline: the order must be documented and every code path must follow it. Two techniques help. Use a fixed hierarchy that follows the layers (driver locks before subsystem locks before application locks), or, when two objects of the same kind must be locked together, order by address. Linux enforces ordering at run time with <em>lockdep</em> in debug builds. On an RTOS you can do the same cheaply: give each mutex a rank, track the highest rank each task holds, and assert on any out-of-order take.</p>
+
+<h2>Fix 2: timeouts and back-off</h2>
+<p>Sometimes a global order is impractical, for example with callbacks into code you don't control. Then break <em>hold and wait</em>: take the second lock with a timeout, and if it fails, <strong>release what you hold</strong>, wait a little, and start over. In our experiment both tasks take the second mutex with a 5 ms timeout and back off for a random 1–4 ms:</p>
+```text
+fixed 2: opposite orders, but the second take times out after 5 ms; release and back off
+  t=200 ms: T1 26, T2 28, back-offs 24
+  t=400 ms: T1 57, T2 57, back-offs 47
+  t=600 ms: T1 85, T2 85, back-offs 71
+  t=800 ms: T1 117, T2 115, back-offs 94
+  t=1000 ms: T1 141, T2 144, back-offs 119
+```
+<p>No deadlock, and fair, but only 285 operations in a second instead of 999: about 3.5 times less throughput. Each collision costs the full 5 ms timeout plus the back-off, and with opposite orders the tasks collided 119 times. Timeouts turn a deadlock into a slowdown. That is better, but it's a recovery mechanism, not a design.</p>
+<p>The <strong>random</strong> back-off matters. If both tasks waited the same fixed time, they could retry in lockstep and collide again every time: a <em>livelock</em>, where both are busy and neither makes progress.</p>
+
+<h2>A fix that starved a task</h2>
+<p>Our first version of fix 2 gave only T2 the timeout, reasoning that one side backing off breaks the cycle. It does, for deadlock:</p>
+```text
+fixed 2 (first version): only T2 times out after 5 ms and backs off; T1 waits forever
+  t=200 ms: T1 66, T2 0, back-offs 19
+  t=400 ms: T1 131, T2 0, back-offs 38
+  t=600 ms: T1 193, T2 0, back-offs 57
+  t=800 ms: T1 260, T2 0, back-offs 77
+  t=1000 ms: T1 326, T2 0, back-offs 96
+```
+<p>T2 never completed a single operation. Every time it woke from its back-off, it took B, worked for 1 ms, and found A held by T1, which was by then waiting for B with no timeout. T2 timed out, released B to T1, and backed off. T1 finished and immediately started again. The system wasn't deadlocked, and the CPU was busy, but one task was <strong>starved</strong> indefinitely. A progress monitor that only checks the <em>total</em> count would call this healthy. Monitor every task's progress separately.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Comparison of four runs: naive 0 operations; lock ordering 999; symmetric timeout 285; one-sided timeout 326 but all by T1">
+<text class="h" x="20" y="26">Operations completed in 1 s</text>
+<text class="s" x="20" y="58">naive</text><rect class="wn" x="170" y="46" width="4" height="18"/><text class="m s" x="182" y="60">0: deadlock</text>
+<text class="s" x="20" y="92">lock ordering</text><rect class="sg" x="170" y="80" width="450" height="18"/><text class="m s" x="580" y="94" text-anchor="end">999</text>
+<text class="s" x="20" y="126">timeouts, both</text><rect class="cu" x="170" y="114" width="128" height="18"/><text class="m s" x="306" y="128">285</text>
+<text class="s" x="20" y="160">timeout, T2 only</text><rect class="wn" x="170" y="148" width="147" height="18"/><text class="m s" x="325" y="162">326, all by T1: T2 starved</text>
+</svg><figcaption>Ordering prevents the problem at no cost. Timeouts recover from it, slowly, and only if applied symmetrically.</figcaption></figure>
+
+<h2>Rules for multi-lock code</h2>
+<ul>
+<li><strong>Avoid holding two locks.</strong> Often one coarser lock, or a single owner task that others send messages to (see <a href="rtos-semaphore-mutex-queue.html">queues</a>), removes the problem.</li>
+<li><strong>If you must, define a global lock order</strong>, write it down next to the mutex definitions, and check it in debug builds.</li>
+<li><strong>Never block on anything else while holding a mutex</strong>: not a queue, not an event, not a delay. Those create cycles through non-mutex waits that no lock order covers.</li>
+<li><strong>Don't call unknown code (callbacks) while holding a lock.</strong> You can't know what it locks.</li>
+<li><strong>Use real mutexes, with priority inheritance,</strong> so a deadlock-free design doesn't trade one problem for <a href="rtos-priority-inversion.html">priority inversion</a>.</li>
+<li><strong>Watch per-task progress</strong> with a task watchdog, and record who holds what before you reset.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Two tasks taking two mutexes in opposite orders deadlocked within a millisecond: zero operations. A progress monitor using <code>xSemaphoreGetMutexHolder</code> named the cycle exactly. A global lock order fixed it at full speed (999 operations per second). Symmetric timeouts with random back-off recovered, at 3.5× lower throughput. A one-sided timeout starved a task completely. Prevent with ordering, and monitor every task's progress.</p></div>

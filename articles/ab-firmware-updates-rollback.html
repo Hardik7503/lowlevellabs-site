@@ -194,7 +194,7 @@ boot_b=setenv bootargs console=ttymxc0 root=/dev/mmcblk2p3 rootwait; load mmc 2:
 
 <div class="key"><strong>Key takeaway</strong>
 <p>A/B updates write the new system to the inactive slot, verify it, then flip one bootloader variable, so a power cut never leaves the device unbootable. The new slot stays on trial: the bootloader counts boots, rolls back with <code>altbootcmd</code> once <code>bootcount</code> exceeds <code>bootlimit</code>, and user space commits the update only after a health check. In the simulation, a good update committed, a broken kernel rolled back to v1.0 after three failed boots, and a power cut mid-write simply booted the old slot.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="secure-boot-chain-of-trust.html"><small>Previous in Boot & platform</small><span>Secure Boot: How a Chip Trusts Only Your Firmware</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="secure-boot-chain-of-trust.html"><small>Previous in Boot & platform</small><span>Secure Boot: How a Chip Trusts Only Your Firmware</span></a><a class="pn next" href="cortex-m-bootloader-verify-jump.html"><small>Next in Boot & platform</small><span>Writing a Cortex-M Bootloader: Verify, Then Jump</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

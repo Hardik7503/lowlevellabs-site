@@ -1,0 +1,165 @@
+<!--meta
+title: Stack Frames, Unwinding and Backtraces
+description: Where a backtrace comes from: return addresses on the stack, the frame-pointer chain, why walking it fails without frame pointers, the .eh_frame unwind tables gdb really uses, tail calls that delete frames, and what you can do on a Cortex-M.
+topic: asm
+date: 2026-12-27
+read: 12 min read
+order: 60
+lede: The CPU keeps no list of who called whom. It has an instruction pointer and a stack pointer, and that is all. Yet every debugger can print the chain of callers back to main. We walk the stack by hand, watch the simple method fail on optimised code, and find out what gdb does instead.
+-->
+<h2>What a call leaves behind</h2>
+<p>On x86-64, <code>call f</code> pushes the address of the next instruction (the <strong>return address</strong>) and jumps to <code>f</code>. <code>ret</code> pops it and jumps there. So while a chain of calls is active, the stack holds one return address per call, each sitting in its caller's area of the stack, its <strong>stack frame</strong>, along with saved registers and local variables.</p>
+<p>Those return addresses <em>are</em> the backtrace. Map each one to the function containing it (with the symbol table) and to a source line (with debug info), and you have the list of callers. The difficulty is purely in finding them, because each frame is a different size.</p>
+<p>Our test program has a chain <code>main → level1 → level2 → level3 → walk</code>. <code>walk()</code> prints the stack three ways: by hand, with glibc's <code>backtrace()</code>, and from gdb.</p>
+```c
+struct frame { struct frame *next; void *ret; };        /* what each frame pointer points at */
+
+__attribute__((noinline)) static void walk(void)
+{
+    struct frame *fp = __builtin_frame_address(0);      /* this function's rbp */
+    printf("manual walk of the rbp chain:\n");
+    for (int depth = 0; fp && depth < 6; depth++) {
+        printf("  #%d  frame %p  return address %p\n", depth, (void *)fp, fp->ret);
+        if ((uintptr_t)fp->next <= (uintptr_t)fp) break; /* the chain must go up the stack */
+        fp = fp->next;
+    }
+    void *bt[8];
+    int n = backtrace(bt, 8);
+    printf("glibc backtrace(): %d frames\n", n);
+    fflush(stdout);                                    /* backtrace_symbols_fd bypasses stdio */
+    backtrace_symbols_fd(bt, n, 1);
+}
+
+__attribute__((noinline)) void level3(int x) { volatile int pad[4] = { x }; (void)pad; walk(); }
+__attribute__((noinline)) void level2(int x) { level3(x * 2); __asm__ volatile(""); }
+__attribute__((noinline)) void level1(int x) { level2(x + 1); __asm__ volatile(""); }
+int main(void) { level1(1); return 0; }
+```
+<p>(The empty <code>asm</code> statements stop level1 and level2 from becoming tail calls, for reasons that will become clear.)</p>
+
+<h2>The frame-pointer chain</h2>
+<p>With frame pointers, every function starts with the same two instructions:</p>
+```text
+push %rbp          ; save the caller's frame pointer
+mov  %rsp,%rbp     ; rbp now points at that saved value
+```
+<p>So at any moment, <code>rbp</code> points at a pair of words: the caller's saved <code>rbp</code>, and just above it, the return address into the caller. Each saved <code>rbp</code> points at the caller's pair, and so on. The frames form a <strong>linked list</strong> through the stack.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Stack frames linked by saved frame pointers: each frame stores the caller's rbp and a return address, and rbp points to the newest one">
+<text class="s" x="30" y="24">higher addresses (older frames)</text>
+<rect class="b" x="30" y="34" width="260" height="56"/><text x="46" y="56" class="h">main's frame</text><text x="46" y="76" class="m s">saved rbp | ret → libc</text>
+<rect class="b" x="30" y="92" width="260" height="56"/><text x="46" y="114" class="h">level1's frame</text><text x="46" y="134" class="m s">saved rbp | ret → main+0x12</text>
+<rect class="b" x="30" y="150" width="260" height="56"/><text x="46" y="172" class="h">level2's frame</text><text x="46" y="192" class="m s">saved rbp | ret → level1+0x1c</text>
+<rect class="cu" x="30" y="208" width="260" height="56"/><text x="46" y="230" class="h">level3's frame</text><text x="46" y="250" class="m s">saved rbp | ret → level2+0x1b</text>
+<text class="s" x="30" y="288">lower addresses (newer frames): the stack grows down</text>
+<path class="lc" d="M300 236h40v-58h-40M300 178h40v-58h-40M300 120h40v-58h-40"/>
+<text class="s" x="350" y="208">each saved rbp points</text><text class="s" x="350" y="224">at the caller's pair</text>
+<rect class="sg" x="470" y="214" width="180" height="44"/><text x="560" y="241" text-anchor="middle" class="h">rbp (in walk)</text>
+<path class="ls" d="M470 236h-130"/>
+<text class="s" x="470" y="110">walk: follow next,</text><text class="s" x="470" y="128">print ret, repeat</text>
+</svg><figcaption>With frame pointers the stack is a linked list. Walking it needs no knowledge of frame sizes: follow the saved rbp, read the word above it.</figcaption></figure>
+<p>Built with <code>gcc -O0 -g -fno-omit-frame-pointer</code>, the hand-written walk, glibc and gdb all agree:</p>
+```text
+manual walk of the rbp chain:
+  #0  frame 0x7fff86bfc990  return address 0x55e32d3d6319
+  #1  frame 0x7fff86bfc9d0  return address 0x55e32d3d634b
+  #2  frame 0x7fff86bfc9f0  return address 0x55e32d3d636a
+  #3  frame 0x7fff86bfca10  return address 0x55e32d3d637f
+  #4  frame 0x7fff86bfca20  return address 0x7fbd70e2a1ca
+  #5  frame 0x7fff86bfcac0  return address 0x7fbd70e2a28b
+glibc backtrace(): 8 frames
+./unwind_fp(+0x1288)[0x55e32d3d6288]
+./unwind_fp(level3+0x39)[0x55e32d3d6319]
+./unwind_fp(level2+0x1b)[0x55e32d3d634b]
+./unwind_fp(level1+0x1c)[0x55e32d3d636a]
+./unwind_fp(main+0x12)[0x55e32d3d637f]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x7fbd70e2a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7fbd70e2a28b]
+./unwind_fp(_start+0x25)[0x55e32d3d6125]
+```
+<p>Our six return addresses are exactly glibc's entries 2 to 7: level3, level2, level1, main, and two inside the C library's startup. (glibc's first entry, <code>+0x1288</code>, is inside <code>walk</code> itself. It has no name because <code>walk</code> is <code>static</code> and <code>backtrace_symbols</code> only sees exported symbols.) Frame addresses increase as we go: each caller's frame is higher on the stack. In gdb:</p>
+```text
+#0  walk () at unwind.c:10
+#1  0x0000555555555319 in level3 (x=4) at unwind.c:25
+#2  0x000055555555534b in level2 (x=2) at unwind.c:26
+#3  0x000055555555536a in level1 (x=1) at unwind.c:27
+#4  0x000055555555537f in main () at unwind.c:29
+```
+<p>Same offsets. gdb disables address randomisation, so the program loads at 0x555555554000 instead.</p>
+
+<h2>Without frame pointers, the chain is gone</h2>
+<p>Optimised builds normally omit frame pointers (<code>-fomit-frame-pointer</code> is on at -O1 and above on x86-64). That frees <code>rbp</code> as a general register, saves two instructions per call, and functions address their locals relative to <code>rsp</code>. But now <code>rbp</code> holds whatever value some function last put there. Built with <code>-O2</code>:</p>
+```text
+manual walk of the rbp chain:
+  #0  frame 0x7fff08df3580  return address 0x5626f6ab033f
+  #1  frame 0x7fff08df3650  return address 0x7f24cd02a28b
+  #2  frame 0x7fff08df36b0  return address 0x5626f6ab0145
+glibc backtrace(): 7 frames
+./unwind_nofp(+0x128f)[0x5626f6ab028f]
+./unwind_nofp(level2+0xf)[0x5626f6ab033f]
+./unwind_nofp(level1+0x10)[0x5626f6ab0360]
+./unwind_nofp(main+0x12)[0x5626f6ab0112]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x7f24cd02a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7f24cd02a28b]
+./unwind_nofp(_start+0x25)[0x5626f6ab0145]
+```
+<p>The hand-written walk found one correct return address (into level2), then followed a "saved rbp" that was really just data, and jumped straight to <code>__libc_start_main</code> and <code>_start</code>. level1 and main simply vanished. On another run, or with a different build, it could just as easily read garbage and crash. This is why frame-pointer walking is only trustworthy when <em>every</em> function in the chain, libraries included, keeps frame pointers.</p>
+<p>glibc's <code>backtrace()</code>, though, still found level2, level1 and main. It doesn't follow <code>rbp</code>. (It also doesn't show level3. Hold that thought.)</p>
+
+<h2>Unwind tables: how the real unwinders work</h2>
+<p>The compiler knows, at every instruction of every function, exactly how big the frame is and where the return address and saved registers are. With <code>-fasynchronous-unwind-tables</code> (on by default on x86-64 Linux) it writes that down as <strong>Call Frame Information</strong> (CFI) in the <code>.eh_frame</code> section. Here is level2 and its table, from <code>objdump -d</code> and <code>readelf --debug-dump=frames-interp</code>:</p>
+```text
+0000000000001330 <level2>:
+    1330:	endbr64
+    1334:	sub    $0x8,%rsp
+    1338:	add    %edi,%edi
+    133a:	call   12e0 <level3>
+    133f:	add    $0x8,%rsp
+    1343:	ret
+
+   LOC           CFA      ra
+0000000000001330 rsp+8    c-8
+0000000000001338 rsp+16   c-8
+0000000000001343 rsp+8    c-8
+```
+<p>Read it like this. The <strong>CFA</strong> (Canonical Frame Address) is the value <code>rsp</code> had in the caller just before the <code>call</code>. At 0x1330, on entry, it's <code>rsp+8</code>, because only the return address has been pushed. After <code>sub $0x8,%rsp</code> (from 0x1338) it's <code>rsp+16</code>. Before the <code>ret</code> it's back to <code>rsp+8</code>. The return address column <code>ra</code> is always at <code>c-8</code>: 8 bytes below the CFA.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="Unwinding one frame with CFI: look up the current pc in the table, compute CFA from rsp, read the return address at CFA minus 8, set caller pc and rsp, repeat">
+<rect class="b" x="20" y="40" width="140" height="70"/><text x="90" y="66" text-anchor="middle" class="h">current pc, rsp</text><text x="90" y="88" text-anchor="middle" class="m s">pc = 0x133a</text>
+<rect class="cu" x="190" y="40" width="140" height="70"/><text x="260" y="66" text-anchor="middle" class="h">find the row</text><text x="260" y="88" text-anchor="middle" class="m s">CFA = rsp+16</text>
+<rect class="b" x="360" y="40" width="140" height="70"/><text x="430" y="66" text-anchor="middle" class="h">read ra</text><text x="430" y="88" text-anchor="middle" class="m s">*(CFA − 8)</text>
+<rect class="sg" x="520" y="40" width="150" height="70"/><text x="595" y="66" text-anchor="middle" class="h">caller state</text><text x="595" y="88" text-anchor="middle" class="m s">pc=ra, rsp=CFA</text>
+<path class="ln" d="M160 75h30M330 75h30M500 75h20"/>
+<path class="ls dash" d="M595 110v50h-505v-50"/><text x="200" y="182" class="s">repeat with the caller's table entry until the CFI says "no return address"</text>
+</svg><figcaption>Table-driven unwinding needs no frame pointer, and it works at <em>any</em> instruction, including in the middle of a prologue.</figcaption></figure>
+<p>For each frame, the unwinder looks up the current <code>pc</code> in the tables, computes the CFA from the registers, reads the return address, sets <code>pc</code> to it and <code>rsp</code> to the CFA, and repeats. CFI also records where callee-saved registers were stored, so they can be restored frame by frame. That is how gdb can show the <em>values</em> of variables in outer frames. The same tables drive C++ exception unwinding, glibc's <code>backtrace()</code>, libunwind and <code>perf --call-graph dwarf</code>.</p>
+<p>With the tables, gdb showed the complete chain even in the -O2 build:</p>
+```text
+#0  walk () at unwind.c:10
+#1  0x000055555555531c in level3 (x=x@entry=4) at unwind.c:25
+#2  0x000055555555533f in level2 (x=x@entry=2) at unwind.c:26
+#3  0x0000555555555360 in level1 (x=x@entry=1) at unwind.c:27
+#4  0x0000555555555112 in main () at unwind.c:29
+```
+<p><code>x=x@entry=4</code> means gdb is showing the argument's value at function entry. The register that held it may since have been reused, but gdb worked out the entry value from the caller.</p>
+
+<h2>The frame that isn't there: tail calls</h2>
+<p>glibc's list from the -O2 build has no level3. Here is why:</p>
+```text
+00000000000012e0 <level3>:
+    ...
+    1313:	add    $0x28,%rsp
+    1317:	jmp    1210 <walk>
+```
+<p>Calling <code>walk()</code> is the last thing level3 does, so the compiler releases level3's frame and <em>jumps</em> to walk instead of calling it (the pattern is explained in <a href="reading-compiler-output-arm-x86.html">reading compiler output</a>). When walk runs, level3's frame and return address no longer exist. walk will return directly to level2. No stack-based unwinder can find level3, because there is nothing to find.</p>
+<p>gdb still printed level3. That's because its DWARF debug info contains <strong>call-site</strong> records: level2 calls level3 at this address, and level3 jumps to walk here. gdb can infer that the only way to reach walk from that return address into level2 is through level3, and it inserts the frame. It marks it as a <em>tail call frame</em> in <code>info frame</code>. Without full debug info, or when the inference is ambiguous, tail-called functions simply disappear from backtraces. When an optimised backtrace seems to skip a function, a tail call is the usual explanation.</p>
+
+<h2>On a Cortex-M</h2>
+<p>Arm calls work differently: <code>bl</code> puts the return address in the <strong>link register</strong> <code>lr</code>, not on the stack. A leaf function (one that calls nothing) never saves <code>lr</code> at all. A non-leaf function pushes it with the registers it must preserve (<code>push {r4, r5, lr}</code>), at an offset that depends on that list. When optimising, GCC for Cortex-M omits frame pointers, and when it does keep one (<code>r7</code> in Thumb code), it doesn't form a standard chain that tools agree on. So on microcontrollers you have these options:</p>
+<ul>
+<li><strong>In a fault handler</strong>, the hardware has already pushed r0–r3, r12, lr, pc and xPSR. The stacked <code>pc</code> is the faulting instruction and the stacked <code>lr</code> is usually in its caller. That alone often names the bug (see <a href="bare-metal-interrupts-systick-exceptions.html">exceptions and the stacked frame</a>).</li>
+<li><strong>Arm unwind tables</strong> (<code>.ARM.exidx</code>/<code>.ARM.extab</code>, emitted with <code>-funwind-tables</code>) work like <code>.eh_frame</code>. Libraries such as CmBacktrace use them on the device, at the cost of some flash.</li>
+<li><strong>Heuristic stack scanning</strong>: dump the stack and keep every word that is odd (the Thumb bit) and inside <code>.text</code>. It gives false positives (stale return addresses from earlier calls) but is cheap and usually good enough.</li>
+<li><strong>Save, then decode on the host.</strong> Most production crash handlers store the stacked registers and a chunk of raw stack into a <a href="gcc-attributes-linker-sections.html"><code>.noinit</code></a> RAM area or flash. Decoding happens later on a PC with <code>addr2line -e firmware.elf 0x...</code> or gdb, using the exact ELF of that build.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A backtrace is the list of return addresses on the stack. With frame pointers they form a linked list you can walk in a few lines. Without them a naive walk goes wrong immediately, so real unwinders use the compiler's CFI tables (<code>.eh_frame</code>), which describe every frame at every instruction. Tail calls genuinely delete frames. On Cortex-M, start from the hardware-stacked PC and LR and decode on the host.</p></div>

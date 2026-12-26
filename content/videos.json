@@ -1431,6 +1431,299 @@
           ]
         }
       ]
+    },
+    {
+      "id": "boot-asm-c-hands-on",
+      "title": "Bootloaders, assembly and C, hands-on",
+      "description": "Five narrated walkthroughs with real output: what the optimizer does to your C, GCC attributes and linker sections, how a debugger walks the stack, atomics at the instruction level, and writing a Cortex-M bootloader.",
+      "videos": [
+        {
+          "slug": "what-the-optimizer-does-to-your-c",
+          "title": "What the optimizer does to your C",
+          "description": "The same Cortex-M3 firmware benchmark built at -O0, -O1, -O2, -O3, -Os, -Oz and with LTO: what -O0 really compiles to, three tricks every optimised build uses, real code sizes and timings, and the benchmark that measured 0 µs because GCC moved a pure function out of the timed region.",
+          "file": "assets/videos/what-the-optimizer-does-to-your-c.mp4",
+          "poster": "assets/videos/what-the-optimizer-does-to-your-c.jpg",
+          "seconds": 355,
+          "date": "2026-12-27",
+          "topic": "c",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              47,
+              "-O0 vs -O2"
+            ],
+            [
+              86,
+              "Compiler tricks"
+            ],
+            [
+              129,
+              "Code size"
+            ],
+            [
+              165,
+              "Speed"
+            ],
+            [
+              212,
+              "The benchmark trap"
+            ],
+            [
+              264,
+              "Choosing"
+            ],
+            [
+              310,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "-O0 keeps every variable on the stack: sum() was 31 instructions, 12 at -O2.",
+            "Division by 10 becomes a multiply by 0xCCCCCCCD and a shift.",
+            "Switches become value tables or TBB jump tables; final calls become branches.",
+            "Code size ranged from 1288 bytes (-Os + LTO) to 2580 (-O3).",
+            "-O0 was 2.5-4x slower; -Os sorted faster than -O2.",
+            "GCC proved crc32() pure and called it before both timer reads: 0 µs."
+          ],
+          "related": [
+            "compiler-optimization-levels-embedded",
+            "reading-compiler-output-arm-x86",
+            "c-undefined-behavior-embedded",
+            "c-volatile-memory-mapped-io"
+          ]
+        },
+        {
+          "slug": "gcc-attributes-and-linker-sections",
+          "title": "GCC attributes and linker sections",
+          "description": "Six attributes every firmware developer uses, shown working on a Cortex-M3: a version string pinned at 0x200, a function that runs from RAM, a counter that survives two real resets in a NOLOAD section, weak default hooks, 32-byte aligned DMA buffers, and packed structures with their cost on Cortex-M0.",
+          "file": "assets/videos/gcc-attributes-and-linker-sections.mp4",
+          "poster": "assets/videos/gcc-attributes-and-linker-sections.jpg",
+          "seconds": 315,
+          "date": "2026-12-27",
+          "topic": "c",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              29,
+              "Sections"
+            ],
+            [
+              68,
+              "Fixed addresses"
+            ],
+            [
+              103,
+              "Code in RAM"
+            ],
+            [
+              156,
+              ".noinit"
+            ],
+            [
+              199,
+              "Weak symbols"
+            ],
+            [
+              226,
+              "aligned and packed"
+            ],
+            [
+              275,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "section() puts code or data in a named section; the linker script places it.",
+            "used + KEEP() stop unreferenced data being deleted.",
+            "A .ramfunc section inside .data is copied to RAM by the normal startup loop.",
+            "A NOLOAD .noinit section kept a boot counter across two system resets.",
+            "A strong definition silently replaces a weak one; a typo silently doesn't.",
+            "Packed: 12 bytes became 7; reading a field took 1 instruction on M3, 10 on M0."
+          ],
+          "related": [
+            "gcc-attributes-linker-sections",
+            "linker-scripts-memory-layout",
+            "cortex-m-reset-to-main",
+            "c-struct-padding-alignment-endianness"
+          ]
+        },
+        {
+          "slug": "how-a-debugger-walks-the-stack",
+          "title": "How a debugger walks the stack",
+          "description": "Where a backtrace comes from: return addresses on the stack, the frame-pointer chain and a few lines of C that walk it, why that walk fails on optimised code, the .eh_frame unwind tables gdb really uses, tail calls that delete frames, and what to do on a Cortex-M.",
+          "file": "assets/videos/how-a-debugger-walks-the-stack.mp4",
+          "poster": "assets/videos/how-a-debugger-walks-the-stack.jpg",
+          "seconds": 305,
+          "date": "2026-12-27",
+          "topic": "asm",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              31,
+              "call and ret"
+            ],
+            [
+              62,
+              "Frame pointers"
+            ],
+            [
+              95,
+              "-fomit-frame-pointer"
+            ],
+            [
+              137,
+              "Call frame information"
+            ],
+            [
+              179,
+              "Tail calls"
+            ],
+            [
+              217,
+              "Unwinding on Arm"
+            ],
+            [
+              262,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Every call leaves a return address; together they are the backtrace.",
+            "With frame pointers, frames form a linked list through the stack.",
+            "Without them, the manual walk lost level1 and main after one frame.",
+            "CFI rules in .eh_frame give the frame layout at every instruction.",
+            "A tail call (jmp walk) removed level3's frame; gdb rebuilt it from debug info.",
+            "On Cortex-M, start from the stacked PC and LR and decode with addr2line."
+          ],
+          "related": [
+            "stack-frames-unwinding-backtraces",
+            "calling-conventions-aarch64-x86-64",
+            "reading-compiler-output-arm-x86",
+            "bare-metal-interrupts-systick-exceptions"
+          ]
+        },
+        {
+          "slug": "atomics-at-the-instruction-level",
+          "title": "Atomics at the instruction level",
+          "description": "Why counter++ loses updates when an interrupt hits it, measured on a Cortex-M3: 50 and 401 increments lost. Then LDREX and STREX, the exclusive monitor and the retry loop that lost none, what C11 atomics compile to on Cortex-M3, Cortex-M0 and x86-64, and rules for shared counters.",
+          "file": "assets/videos/atomics-at-the-instruction-level.mp4",
+          "poster": "assets/videos/atomics-at-the-instruction-level.jpg",
+          "seconds": 317,
+          "date": "2026-12-27",
+          "topic": "asm",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              28,
+              "The race"
+            ],
+            [
+              63,
+              "Exclusive access"
+            ],
+            [
+              107,
+              "Measured"
+            ],
+            [
+              152,
+              "Cortex-M0"
+            ],
+            [
+              193,
+              "x86-64"
+            ],
+            [
+              240,
+              "Rules"
+            ],
+            [
+              282,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "counter++ is a load, an add and a store: an ISR in between loses an update.",
+            "A plain increment lost 50 of 200 and 401 of 1606 ISR increments.",
+            "STREX stores only if the exclusive monitor is still set; exceptions clear it.",
+            "The LDREX/STREX loop lost nothing, retrying 123 and 1006 times.",
+            "Cortex-M0 has no exclusives: the atomic didn't link; mask interrupts instead.",
+            "x86-64 uses one lock-prefixed instruction; relaxed compiled the same."
+          ],
+          "related": [
+            "atomics-ldrex-strex-lock",
+            "memory-ordering-barriers-atomics",
+            "c-volatile-memory-mapped-io",
+            "lock-free-spsc-ring-buffer"
+          ]
+        },
+        {
+          "slug": "writing-a-bootloader-verify-then-jump",
+          "title": "Writing a bootloader: verify, then jump",
+          "description": "A real Cortex-M3 bootloader: the flash layout, an image header with a CRC, the checks in order, the exact steps of the jump, what happens when VTOR is forgotten, and an attacker's image that passed the CRC check and failed both ECDSA and Ed25519 signature checks.",
+          "file": "assets/videos/writing-a-bootloader-verify-then-jump.mp4",
+          "poster": "assets/videos/writing-a-bootloader-verify-then-jump.jpg",
+          "seconds": 303,
+          "date": "2026-12-27",
+          "topic": "boot",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              34,
+              "Layout"
+            ],
+            [
+              79,
+              "Verify"
+            ],
+            [
+              118,
+              "Jump"
+            ],
+            [
+              159,
+              "Forgetting VTOR"
+            ],
+            [
+              203,
+              "Signing"
+            ],
+            [
+              264,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The bootloader owns 0x0000; a 256-byte header and the app follow at 0x4000.",
+            "Check the magic, then the size range, then the CRC; on failure stay put.",
+            "Jump: disable IRQs, stop SysTick, set VTOR, load MSP, branch to reset.",
+            "Without VTOR, the app's first SysTick ran the bootloader's handler.",
+            "An edited image with a recomputed CRC booted: a CRC is not security.",
+            "ECDSA P-256 and Ed25519 signatures both rejected the tampered image."
+          ],
+          "related": [
+            "cortex-m-bootloader-verify-jump",
+            "firmware-image-signing-verification",
+            "firmware-image-formats-elf-bin-hex",
+            "secure-boot-chain-of-trust"
+          ]
+        }
+      ]
     }
   ]
 }

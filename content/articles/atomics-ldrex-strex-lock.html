@@ -1,0 +1,193 @@
+<!--meta
+title: Atomics at the Instruction Level: LDREX/STREX and lock
+description: Why counter++ loses updates when an interrupt hits it, measured on a Cortex-M3. How LDREX/STREX fix it with a retry loop, what C11 atomics compile to on Cortex-M3, Cortex-M0 and x86-64, and when you don't need an atomic at all.
+topic: asm
+date: 2026-12-27
+read: 12 min read
+order: 70
+lede: One line of C, counter++, is three instructions on a microcontroller. If an interrupt lands between them and touches the same variable, an update vanishes without any error. We count the lost updates on a real Cortex-M3 program, then look at the instructions that make a read-modify-write truly indivisible.
+-->
+<h2>counter++ is three instructions</h2>
+<p>We compiled a few one-line functions with <code>arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -O2</code>:</p>
+```c
+#include <stdatomic.h>
+#include <stdbool.h>
+atomic_uint counter;
+unsigned plain;
+
+void plain_inc(void) { plain++; }                                     /* not atomic */
+void atomic_inc(void) { atomic_fetch_add(&counter, 1); }             /* seq_cst */
+void relaxed_inc(void) { atomic_fetch_add_explicit(&counter, 1, memory_order_relaxed); }
+bool cas(unsigned expected, unsigned desired)
+{
+    return atomic_compare_exchange_strong(&counter, &expected, desired);
+}
+```
+<p>Here is the plain increment:</p>
+```text
+00000000 <plain_inc>:
+   0:	ldr	r2, [pc, #8]	; address of plain
+   2:	ldr	r3, [r2, #0]	; load
+   4:	adds	r3, #1      	; add
+   6:	str	r3, [r2, #0]	; store
+   8:	bx	lr
+```
+<p>Arm is a load/store architecture: arithmetic only works on registers. Any change to memory is a load, an operation, and a store. Between any two of those instructions, an interrupt can arrive.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 240" role="img" aria-label="Timeline of a lost update: main loads 41, an interrupt sets counter to 42, main stores its stale 41 plus 1, which is 42, so one increment is lost">
+<text class="h" x="20" y="30">main</text><text class="h" x="20" y="130">ISR</text><text class="h" x="20" y="210">counter</text>
+<rect class="b" x="90" y="14" width="110" height="30"/><text x="145" y="34" text-anchor="middle" class="m s">ldr r3 ← 41</text>
+<rect class="wn" x="220" y="110" width="200" height="30"/><text x="320" y="130" text-anchor="middle" class="m s">counter++ : 41 → 42</text>
+<rect class="b" x="440" y="14" width="100" height="30"/><text x="490" y="34" text-anchor="middle" class="m s">adds → 42</text>
+<rect class="wn" x="550" y="14" width="110" height="30"/><text x="605" y="34" text-anchor="middle" class="m s">str 42</text>
+<path class="ln dash" d="M200 29h20v81M420 125h20v-81"/>
+<text class="m s" x="100" y="210">41</text><text class="m s" x="330" y="210">42</text><text class="m tc h" x="600" y="210">42</text>
+<path class="ln" d="M90 190h570"/>
+<text class="s" x="440" y="236">two increments, counter went up by one</text>
+</svg><figcaption>A lost update. The ISR's write lands between main's load and store, and main overwrites it with a value computed from the stale copy.</figcaption></figure>
+<p><code>volatile</code> does not help. It makes the compiler perform the load and the store every time (see <a href="c-volatile-memory-mapped-io.html">volatile</a>), but they're still two separate accesses with a gap between them.</p>
+
+<h2>Measuring it</h2>
+<p>To see how often it happens, the test program on the Cortex-M3 (QEMU <code>mps2-an385</code>) increments a counter a million times in <code>main</code>, while the board's Timer0 interrupt increments the same counter every 998 timer ticks. Afterwards the expected value is exactly one million plus the number of interrupts.</p>
+```c
+void IRQ8_Handler(void)                                       /* Timer0 */
+{
+    T0_INTCLEAR = 1;
+    isr_n++;
+    counter++;                     /* an ISR can't be interrupted by main, so a plain ++ is safe here */
+}
+
+static void run(const char *name)
+{
+    counter = 0; isr_n = 0; retries = 0;
+    T0_RELOAD = 997; T0_CTRL = 1 | 8;
+    for (uint32_t i = 0; i < N; i++) {
+        if (use_atomic) atomic_add1(&counter);
+        else counter++;                                       /* LDR, ADDS, STR: three instructions */
+    }
+    T0_CTRL = 0;
+    /* ... print counter, N + isr_n, and the difference ... */
+}
+```
+<p>We ran it at two emulated CPU speeds (QEMU's <code>-icount shift=0</code> and <code>shift=3</code>). That changes how many instructions run between interrupts, and so how many interrupts the loop sees:</p>
+```text
+== icount shift=0
+plain counter++  : counter 1000150, expected 1000200 (main 1000000 + ISR 200), lost 50
+LDREX/STREX loop : counter 1000250, expected 1000250 (main 1000000 + ISR 250), lost 0, STREX retries 123
+== icount shift=3
+plain counter++  : counter 1001205, expected 1001606 (main 1000000 + ISR 1606), lost 401
+LDREX/STREX loop : counter 1002010, expected 1002010 (main 1000000 + ISR 2010), lost 0, STREX retries 1006
+```
+<p>With a plain increment, a quarter of the interrupt's increments disappeared in both runs: 50 of 200, and 401 of 1606. Nothing crashed, nothing warned. The count was simply wrong. In a real system, this is a byte counter that drifts, a reference count that frees an object too early, or a flag that occasionally doesn't get set. Exact numbers depend on timing, and QEMU isn't cycle-accurate, but the mechanism is identical on silicon.</p>
+
+<h2>LDREX and STREX</h2>
+<p>ARMv7-M (Cortex-M3, M4, M7) and ARMv8-M Mainline (M33, M55) have <strong>exclusive access</strong> instructions:</p>
+<ul>
+<li><code>LDREX Rt, [Rn]</code> loads a word and sets the core's <strong>exclusive monitor</strong>, a flag that says "I'm in the middle of an exclusive update of this address".</li>
+<li><code>STREX Rd, Rt, [Rn]</code> stores only if the monitor is still set. It writes 0 to <code>Rd</code> on success, or 1 if the store was <em>not</em> done. Either way it clears the monitor.</li>
+<li>The monitor is cleared by any exception entry or return (on M-profile cores), by <code>CLREX</code>, and on multi-core systems by another core writing that location.</li>
+</ul>
+<p>So an update becomes a loop: load-exclusive, modify, try to store-exclusive, and if that failed, start again with a fresh value. If an interrupt ran in between, it may have changed the value, and the store is refused. Here is the loop our test used, written with inline assembly so it can count the retries:</p>
+```c
+static inline void atomic_add1(volatile uint32_t *p)        /* LDREX/STREX, counting failed STREXes */
+{
+    uint32_t v, fail;
+    do {
+        __asm__ volatile("ldrex %0, [%1]" : "=r"(v) : "r"(p) : "memory");
+        v++;
+        __asm__ volatile("strex %0, %2, [%1]" : "=&r"(fail) : "r"(p), "r"(v) : "memory");
+        if (fail) retries++;
+    } while (fail);
+}
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="LDREX/STREX retry loop: if an interrupt clears the monitor between LDREX and STREX, STREX fails and the loop reloads the new value">
+<rect class="cu" x="30" y="40" width="150" height="56"/><text x="105" y="64" text-anchor="middle" class="h">LDREX</text><text x="105" y="84" text-anchor="middle" class="s">load 41, monitor set</text>
+<rect class="wn" x="210" y="130" width="170" height="56"/><text x="295" y="154" text-anchor="middle" class="h">interrupt: 41 → 42</text><text x="295" y="174" text-anchor="middle" class="s">exception clears monitor</text>
+<rect class="b" x="210" y="40" width="170" height="56"/><text x="295" y="64" text-anchor="middle" class="h">STREX 42</text><text x="295" y="84" text-anchor="middle" class="s">monitor clear: FAIL (1)</text>
+<rect class="cu" x="410" y="40" width="110" height="56"/><text x="465" y="64" text-anchor="middle" class="h">LDREX</text><text x="465" y="84" text-anchor="middle" class="s">load 42</text>
+<rect class="sg" x="540" y="40" width="120" height="56"/><text x="600" y="64" text-anchor="middle" class="h">STREX 43</text><text x="600" y="84" text-anchor="middle" class="s">success (0)</text>
+<path class="ln" d="M180 68h30M380 68h30M520 68h20"/><path class="ln dash" d="M180 90l30 40M295 130v-34"/>
+<text class="s" x="30" y="216">Nothing is lost: the failed attempt is retried with the value the interrupt left behind.</text>
+</svg><figcaption>STREX fails instead of overwriting. Counter ends at 43, which is correct.</figcaption></figure>
+<p>With this loop both runs were exact. The cost is the retries: 123 and 1006, a few cycles each, against a million increments. Keep the code between LDREX and STREX short, a few instructions, with no function calls and no other memory accesses, both to keep retries rare and because the architecture doesn't guarantee the monitor survives longer sequences.</p>
+
+<h2>What C11 atomics compile to</h2>
+<p>You don't normally write this loop yourself. <code>&lt;stdatomic.h&gt;</code> generates it:</p>
+```text
+00000010 <atomic_inc>:                     00000030 <relaxed_inc>:
+  10:	dmb	ish                          30:	ldr	r3, [pc, #16]
+  14:	ldr	r3, [pc, #20]                32:	ldrex	r1, [r3]
+  16:	ldrex	r1, [r3]                     36:	adds	r1, #1
+  1a:	adds	r1, #1                       38:	strex	r2, r1, [r3]
+  1c:	strex	r2, r1, [r3]                 3c:	cmp	r2, #0
+  20:	cmp	r2, #0                       3e:	bne.n	32
+  22:	bne.n	16                           40:	bx	lr
+  24:	dmb	ish
+  28:	bx	lr
+```
+<p>The difference between the two is the <strong>memory order</strong>. The default, sequentially consistent <code>atomic_fetch_add</code> puts a <code>DMB</code> barrier on each side, so that other memory accesses can't be reordered across the atomic. That's what you want when the counter guards or publishes other data. <code>memory_order_relaxed</code> drops the barriers: still atomic, with no ordering promise, and fine for a pure statistics counter. Ordering is covered in depth in <a href="memory-ordering-barriers-atomics.html">memory ordering, barriers and atomics</a>. On a single-core Cortex-M the barriers are cheap, but they're not free.</p>
+<p>Compare-and-swap is the general building block for lock-free code:</p>
+```text
+00000048 <cas>:
+  48:	dmb	ish
+  4c:	ldr	r3, [pc, #28]
+  4e:	ldrex	r2, [r3]          ; current value
+  52:	cmp	r2, r0            ; equal to expected?
+  54:	bne.n	60              ; no: give up, report failure
+  56:	strex	ip, r1, [r3]      ; yes: try to store desired
+  5a:	cmp.w	ip, #0
+  5e:	bne.n	4e              ; monitor lost: retry
+  60:	dmb	ish
+  64:	ite	eq
+  66:	moveq	r0, #1
+  68:	movne	r0, #0
+  6a:	bx	lr
+```
+
+<h2>Cortex-M0 has no exclusives</h2>
+<p>ARMv6-M (Cortex-M0, M0+, M1) has no LDREX/STREX. Compiled for <code>-mcpu=cortex-m0</code>, the same source calls a helper function instead, and a bare-metal build has no such helper:</p>
+```text
+m0.c:(.text.startup+0x8): undefined reference to `__atomic_fetch_add_4'
+collect2: error: ld returned 1 exit status
+```
+<p>On a single-core M0, the standard answer is a short critical section with interrupts masked:</p>
+```c
+static inline void counter_add1(volatile uint32_t *p)
+{
+    uint32_t primask;
+    __asm__ volatile("mrs %0, primask" : "=r"(primask));   /* remember the current state */
+    __asm__ volatile("cpsid i" ::: "memory");              /* mask interrupts */
+    (*p)++;
+    __asm__ volatile("msr primask, %0" :: "r"(primask) : "memory");   /* restore, don't just enable */
+}
+```
+<p>Restoring the saved PRIMASK instead of executing <code>cpsie i</code> matters when the caller already had interrupts disabled: blindly re-enabling them would break the caller's own critical section. You could also implement <code>__atomic_fetch_add_4</code> and friends yourself this way, which makes <code>&lt;stdatomic.h&gt;</code> work on M0. (Masking interrupts also works on M3/M4 and is what many RTOS ports do. It just adds interrupt latency, and LDREX/STREX doesn't.)</p>
+
+<h2>x86-64: the lock prefix</h2>
+```text
+0000000000000000 <plain_inc>:
+   4:	addl   $0x1,0x0(%rip)        # plain
+0000000000000010 <atomic_inc>:
+  14:	lock addl $0x1,0x0(%rip)     # counter
+0000000000000020 <relaxed_inc>:
+  24:	lock addl $0x1,0x0(%rip)     # counter
+0000000000000030 <cas>:
+  34:	mov    %edi,%eax
+  36:	lock cmpxchg %esi,0x0(%rip)  # counter
+  3e:	sete   %al
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="Comparison of atomic increment: Cortex-M3 uses an LDREX/STREX loop with barriers, Cortex-M0 needs interrupt masking, x86-64 uses one lock-prefixed instruction">
+<rect class="cu" x="20" y="30" width="200" height="110"/><text x="120" y="56" text-anchor="middle" class="h">Cortex-M3/M4/M7</text><text x="120" y="80" text-anchor="middle" class="s">LDREX … STREX loop</text><text x="120" y="100" text-anchor="middle" class="s">+ DMB for seq_cst</text><text x="120" y="122" text-anchor="middle" class="s">retries instead of blocking</text>
+<rect class="wn" x="240" y="30" width="200" height="110"/><text x="340" y="56" text-anchor="middle" class="h">Cortex-M0/M0+</text><text x="340" y="80" text-anchor="middle" class="s">no exclusives</text><text x="340" y="100" text-anchor="middle" class="s">mask IRQs (PRIMASK)</text><text x="340" y="122" text-anchor="middle" class="s">or a library helper</text>
+<rect class="sg" x="460" y="30" width="200" height="110"/><text x="560" y="56" text-anchor="middle" class="h">x86-64</text><text x="560" y="80" text-anchor="middle" class="s">one lock-prefixed</text><text x="560" y="100" text-anchor="middle" class="s">instruction, no loop</text><text x="560" y="122" text-anchor="middle" class="s">relaxed = same code</text>
+</svg><figcaption>Three ways to make the same C11 operation indivisible.</figcaption></figure>
+<p>Two things are different from Arm. First, x86 can add directly to memory, so even the plain increment is a single instruction. That makes it safe against an <em>interrupt</em> on the same core (an interrupt arrives between instructions, never inside one), but <strong>not</strong> against another core. Internally the instruction still reads, then writes, and another core can write in between. The <code>lock</code> prefix makes the core hold the cache line exclusively for the whole read-modify-write (see <a href="cache-coherence-mesi.html">cache coherence</a>), so it's atomic system-wide, with no retry loop. Second, the relaxed increment compiled to exactly the same <code>lock addl</code>. x86 has no cheaper atomic add, and a locked instruction is already a full barrier. On Arm, relaxed really is cheaper.</p>
+
+<h2>When you don't need an atomic</h2>
+<ul>
+<li><strong>Single writer, aligned word.</strong> If only the ISR writes a 32-bit, naturally aligned variable, and main only reads it, each read sees either the old or the new value, never a mix. Make it <code>volatile</code> (or a relaxed atomic load) so the compiler re-reads it.</li>
+<li><strong>Inside an ISR on a single core</strong> (as in our test), main can't run in the middle of the handler. That's why the ISR's plain <code>counter++</code> was safe. A higher-priority ISR touching the same variable is another matter.</li>
+<li><strong>Two values that must change together</strong> (a pointer and a length, a 64-bit timestamp on a 32-bit core) need a critical section, a lock, or a design like a <a href="lock-free-spsc-ring-buffer.html">single-producer ring buffer</a>. An atomic on each half is not enough.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>counter++ is load, add, store. An interrupt between them lost 50 and 401 updates in our runs. LDREX/STREX detect the interruption and retry, and lost none. C11 atomics generate that loop (plus DMBs unless relaxed) on Cortex-M3, need interrupt masking on Cortex-M0, and become a single <code>lock</code> instruction on x86. volatile is not atomic.</p></div>

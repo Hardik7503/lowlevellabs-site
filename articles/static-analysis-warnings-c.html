@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compiler Warnings and Static Analysis for C: What Catches What | LowLevel Labs</title>
+<meta name="description" content="Twelve classic C bugs in one file, run through GCC -Wall -Wextra, GCC -fanalyzer, Clang, the Clang static analyzer, cppcheck and clang-tidy. The real messages, a detection matrix, the one bug no tool caught, and a practical setup for firmware projects.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/static-analysis-warnings-c.html">
+<meta property="og:title" content="Compiler Warnings and Static Analysis for C: What Catches What"><meta property="og:description" content="Twelve classic C bugs in one file, run through GCC -Wall -Wextra, GCC -fanalyzer, Clang, the Clang static analyzer, cppcheck and clang-tidy. The real messages, a detection matrix, the one bug no tool caught, and a practical setup for firmware projects.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/static-analysis-warnings-c.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/static-analysis-warnings-c.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/static-analysis-warnings-c.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Compiler Warnings and Static Analysis for C: What Catches What", "description": "Twelve classic C bugs in one file, run through GCC -Wall -Wextra, GCC -fanalyzer, Clang, the Clang static analyzer, cppcheck and clang-tidy. The real messages, a detection matrix, the one bug no tool caught, and a practical setup for firmware projects.", "datePublished": "2026-12-27", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/c.html">C for embedded</a></div>
+<h1>Compiler Warnings and Static Analysis for C: What Catches What</h1>
+<p class="lede">Every C programmer has shipped a bug a tool would have flagged in a second. But which tool? We wrote twelve classic mistakes into one file and ran six common analysers over it. No single tool caught everything, the cheapest one caught the most, and one bug got past all of them.</p>
+<div class="byline"><span>12 min read</span><span>27 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/static-analysis-warnings-c.png" width="1600" height="840" alt="Cover diagram: Compiler Warnings and Static Analysis for C: What Catches What" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-twelve-bugs">The twelve bugs</a></li><li><a href="#the-tools">The tools</a></li><li><a href="#what-each-tool-said">What each tool said</a></li><li><a href="#the-matrix">The matrix</a></li><li><a href="#a-setup-for-firmware-projects">A setup for firmware projects</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-twelve-bugs">The twelve bugs</h2>
+<p>Each function contains one bug that turns up again and again in real firmware:</p>
+<pre><code class="language-c">int b1_uninit(int ready)                      /* B1: maybe-uninitialised variable */
+{
+    int value;
+    if (ready) value = read_sensor();
+    return value;
+}
+
+void b2_overflow(void)                        /* B2: off-by-one array write */
+{
+    int buf[N];                               /* N is 8 */
+    for (int i = 0; i &lt;= N; i++) buf[i] = i;
+    printf("%d\n", buf[0]);
+}
+
+int b3_signedness(int len)                    /* B3: signed/unsigned comparison */
+{
+    unsigned limit = 100;
+    return len &lt; limit;
+}
+
+uint32_t b4_shift(void)                       /* B4: shift by the width of the type */
+{
+    int bit = 32;
+    return 1u &lt;&lt; bit;
+}
+
+int b5_fallthrough(int cmd)                   /* B5: missing break */
+{
+    int r = 0;
+    switch (cmd) {
+    case 0: r = 10;
+    case 1: r += 1; break;
+    default: r = -1;
+    }
+    return r;
+}
+
+int b6_use_after_free(void)                   /* B6: use after free */
+{
+    int *p = malloc(sizeof *p);
+    if (!p) return -1;
+    *p = 42;
+    free(p);
+    return *p;
+}
+
+void b7_null(void)                            /* B7: malloc result not checked */
+{
+    char *s = malloc(16);
+    strcpy(s, "hello");
+    puts(s);
+    free(s);
+}
+
+void b8_sizeof_ptr(char *buf)                 /* B8: sizeof a pointer, not the buffer */
+{
+    memset(buf, 0, sizeof(buf));
+}
+
+void b9_format(uint32_t ticks)                /* B9: wrong printf format */
+{
+    printf("ticks: %s\n", ticks);
+}
+
+int b10_assign(int x)                         /* B10: assignment in a condition */
+{
+    if (x = 5) return 1;
+    return 0;
+}
+
+int b11_noreturn(int x)                       /* B11: missing return on one path */
+{
+    if (x &gt; 0) return x;
+}
+
+void b12_leak(int fail)                       /* B12: memory leak on an error path */
+{
+    char *p = malloc(64);
+    if (!p) return;
+    if (fail) return;
+    free(p);
+}</code></pre>
+<p>Several of these are <a href="c-undefined-behavior-embedded.html">undefined behaviour</a> (B1, B2, B4, B6, B7, B9, B11), so the program may appear to work in testing and fail later, or only at a different optimisation level.</p>
+
+<h2 id="the-tools">The tools</h2>
+<p>We used GCC 13.3, Clang 18.1, cppcheck 2.13 and clang-tidy 18.1 on Ubuntu 24.04, with these commands:</p>
+<pre><code class="language-text">$ gcc -Wall -Wextra -O2 -c buggy.c
+$ gcc -O2 -fanalyzer -c buggy.c
+$ clang -Wall -Wextra -c buggy.c
+$ clang --analyze buggy.c
+$ cppcheck --enable=warning,portability buggy.c
+$ clang-tidy -checks='-*,bugprone-*,clang-analyzer-*' buggy.c --</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Two kinds of tool: compiler warnings look at one statement or function quickly; path-sensitive analysers simulate paths through the code and track state like allocated or freed memory">
+<rect class="cu" x="20" y="30" width="310" height="150"/><text x="175" y="56" text-anchor="middle" class="h">Compiler warnings</text>
+<text x="175" y="82" text-anchor="middle" class="s">gcc / clang -Wall -Wextra</text><text x="175" y="104" text-anchor="middle" class="s">pattern checks on each statement,</text><text x="175" y="122" text-anchor="middle" class="s">plus what the optimiser learns</text><text x="175" y="150" text-anchor="middle" class="s">free, instant, on every build</text>
+<rect class="sg" x="350" y="30" width="310" height="150"/><text x="505" y="56" text-anchor="middle" class="h">Path-sensitive analysers</text>
+<text x="505" y="82" text-anchor="middle" class="s">-fanalyzer, clang --analyze,</text><text x="505" y="100" text-anchor="middle" class="s">cppcheck, clang-tidy's analyzer checks</text><text x="505" y="122" text-anchor="middle" class="s">follow each path, track "allocated",</text><text x="505" y="140" text-anchor="middle" class="s">"freed", "uninitialised", "value = 32"</text><text x="505" y="164" text-anchor="middle" class="s">slower, finds cross-statement bugs</text>
+</svg><figcaption>Two different approaches. They overlap, but each finds bugs the other can't.</figcaption></figure>
+
+<h2 id="what-each-tool-said">What each tool said</h2>
+<p>GCC with <code>-Wall -Wextra -O2</code> (file name removed for width):</p>
+<pre><code class="language-text">27:16: warning: comparison of integer expressions of different signedness: 'int' and 'unsigned int' [-Wsign-compare]
+66:26: warning: argument to 'sizeof' in 'memset' call is the same expression as the destination; did you mean to provide an explicit length? [-Wsizeof-pointer-memaccess]
+71:21: warning: format '%s' expects argument of type 'char *', but argument 2 has type 'uint32_t' {aka 'unsigned int'} [-Wformat=]
+76:9: warning: suggest parentheses around assignment used as truth value [-Wparentheses]
+40:15: warning: this statement may fall through [-Wimplicit-fallthrough=]
+83:1: warning: control reaches end of non-void function [-Wreturn-type]
+53:12: warning: pointer 'p' used after 'free' [-Wuse-after-free]
+20:41: warning: iteration 8 invokes undefined behavior [-Waggressive-loop-optimizations]
+14:12: warning: 'value' may be used uninitialized [-Wmaybe-uninitialized]</code></pre>
+<p>Nine of twelve, from the compiler you're already running. Two of them, B1 and B2, depend on the optimiser's analysis, which is why <code>-O2</code> matters. We checked: the same command at <code>-O0</code> printed only seven warnings, without B1 and B2. Build with warnings at the optimisation level you ship.</p>
+<p>GCC's own analyser (<code>-fanalyzer</code>) added three path-based findings, including the only GCC report of the leak:</p>
+<pre><code class="language-text">14:12: warning: use of uninitialized value 'value' [CWE-457] [-Wanalyzer-use-of-uninitialized-value]
+53:12: warning: use after 'free' of 'p' [CWE-416] [-Wanalyzer-use-after-free]
+89:8: warning: leak of 'p' [CWE-401] [-Wanalyzer-malloc-leak]</code></pre>
+<p>The Clang static analyzer found the shift that neither compiler warned about, because it tracked that <code>bit</code> holds 32:</p>
+<pre><code class="language-text">14:5: warning: Undefined or garbage value returned to caller [core.uninitialized.UndefReturn]
+33:15: warning: Left shift by '32' overflows the capacity of 'unsigned int' [core.BitwiseShift]
+53:12: warning: Use of memory after it is freed [unix.Malloc]
+76:9: warning: Although the value stored to 'x' is used in the enclosing expression, the value is never actually read from 'x' [deadcode.DeadStores]
+89:15: warning: Potential leak of memory pointed to by 'p' [unix.Malloc]</code></pre>
+<p>(The dead-store report on line 76 is a side effect of B10, not a direct catch: it noticed the assignment's value is never read, not that <code>=</code> should have been <code>==</code>.)</p>
+<p>cppcheck caught eight, more than any other tool except GCC's warnings, and was the only analyser that found the off-by-one write by itself:</p>
+<pre><code class="language-text">20:37: error: Array 'buf[8]' accessed at index 8, which is out of bounds. [arrayIndexOutOfBounds]
+82:0: error: Found an exit path from function with non-void return type that has missing return statement [missingReturn]
+71:5: warning: %s in format string (no. 1) requires 'char *' but the argument type is 'unsigned int'. [invalidPrintfArgType_s]
+53:5: error: Returning/dereferencing 'p' after it is deallocated / released [deallocret]
+89:15: error: Memory leak: p [memleak]
+66:12: warning: Size of pointer 'buf' used instead of size of its data. [pointerSize]
+33:15: error: Shifting 32-bit value by 32 bits is undefined behaviour [shiftTooManyBits]
+14:12: warning: Uninitialized variable: value [uninitvar]</code></pre>
+<p>clang-tidy runs the Clang analyzer checks plus its own <code>bugprone-*</code> rules, one of which caught B10 directly. It also produced two "insecure function" notes about <code>strcpy</code> and <code>memset</code> (from <code>clang-analyzer-security.insecureAPI</code>). Those are style advice that fires on every use, so we didn't count them as catching B7 or B8.</p>
+<pre><code class="language-text">14:5: warning: Undefined or garbage value returned to caller [clang-analyzer-core.uninitialized.UndefReturn]
+33:15: warning: Left shift by '32' overflows the capacity of 'unsigned int' [clang-analyzer-core.BitwiseShift]
+53:12: warning: Use of memory after it is freed [clang-analyzer-unix.Malloc]
+59:5: warning: Call to function 'strcpy' is insecure as it does not provide bounding of the memory buffer. ...
+66:5: warning: Call to function 'memset' is insecure as it does not provide security checks introduced in ...
+76:9: warning: Although the value stored to 'x' is used in the enclosing expression, ... [clang-analyzer-deadcode.DeadStores]
+76:11: warning: an assignment within an 'if' condition is bug-prone [bugprone-assignment-in-if-condition]
+89:15: warning: Potential leak of memory pointed to by 'p' [clang-analyzer-unix.Malloc]</code></pre>
+<h2 id="the-matrix">The matrix</h2>
+<pre><code class="language-text">bug                          gcc -Wall    gcc          clang -Wall   clang        cppcheck   clang-tidy
+                             -Wextra -O2  -fanalyzer*  -Wextra       --analyze
+B1  uninitialised variable   yes          yes          yes           yes          yes        yes
+B2  off-by-one write         yes          -            -             -            yes        -
+B3  signed/unsigned compare  yes          -            yes           -            -          -
+B4  shift by 32              -            -            -             yes          yes        yes
+B5  missing break            yes          -            -             -            -          -
+B6  use after free           yes          yes          -             yes          yes        yes
+B7  unchecked malloc         -            -            -             -            -          -
+B8  sizeof(pointer)          yes          -            yes           -            yes        -
+B9  printf format            yes          -            yes           -            yes        -
+B10 if (x = 5)               yes          -            yes           (dead store) -          yes
+B11 missing return           yes          -            yes           -            yes        -
+B12 leak on error path       -            yes          -             yes          yes        yes
+caught                       9            3            6             4            8          5
+* counting only the analyzer's own -Wanalyzer-* findings</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Coverage: GCC warnings plus cppcheck together catch 11 of 12; only the unchecked malloc was missed by every tool">
+<rect class="sg" x="20" y="30" width="400" height="56"/><text x="36" y="54" class="h">gcc -Wall -Wextra -O2 + cppcheck</text><text x="36" y="74" class="s">together: 11 of 12 (everything except B7)</text>
+<rect class="cu" x="20" y="100" width="400" height="56"/><text x="36" y="124" class="h">gcc warnings alone</text><text x="36" y="144" class="s">9 of 12: missed B4 (shift), B7, B12 (leak)</text>
+<rect class="wn" x="440" y="30" width="220" height="126"/><text x="550" y="56" text-anchor="middle" class="h">B7: missed by all six</text><text x="550" y="82" text-anchor="middle" class="s">malloc() not checked</text><text x="550" y="102" text-anchor="middle" class="s">before strcpy()</text><text x="550" y="128" text-anchor="middle" class="s">no tool reported it</text><text x="550" y="146" text-anchor="middle" class="s">with these settings</text>
+</svg><figcaption>Cheap compiler warnings did most of the work. One analyser on top filled almost every gap.</figcaption></figure>
+<p>What stands out:</p>
+<ul>
+<li><strong>The compiler you already have caught the most.</strong> GCC's warnings found 9 of 12, at zero cost.</li>
+<li><strong>Only GCC caught the missing <code>break</code></strong> (B5): <code>-Wimplicit-fallthrough</code> is part of <code>-Wextra</code> in GCC but not enabled by <code>-Wextra</code> in Clang. Mark intentional fall-through with <code>__attribute__((fallthrough));</code> or C23's <code>[[fallthrough]];</code>.</li>
+<li><strong>Bugs that need the value of a variable</strong> (B4: <code>bit</code> is 32) <strong>or a whole path</strong> (B12: the early return skips <code>free</code>) needed an analyser.</li>
+<li><strong>B7 got past everything.</strong> With these settings, none of the tools reported a <code>strcpy</code> into a pointer that <code>malloc</code> may have returned as NULL. Analysers are deliberately cautious here, since reporting every unchecked allocation would flood most desktop programs. On a microcontroller, where heaps are tiny (see <a href="newlib-bare-metal-printf-malloc.html">newlib's malloc on bare metal</a>), this is exactly the bug that matters. Code review or a rule such as "no dynamic allocation after init" (MISRA C has one) is the defence.</li>
+<li><strong>Each tool missed something another caught.</strong> Clang's compiler warnings missed B2, B5 and B6, which GCC caught. cppcheck missed B3, B5 and B10.</li>
+</ul>
+<p>One file is not a benchmark of tool quality. Results depend heavily on versions and on which checks are enabled, and each tool has many more checks than these. Treat the matrix as a picture of how the tools <em>differ</em>, not a ranking.</p>
+
+<h2 id="a-setup-for-firmware-projects">A setup for firmware projects</h2>
+<ol>
+<li><strong>Every build:</strong> <code>-Wall -Wextra</code> at the shipping optimisation level, plus <code>-Wshadow -Wdouble-promotion -Wformat=2 -Wundef -Wconversion</code> if you can face the noise. <code>-Wdouble-promotion</code> is especially useful on Cortex-M4F, where an accidental <code>double</code> becomes a slow software routine.</li>
+<li><strong>Make warnings errors in CI</strong> (<code>-Werror</code>), not necessarily on developers' machines, so new warnings can't creep in.</li>
+<li><strong>One analyser in CI</strong>, such as cppcheck or clang-tidy, or <code>-fanalyzer</code> as an extra GCC build. clang-tidy works from a <code>compile_commands.json</code> (CMake writes one with <code>-DCMAKE_EXPORT_COMPILE_COMMANDS=ON</code>), so it sees your real include paths and defines.</li>
+<li><strong>Fix or explicitly suppress</strong> every finding, with a comment saying why. A list of 400 known warnings hides the 401st.</li>
+<li><strong>Add run-time checks where you can run on a PC:</strong> <a href="asan-valgrind-memory-bugs.html">AddressSanitizer and UBSan</a> catch B2, B4 and B6 when the bad path actually executes, which static tools can only guess at.</li>
+</ol>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>On twelve classic bugs, GCC's own <code>-Wall -Wextra -O2</code> caught nine. Adding cppcheck brought it to eleven. Path-sensitive analysers found what needs a variable's value or a whole path: the shift by 32 and the leak. No tool caught the unchecked <code>malloc</code>. Turn the warnings on at the level you ship, add one analyser in CI, and treat every report as either fixed or consciously suppressed.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="gcc-attributes-linker-sections.html"><small>Previous in C for embedded</small><span>GCC Attributes and Custom Linker Sections in Firmware</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
