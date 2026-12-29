@@ -1724,6 +1724,596 @@
           ]
         }
       ]
+    },
+    {
+      "id": "firmware-drivers-boot-hands-on",
+      "title": "Firmware, drivers and boot, hands-on",
+      "description": "Six narrated walkthroughs with real output: decoding a HardFault, saving settings to flash safely, state machines, mmap and blocking reads in a Linux driver, and how Linux reaches PID 1.",
+      "videos": [
+        {
+          "slug": "decoding-a-cortex-m-hardfault",
+          "title": "Decoding a Cortex-M HardFault",
+          "description": "Five real faults on a Cortex-M3 and how to read each one: the stacked frame, CFSR, HFSR, BFAR and MMFAR, addr2line on the stacked PC and LR, divide-by-zero and unaligned traps, escalation to a FORCED HardFault, and saving a fault record that survives a reset.",
+          "file": "assets/videos/decoding-a-cortex-m-hardfault.mp4",
+          "poster": "assets/videos/decoding-a-cortex-m-hardfault.jpg",
+          "seconds": 348,
+          "date": "2026-12-29",
+          "topic": "firmware",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              33,
+              "The stacked frame"
+            ],
+            [
+              81,
+              "The handler"
+            ],
+            [
+              125,
+              "BusFault"
+            ],
+            [
+              169,
+              "UsageFault"
+            ],
+            [
+              233,
+              "Escalation"
+            ],
+            [
+              272,
+              "In the field"
+            ],
+            [
+              309,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "The stacked PC is the faulting instruction; the stacked LR is usually its caller.",
+            "A BusFault at 0x30000000 gave BFAR and addr2line pointed at fault.c:63.",
+            "Divide by zero returns 0 unless DIV_0_TRP is set: then CFSR 0x02000000.",
+            "Unaligned LDR worked; LDRD faulted with CFSR 0x01000000.",
+            "With handlers disabled, the same fault became HardFault with HFSR FORCED.",
+            "In the field, save the frame and registers in .noinit and read them after reset."
+          ],
+          "related": [
+            "cortex-m-hardfault-decoding",
+            "bare-metal-interrupts-systick-exceptions",
+            "cortex-m-mpu-memory-protection",
+            "stack-frames-unwinding-backtraces"
+          ]
+        },
+        {
+          "slug": "saving-settings-to-flash-safely",
+          "title": "Saving settings to flash safely",
+          "description": "Why erase-and-rewrite is the wrong way to store settings in flash, measured in a simulator: 10000 erases on one sector against about 40 per sector with a log, and 2000 random power cuts that left no valid record 1751 times with the naive method and never with the log.",
+          "file": "assets/videos/saving-settings-to-flash-safely.mp4",
+          "poster": "assets/videos/saving-settings-to-flash-safely.jpg",
+          "seconds": 273,
+          "date": "2026-12-29",
+          "topic": "firmware",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              32,
+              "Flash rules"
+            ],
+            [
+              70,
+              "Erase and rewrite"
+            ],
+            [
+              93,
+              "Wear"
+            ],
+            [
+              123,
+              "Power loss"
+            ],
+            [
+              159,
+              "The log"
+            ],
+            [
+              202,
+              "Rules"
+            ],
+            [
+              231,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Flash bits only go 1 to 0 when written; a whole sector must be erased to go back.",
+            "Erase-and-rewrite put all 10000 erases on one sector.",
+            "A log over four sectors spread them as 40 / 39 / 39 / 39.",
+            "Power cuts during erase-and-rewrite left nothing valid 1751 times out of 2000.",
+            "Append-only records with a sequence number and CRC never lost both copies.",
+            "On load, scan every slot and keep the newest record whose CRC is valid."
+          ],
+          "related": [
+            "flash-wear-leveling-power-loss",
+            "firmware-image-formats-elf-bin-hex",
+            "uart-firmware-update-protocol",
+            "firmware-state-machines-button"
+          ]
+        },
+        {
+          "slug": "state-machines-for-firmware",
+          "title": "State machines for firmware",
+          "description": "One button, four gestures: click, double click, long press and a glitch to ignore. A naive edge counter against an explicit five-state machine driven by a 1 ms timer, with a full event trace and the rules that keep state machines testable.",
+          "file": "assets/videos/state-machines-for-firmware.mp4",
+          "poster": "assets/videos/state-machines-for-firmware.jpg",
+          "seconds": 288,
+          "date": "2026-12-29",
+          "topic": "firmware",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              34,
+              "The problem"
+            ],
+            [
+              64,
+              "Two layers"
+            ],
+            [
+              99,
+              "States"
+            ],
+            [
+              141,
+              "Trace"
+            ],
+            [
+              176,
+              "Results"
+            ],
+            [
+              213,
+              "Rules"
+            ],
+            [
+              253,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "A naive edge counter reported 1, 8, 6, 12, 8 and 1 clicks for the six tests.",
+            "Two layers: the ISR turns pin samples into events; a task runs the machine.",
+            "Five named states: IDLE, DOWN, WAIT_SECOND, DOWN2 and LONG.",
+            "Outputs happen on transitions; two transitions are triggered by time.",
+            "The machine got every gesture right and ignored the 5 ms glitch.",
+            "Keep state in one variable and feed time in as an event, so it can be tested on a PC."
+          ],
+          "related": [
+            "firmware-state-machines-button",
+            "super-loop-cooperative-scheduler",
+            "rtos-isr-deferred-processing",
+            "unit-testing-embedded-c-host"
+          ]
+        },
+        {
+          "slug": "mmap-in-a-linux-driver",
+          "title": "mmap in a Linux driver",
+          "description": "A character driver that lets a process map its 4 MB buffer, two ways: remap_vmalloc_range up front, and a vm_operations fault handler page by page. Real fault counts and timings, a counter read in place, and 50 x 4 MB read through read() at 83.9 ms against 12.5 ms through the mapping.",
+          "file": "assets/videos/mmap-in-a-linux-driver.mp4",
+          "poster": "assets/videos/mmap-in-a-linux-driver.jpg",
+          "seconds": 298,
+          "date": "2026-12-29",
+          "topic": "drivers",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              27,
+              "When to use it"
+            ],
+            [
+              60,
+              "The buffer"
+            ],
+            [
+              106,
+              "remap_vmalloc_range"
+            ],
+            [
+              142,
+              "vm_operations .fault"
+            ],
+            [
+              185,
+              "Measured"
+            ],
+            [
+              221,
+              "Rules"
+            ],
+            [
+              259,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "mmap gives the process a direct view of driver memory: no copy per access.",
+            "remap_vmalloc_range installed all PTEs in mmap(): 1 fault touching 1024 pages.",
+            "The .fault handler ran 1024 times on first touch, then never again.",
+            "A counter the driver increments was read in place: 5 to 14.",
+            "Mapping more than the buffer was refused with EINVAL.",
+            "Reading 50 x 4 MB: 83.9 ms with read(), 12.5 ms in place."
+          ],
+          "related": [
+            "linux-driver-mmap",
+            "linux-driver-wait-queues-poll",
+            "virtual-physical-memory-buddy-slab",
+            "linux-kernel-dma-api"
+          ]
+        },
+        {
+          "slug": "blocking-reads-and-poll-in-a-driver",
+          "title": "Blocking reads and poll in a driver",
+          "description": "A driver whose read() sleeps until data arrives: wait queues, wait_event_interruptible and wake_up, O_NONBLOCK and EAGAIN, a poll method, signals with and without SA_RESTART, and what a forgotten wake-up does. All measured in QEMU on a 6.8 kernel.",
+          "file": "assets/videos/blocking-reads-and-poll-in-a-driver.mp4",
+          "poster": "assets/videos/blocking-reads-and-poll-in-a-driver.jpg",
+          "seconds": 284,
+          "date": "2026-12-29",
+          "topic": "drivers",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              34,
+              "Blocking read"
+            ],
+            [
+              60,
+              "Wait queues"
+            ],
+            [
+              99,
+              "Non-blocking"
+            ],
+            [
+              130,
+              "poll"
+            ],
+            [
+              167,
+              "Signals"
+            ],
+            [
+              201,
+              "Bugs"
+            ],
+            [
+              245,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "A blocking reader sleeps in llwait_read using no CPU: 26 ms of CPU in 501 ms.",
+            "Join the queue before testing the condition, or a wake-up can be lost.",
+            "Busy-polling with O_NONBLOCK made 77371 failed reads.",
+            "poll() slept until data arrived and returned revents 0x1.",
+            "A signal makes read return -ERESTARTSYS: EINTR or a restart, per SA_RESTART.",
+            "A forgotten wake_up left the reader stuck in state S."
+          ],
+          "related": [
+            "linux-driver-wait-queues-poll",
+            "linux-driver-mmap",
+            "linux-character-device-read-write",
+            "system-calls-arm64-x86-64"
+          ]
+        },
+        {
+          "slug": "how-linux-reaches-pid-1",
+          "title": "How Linux reaches PID 1",
+          "description": "A real kernel boot in QEMU with a hand-made initramfs: the milestones in a 440-line log, how the initramfs is unpacked, how the command line splits between kernel, init arguments and init environment, what PID 1 must do, and the panics when /init is missing or exits.",
+          "file": "assets/videos/how-linux-reaches-pid-1.mp4",
+          "poster": "assets/videos/how-linux-reaches-pid-1.jpg",
+          "seconds": 260,
+          "date": "2026-12-29",
+          "topic": "boot",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              38,
+              "The boot log"
+            ],
+            [
+              74,
+              "initramfs"
+            ],
+            [
+              107,
+              "Arguments"
+            ],
+            [
+              143,
+              "PID 1"
+            ],
+            [
+              179,
+              "Failures"
+            ],
+            [
+              223,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Our kernel reached \"Run /init as init process\" at 2.40 s.",
+            "The initramfs is a cpio archive unpacked into a RAM file system at /.",
+            "Unknown words become init's argv; unknown name=value become its environment.",
+            "PID 1 got argv /init hello world and HOME=/, TERM=linux, llfoo=bar.",
+            "When init exits, the kernel panics: Attempted to kill init!",
+            "With no usable init, it falls back to root= and panics when that fails."
+          ],
+          "related": [
+            "linux-boot-initramfs-pid1",
+            "linux-boot-time-initcall-debug",
+            "bootloader-to-kernel-handoff",
+            "sysvinit-vs-systemd"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rtos-c-asm-cpu-hands-on",
+      "title": "RTOS, C, assembly and the MPU, hands-on",
+      "description": "Four narrated walkthroughs with real output: periodic tasks without drift, C integer promotions, system calls with SVC, and catching bugs with the Cortex-M MPU.",
+      "videos": [
+        {
+          "slug": "periodic-tasks-without-drift",
+          "title": "Periodic tasks without drift",
+          "description": "A 10 ms FreeRTOS task with variable work, run 100 times with vTaskDelay and with xTaskDelayUntil: average period 12.2 ms against 10.0, 1224 ms against 999 ms in total, worst start 225 ms late against 1.5 ms, and why vTaskDelay(1) can sleep almost nothing.",
+          "file": "assets/videos/periodic-tasks-without-drift.mp4",
+          "poster": "assets/videos/periodic-tasks-without-drift.jpg",
+          "seconds": 289,
+          "date": "2026-12-29",
+          "topic": "rtos",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              28,
+              "Setup"
+            ],
+            [
+              61,
+              "vTaskDelay"
+            ],
+            [
+              99,
+              "xTaskDelayUntil"
+            ],
+            [
+              141,
+              "Tick resolution"
+            ],
+            [
+              173,
+              "Jitter"
+            ],
+            [
+              215,
+              "Rules"
+            ],
+            [
+              249,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "vTaskDelay counts from now, so work time adds to every period.",
+            "100 runs took 1224 ms with vTaskDelay and 999 ms with xTaskDelayUntil.",
+            "The worst start was 225 ms late against 1.5 ms.",
+            "xTaskDelayUntil wakes at last wake time + period, absorbing work time.",
+            "vTaskDelay(1) slept anywhere from 1 to 1000 µs: it waits for the next tick.",
+            "Use absolute deadlines for periodic work, and check for overruns."
+          ],
+          "related": [
+            "rtos-periodic-tasks-jitter",
+            "rtos-cpu-load-runtime-stats",
+            "rtos-software-timers-tickless-idle",
+            "freertos-notifications-event-groups"
+          ]
+        },
+        {
+          "slug": "c-integer-promotions-in-practice",
+          "title": "C integer promotions in practice",
+          "description": "Small C expressions that give surprising answers, compiled and run on x86-64 and Arm: uint16_t multiplication that overflows int, signed and unsigned comparisons, char signedness, results that change with the optimisation level, and the warnings and sanitizers that catch them.",
+          "file": "assets/videos/c-integer-promotions-in-practice.mp4",
+          "poster": "assets/videos/c-integer-promotions-in-practice.jpg",
+          "seconds": 305,
+          "date": "2026-12-29",
+          "topic": "c",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              26,
+              "Promotion"
+            ],
+            [
+              69,
+              "Comparisons"
+            ],
+            [
+              117,
+              "char"
+            ],
+            [
+              155,
+              "Overflow"
+            ],
+            [
+              204,
+              "Tools"
+            ],
+            [
+              240,
+              "Rules"
+            ],
+            [
+              270,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Anything smaller than int is promoted to int before arithmetic.",
+            "0xffff * 0xffff overflows int: undefined behaviour.",
+            "It printed 4294836225 at -O0 and 18446744073709420545 at -O2.",
+            "Comparing signed with unsigned converts the signed value to unsigned.",
+            "char is signed on x86 and unsigned on Arm; long is 8 vs 4 bytes.",
+            "-Wall -Wextra -Wconversion and UBSan caught every case."
+          ],
+          "related": [
+            "c-integer-promotions-conversions",
+            "c-undefined-behavior-embedded",
+            "strict-aliasing-restrict",
+            "compiler-optimization-levels-embedded"
+          ]
+        },
+        {
+          "slug": "system-calls-on-a-cortex-m-with-svc",
+          "title": "System calls on a Cortex-M with SVC",
+          "description": "An unprivileged task on a Cortex-M3 that can't touch the hardware asks a privileged kernel for help with svc. The exception frame as the interface, reading the call number from the instruction, returning results through the stacked r0, the cost of 100000 calls, and what goes wrong when an ISR uses SVC.",
+          "file": "assets/videos/system-calls-on-a-cortex-m-with-svc.mp4",
+          "poster": "assets/videos/system-calls-on-a-cortex-m-with-svc.jpg",
+          "seconds": 321,
+          "date": "2026-12-29",
+          "topic": "asm",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              36,
+              "Unprivileged"
+            ],
+            [
+              77,
+              "SVC"
+            ],
+            [
+              114,
+              "Handler"
+            ],
+            [
+              163,
+              "Calls"
+            ],
+            [
+              197,
+              "Cost"
+            ],
+            [
+              251,
+              "Rules"
+            ],
+            [
+              284,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "Unprivileged code was refused SysTick and UART access, and CPSID was ignored.",
+            "svc #n raises an exception; the hardware stacks r0-r3 on the task's PSP.",
+            "The handler reads n from the instruction at stacked PC - 2.",
+            "Results go back by writing the stacked r0: SYS_ADD4(1, 2, 3, 4) = 10.",
+            "100000 SVCs took 231 ticks of 10 µs in QEMU.",
+            "SVC from an ISR escalated to a HardFault with HFSR FORCED."
+          ],
+          "related": [
+            "cortex-m-svc-system-calls",
+            "cortex-m-privilege-msp-psp",
+            "system-calls-arm64-x86-64",
+            "cortex-m-hardfault-decoding"
+          ]
+        },
+        {
+          "slug": "catching-bugs-with-the-cortex-m-mpu",
+          "title": "Catching bugs with the Cortex-M MPU",
+          "description": "Six memory accesses on a Cortex-M3 with the MPU off, then on: NULL reads at three offsets, a write to a const, code run from RAM. Region setup on PMSAv7, MMFAR pointing at the exact address, and a NULL guard that was too small for one of the tests.",
+          "file": "assets/videos/catching-bugs-with-the-cortex-m-mpu.mp4",
+          "poster": "assets/videos/catching-bugs-with-the-cortex-m-mpu.jpg",
+          "seconds": 322,
+          "date": "2026-12-29",
+          "topic": "cpu",
+          "chapters": [
+            [
+              0,
+              "Overview"
+            ],
+            [
+              36,
+              "MPU off"
+            ],
+            [
+              79,
+              "Regions"
+            ],
+            [
+              125,
+              "NULL guard"
+            ],
+            [
+              176,
+              "Read-only code"
+            ],
+            [
+              202,
+              "Execute-never"
+            ],
+            [
+              240,
+              "Rules"
+            ],
+            [
+              283,
+              "Recap"
+            ]
+          ],
+          "points": [
+            "With the MPU off, *NULL read 0x20400000 and a const was overwritten.",
+            "Three regions: read-only code, execute-never RAM, no access at 0x0-0xFF.",
+            "NULL reads faulted with MMFAR 0x0 and 0x10.",
+            "The const write faulted at 0x1f7c and the value stayed 1234.",
+            "Code in RAM gave IACCVIOL at 0x20000004.",
+            "A NULL member at offset 0x200 passed: size the guard for your structures."
+          ],
+          "related": [
+            "cortex-m-mpu-memory-protection",
+            "cortex-m-privilege-msp-psp",
+            "cortex-m-hardfault-decoding",
+            "stack-overflow-detection"
+          ]
+        }
+      ]
     }
   ]
 }
