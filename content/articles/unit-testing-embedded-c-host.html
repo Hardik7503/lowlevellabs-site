@@ -1,0 +1,171 @@
+<!--meta
+title: Unit Testing Embedded C on Your PC: Fake Registers, Real Bugs
+description: A UART receive driver written so its register block can be swapped for a struct in RAM, a 30-line test harness that caught a buffer-overrun bug, gcov showing the one branch no test reached, and the same unmodified driver then running on a Cortex-M3 with real interrupts.
+topic: c
+date: 2026-12-29
+read: 11 min read
+order: 140
+lede: Firmware bugs found on the target cost a flash cycle, a debugger session and a test setup each. The same bugs found on a PC cost a second. The trick is to write drivers so their hardware can be swapped for a struct in memory. We did that for a UART driver, let a test catch a real bug, measured coverage, and then ran the identical code on the board.
+-->
+<h2>The one design decision</h2>
+<p>A driver that hard-codes its register address (<code>#define UART0 ((uart_regs_t *)0x40004000)</code>) can only run on the chip. A driver that receives the address as a parameter can run anywhere. On the target you pass the real peripheral; in a test you pass an ordinary struct, a <strong>fake register block</strong>.</p>
+```c
+// uart_drv.h: a CMSDK UART receive driver written to be testable: it never hard-codes the register address.
+typedef struct {                       /* the CMSDK APB UART register layout */
+    volatile uint32_t DATA;            /* 0x00: read = received byte */
+    volatile uint32_t STATE;           /* 0x04: bit1 RX buffer full, bit3 RX overrun */
+    volatile uint32_t CTRL;            /* 0x08: bit0 TX enable, bit1 RX enable, bit3 RX interrupt enable */
+    volatile uint32_t INTSTATUS;       /* 0x0C: write 1 to clear */
+    volatile uint32_t BAUDDIV;         /* 0x10: >= 16 */
+} uart_regs_t;
+#define UART_STATE_RXFULL (1u << 1)
+#define UART_RXBUF 16                  /* power of two */
+typedef struct {
+    uart_regs_t *regs;
+    uint8_t rx[UART_RXBUF];
+    uint32_t head, tail;               /* free-running counters */
+    uint32_t dropped;                  /* bytes lost because the buffer was full */
+} uart_t;
+int  uart_drv_init(uart_t *u, uart_regs_t *regs, uint32_t clk_hz, uint32_t baud);
+void uart_drv_rx_isr(uart_t *u);                     /* call from the RX interrupt */
+int  uart_drv_read(uart_t *u, uint8_t *out);         /* 1 = got a byte, 0 = empty */
+uint32_t uart_drv_available(const uart_t *u);
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="The same uart_drv.c is linked into a host test executable with a fake register struct in RAM, and into the firmware with the real UART registers at 0x40004000">
+<rect class="cu" x="250" y="20" width="180" height="56"/><text x="340" y="44" text-anchor="middle" class="h">uart_drv.c</text><text x="340" y="64" text-anchor="middle" class="s">takes uart_regs_t *</text>
+<rect class="b" x="20" y="130" width="280" height="60"/><text x="160" y="154" text-anchor="middle" class="h">host: test_uart.c</text><text x="160" y="174" text-anchor="middle" class="s">static uart_regs_t fake;  (plain RAM)</text>
+<rect class="sg" x="380" y="130" width="280" height="60"/><text x="520" y="154" text-anchor="middle" class="h">target: target.c</text><text x="520" y="174" text-anchor="middle" class="s">(uart_regs_t *)0x40004000 + IRQ 0</text>
+<path class="ln" d="M300 76L160 130M380 76L520 130"/>
+<text class="s" x="20" y="110">gcc -O2, gcov, sanitizers</text><text class="s" x="660" y="100" text-anchor="end">arm-none-eabi-gcc, QEMU / board</text>
+</svg><figcaption>One source file, two worlds. Nothing in the driver knows which one it's in.</figcaption></figure>
+<p>The driver also takes the clock and baud rate as parameters instead of reading a global configuration. Everything a function depends on comes in through its arguments, which is what makes it testable. Keep the hardware-specific parts (pin muxing, clock enables, NVIC setup) in a thin board layer that isn't tested on the host.</p>
+
+<h2>The driver</h2>
+```c
+int uart_drv_init(uart_t *u, uart_regs_t *regs, uint32_t clk_hz, uint32_t baud)
+{
+    if (baud == 0) return -1;
+    uint32_t div = (clk_hz + baud / 2) / baud;        /* round to nearest */
+    if (div < 16) return -1;                           /* the hardware minimum */
+    u->regs = regs; u->head = u->tail = 0; u->dropped = 0;
+    regs->BAUDDIV = div;
+    regs->CTRL = (1u << 0) | (1u << 1) | (1u << 3);    /* TX, RX, RX interrupt */
+    return 0;
+}
+void uart_drv_rx_isr(uart_t *u)
+{
+    if (!(u->regs->STATE & UART_STATE_RXFULL)) return;
+    uint8_t b = (uint8_t)u->regs->DATA;               /* reading DATA empties the hardware buffer */
+    u->regs->INTSTATUS = 1u << 1;                      /* clear the RX interrupt */
+#ifdef BUG
+    u->rx[u->head++ % UART_RXBUF] = b;                 /* version 1: no full check */
+#else
+    if (u->head - u->tail == UART_RXBUF) { u->dropped++; return; }   /* full: drop the new byte */
+    u->rx[u->head++ % UART_RXBUF] = b;
+#endif
+}
+int uart_drv_read(uart_t *u, uint8_t *out)
+{
+    if (u->head == u->tail) return 0;
+    *out = u->rx[u->tail++ % UART_RXBUF];
+    return 1;
+}
+```
+<p>The ring buffer uses free-running 32-bit counters. <code>head - tail</code> is the fill level even after they wrap, because unsigned subtraction wraps too. (The same idea is behind the <a href="lock-free-spsc-ring-buffer.html">lock-free ring buffer</a>.) <code>-DBUG</code> builds the first version we wrote, which forgot the full check.</p>
+
+<h2>A test harness in 30 lines</h2>
+<p>Frameworks like Unity, CMock and CppUTest are worth using in a real project. But the core of a test framework is two macros:</p>
+```c
+static int failures, checks;
+#define CHECK_EQ(a, b) do { checks++; long _a = (long)(a), _b = (long)(b); \
+    if (_a != _b) { failures++; printf("  FAIL %s:%d: %s == %ld, expected %ld\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
+#define RUN(t) do { int f0 = failures; t(); printf("%-40s %s\n", #t, failures == f0 ? "ok" : "FAILED"); } while (0)
+
+static uart_regs_t fake;                                  /* fake register block */
+static uart_t u;
+static void rx_byte(uint8_t b) { fake.DATA = b; fake.STATE |= UART_STATE_RXFULL; uart_drv_rx_isr(&u); fake.STATE &= ~UART_STATE_RXFULL; }
+
+static void test_full_buffer_drops_new_bytes(void)
+{
+    uart_drv_init(&u, &fake, 25000000, 115200);
+    for (int i = 0; i < 20; i++) rx_byte((uint8_t)i);    /* 4 more than fit */
+    CHECK_EQ(uart_drv_available(&u), 16);
+    CHECK_EQ(u.dropped, 4);
+    uint8_t b; uart_drv_read(&u, &b);
+    CHECK_EQ(b, 0);                                       /* the oldest byte survived */
+}
+```
+<p>A fake is only as good as its model of the hardware. <code>rx_byte()</code> plays the part of the UART: it puts a byte in DATA, sets RXFULL, "raises the interrupt" by calling the ISR, and clears RXFULL again, since on the real chip reading DATA clears it. If the driver had looped <code>while (STATE &amp; RXFULL)</code>, a fake that never cleared the flag would make the test hang. Decide which hardware behaviours each test depends on, and model just those. The other tests check baud-rate rounding (25 MHz / 115200 = 217.01, so 217), that a too-fast baud rate is rejected, that a spurious interrupt with RXFULL clear does nothing, that bytes come out in order and the interrupt is acknowledged, and that the counters work across the 32-bit wrap.</p>
+
+<h2>The test that found the bug</h2>
+```text
+== version 1 (BUG)
+test_init_sets_baud_and_enables          ok
+test_init_rejects_too_fast_baud          ok
+test_isr_ignores_spurious_interrupt      ok
+test_bytes_come_out_in_order             ok
+  FAIL test_uart.c:40: uart_drv_available(&u) == 20, expected 16
+  FAIL test_uart.c:41: u.dropped == 0, expected 4
+  FAIL test_uart.c:43: b == 16, expected 0
+test_full_buffer_drops_new_bytes         FAILED
+test_counters_wrap                       ok
+16 checks, 3 failures
+== fixed
+test_init_sets_baud_and_enables          ok
+...
+test_full_buffer_drops_new_bytes         ok
+test_counters_wrap                       ok
+16 checks, 0 failures
+```
+<p>Version 1 reported 20 bytes available in a 16-byte buffer, and the "oldest" byte read back as 16. The 17th to 20th bytes had overwritten the first four, and the counters claimed data that didn't exist. On a target this shows up as an occasional garbled message after a burst of input: hard to reproduce, harder to diagnose. On the PC it was one failing line with a file and line number, in milliseconds.</p>
+
+<h2>Coverage shows what you didn't test</h2>
+```text
+$ gcc -O0 --coverage -o t_cov test_uart.c uart_drv.c && ./t_cov > /dev/null && gcov -b t_cov-uart_drv.c
+File 'uart_drv.c'
+Lines executed:100.00% of 19
+Branches executed:100.00% of 10
+Taken at least once:90.00% of 10
+```
+<p>Every line ran, but one branch direction was never taken, and the annotated <code>uart_drv.c.gcov</code> names it:</p>
+```text
+       6*:    4:    if (baud == 0) return -1;
+branch  0 taken 0% (fallthrough)
+```
+<p>No test passed a baud rate of 0. Line coverage alone would have said 100 %. Branch coverage is the number to watch for drivers, which are mostly error paths. (Since the host build is ordinary GCC, the same tests can also run under <a href="asan-valgrind-memory-bugs.html">AddressSanitizer</a>, which would have flagged version 1's write past <code>rx[]</code> if the index weren't masked.)</p>
+
+<h2>The same code on the target</h2>
+<p>Unchanged, <code>uart_drv.c</code> was linked into a Cortex-M3 program with the real register block and the UART's receive interrupt (IRQ 0 on the QEMU <code>mps2-an385</code> board), and fed 12 bytes through the emulated serial port:</p>
+```c
+static uart_t u0;
+void UART0RX_Handler(void) { uart_drv_rx_isr(&u0); }
+int main(void)
+{
+    uart_init(25000000, 115200);                                  /* polled TX for printf */
+    uart_drv_init(&u0, (uart_regs_t *)0x40004000, 25000000, 115200);
+    NVIC_ISER0 = 1u << 0;                                          /* UART0 RX is IRQ 0 on this board */
+    printf("[target] waiting for 12 bytes on UART0...\n");
+    while (uart_drv_available(&u0) < 12) __asm__ volatile("wfi");
+    printf("[target] got: \"");
+    uint8_t b; while (uart_drv_read(&u0, &b)) putchar(b);
+    printf("\", BAUDDIV = %lu, dropped = %lu\n", ((uart_regs_t *)0x40004000)->BAUDDIV, u0.dropped);
+    qemu_exit();
+}
+```
+```text
+[target] waiting for 12 bytes on UART0...
+[target] got: "hello target", BAUDDIV = 217, dropped = 0
+```
+<p>Host tests prove the logic. One integration test on the target proves the assumptions about the hardware: the register layout, which interrupt line it is, and that reading DATA really clears RXFULL. You need both, but the second one only needs to be run when the hardware assumptions change.</p>
+
+<h2>Making a codebase testable</h2>
+<ul>
+<li><strong>Pass hardware in:</strong> register-block pointers, or a small struct of function pointers (a HAL) for operations like "write a GPIO".</li>
+<li><strong>Pass time in.</strong> A function that takes <code>now</code> as a parameter, or calls an injected clock, can be tested at any speed. The <a href="firmware-state-machines-button.html">button state machine</a> ran six recordings in milliseconds this way.</li>
+<li><strong>Keep ISRs thin.</strong> Have the ISR call a plain function that the test can call directly, as <code>uart_drv_rx_isr</code> does.</li>
+<li><strong>Build tests with the same warnings and sanitizers</strong> (see <a href="c-integer-promotions-conversions.html">UBSan on integer bugs</a>), and run them in CI on every commit.</li>
+<li><strong>Remember the limits:</strong> host tests don't find timing problems, interrupt races, wrong register addresses or compiler differences between host and target (<code>sizeof(long)</code>, <code>char</code> signedness). That's what the target test is for.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Write drivers to take their register block as a pointer, and test them on the PC against a plain struct that models just the hardware behaviour each test needs. A 30-line harness caught a missing buffer-full check (20 bytes "available" in a 16-byte buffer). gcov's branch coverage showed the one untested branch that line coverage missed. The identical driver then worked on the Cortex-M3 with real interrupts.</p></div>

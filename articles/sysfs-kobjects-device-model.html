@@ -166,7 +166,7 @@ udevadm info -a /sys/class/net/eth0  # attributes up the parent chain (where ins
 udevadm monitor --kernel --property  # watch uevents live (where installed)</code></pre>
 <div class="key"><strong>Key takeaway</strong>
 <p>The device model is one tree of kobjects, with buses that match devices to drivers and classes that group devices by function, and sysfs shows it as directories and files. Every device lives once under <code>/sys/devices</code> by physical connection; <code>/sys/block</code>, <code>/sys/class</code> and <code>/sys/bus</code> are symlinks into it. On our VM, <code>vda</code> sat under PCI device <code>0000:00:02.0</code> (0x1af4:0x1042, driven by virtio-pci) and virtio device <code>virtio1</code> (driven by virtio_blk). Drivers expose single values as attributes, and uevents carrying <code>MODALIAS</code> and <code>DEVNAME</code> are how drivers load and <code>/dev</code> nodes appear without anything polling.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="block-layer-blk-mq-io-schedulers.html"><small>Previous in Linux device drivers</small><span>The Linux Block Layer: bios, blk-mq and I/O Schedulers</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="block-layer-blk-mq-io-schedulers.html"><small>Previous in Linux device drivers</small><span>The Linux Block Layer: bios, blk-mq and I/O Schedulers</span></a><a class="pn next" href="linux-driver-mmap.html"><small>Next in Linux device drivers</small><span>Implementing mmap in a Linux Driver</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

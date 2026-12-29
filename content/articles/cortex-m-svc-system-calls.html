@@ -1,0 +1,99 @@
+<!--meta
+title: System Calls on Cortex-M: SVC, the Stacked Frame and a Tiny Kernel
+description: A minimal SVC system-call interface on a Cortex-M3: the svc instruction, finding the call number from the stacked PC, passing arguments and results through the exception frame, measured cost, and the HardFault you get when SVC is called from a more urgent interrupt.
+topic: asm
+date: 2026-12-29
+read: 11 min read
+order: 90
+lede: Unprivileged code on a Cortex-M can't touch peripherals or system registers. To print, read the time or ask for anything else, it has to call into privileged code, through one instruction: SVC. We write the whole path, from the user-side wrapper to the kernel's dispatcher, and run it from a really unprivileged task.
+-->
+<h2>Why SVC</h2>
+<p>The <a href="cortex-m-privilege-msp-psp.html">privilege article</a> sets up a task that runs unprivileged on its own stack, with an MPU that only lets it reach its code and RAM. In that state, writing to SysTick is a BusFault and reading the UART is a MemManage fault. The task still needs services, so the kernel offers a door: the <strong>SVC</strong> (supervisor call) instruction. It's the Cortex-M counterpart of <code>syscall</code> on x86-64 or <code>svc</code> on AArch64 (see <a href="system-calls-arm64-x86-64.html">system calls on ARM64 and x86-64</a>), with the same idea: a synchronous exception that enters privileged code at one fixed address.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Unprivileged thread on PSP executes svc #2; hardware stacks r0-r3, r12, LR, PC, xPSR on PSP and enters SVC_Handler in privileged handler mode on MSP; the handler reads the number from the instruction, uses r0-r3 from the frame, writes the result into the frame's r0; exception return restores registers">
+<rect class="cu" x="20" y="30" width="190" height="70"/><text x="115" y="54" text-anchor="middle" class="h">task (unprivileged, PSP)</text><text x="115" y="76" text-anchor="middle" class="m s">r0..r3 = args</text><text x="115" y="92" text-anchor="middle" class="m s">svc #2</text>
+<rect class="b" x="245" y="30" width="190" height="70"/><text x="340" y="54" text-anchor="middle" class="h">hardware</text><text x="340" y="76" text-anchor="middle" class="s">push 8 words on PSP,</text><text x="340" y="92" text-anchor="middle" class="s">handler mode, MSP</text>
+<rect class="sg" x="470" y="30" width="190" height="70"/><text x="565" y="54" text-anchor="middle" class="h">SVC_Handler</text><text x="565" y="76" text-anchor="middle" class="s">n = *(PC - 2) low byte</text><text x="565" y="92" text-anchor="middle" class="s">frame[0] = result</text>
+<path class="ln" d="M210 65h35M435 65h35"/>
+<rect class="b" x="245" y="140" width="415" height="60"/><text x="452" y="164" text-anchor="middle" class="m s">frame on PSP: r0 r1 r2 r3 r12 LR PC xPSR</text><text x="452" y="186" text-anchor="middle" class="s">args in, result out: the handler edits the stacked r0</text>
+<path class="ls dash" d="M565 100v40"/><path class="lc" d="M245 170H115V100"/><text class="s" x="20" y="220">exception return: unstack, r0 = result</text>
+</svg><figcaption>The stacked frame is the interface. Arguments come from the task's r0–r3, and the result goes back through the stacked r0.</figcaption></figure>
+
+<h2>The user side</h2>
+<p>A system call is a few register assignments and one instruction. GCC's local register variables put the arguments in exactly r0–r3, and the <code>"i"</code> constraint embeds the call number in the instruction:</p>
+```c
+enum { SYS_WRITE, SYS_TICKS, SYS_ADD4, SYS_EXIT };
+
+#define SYSCALL(n, a, b, c, d) ({ register uint32_t r0 __asm__("r0") = (uint32_t)(a), r1 __asm__("r1") = (uint32_t)(b), \
+    r2 __asm__("r2") = (uint32_t)(c), r3 __asm__("r3") = (uint32_t)(d); \
+    __asm__ volatile("svc %[num]" : "+r"(r0) : [num] "i"(n), "r"(r1), "r"(r2), "r"(r3) : "memory"); r0; })
+
+static void uputs(const char *s) { SYSCALL(SYS_WRITE, s, strlen(s), 0, 0); }
+```
+<p>The <code>"+r"(r0)</code> tells GCC that r0 carries an argument in and the result out. The <code>"memory"</code> clobber stops it from caching values across the call, since the kernel may read or write memory the task passed to it. The instruction assembles to the 16-bit encoding <code>0xDFnn</code>, where nn is the call number (see <a href="thumb2-instruction-encoding.html">Thumb-2 encoding</a>).</p>
+
+<h2>The kernel side</h2>
+```c
+void svc_dispatch(uint32_t *frame)                 /* frame = r0 r1 r2 r3 r12 lr pc xpsr */
+{
+    uint8_t number = ((uint8_t *)frame[6])[-2];    /* low byte of the SVC instruction just executed */
+    switch (number) {
+    case SYS_WRITE: for (uint32_t i = 0; i < frame[1]; i++) { char c = ((char *)frame[0])[i]; if (c == '\n') uart_putc('\r'); uart_putc(c); }
+                    frame[0] = frame[1]; break;    /* return value goes back in the stacked r0 */
+    case SYS_TICKS: frame[0] = ticks; break;
+    case SYS_ADD4:  frame[0] = frame[0] + frame[1] + frame[2] + frame[3]; break;
+    case SYS_EXIT:  printf("[kernel] exit(%lu) from the unprivileged task\n", frame[0]); qemu_exit(); break;
+    default:        frame[0] = (uint32_t)-1;
+    }
+}
+__attribute__((naked)) void SVC_Handler(void)
+{
+    __asm__ volatile("tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n b svc_dispatch\n");
+}
+```
+<ul>
+<li><strong>Which stack?</strong> The task runs on PSP, so its frame is there. EXC_RETURN bit 2 says so, and the naked entry picks the right one (the same trick as the <a href="cortex-m-hardfault-decoding.html">fault handler</a>).</li>
+<li><strong>The call number isn't in any register.</strong> The core ignores the SVC immediate. The stacked PC points at the instruction <em>after</em> the SVC, so the number is the low byte at PC − 2 (little-endian).</li>
+<li><strong>Arguments</strong> are the stacked r0–r3. Reading the live registers in C would be wrong, because the compiler has already reused them.</li>
+<li><strong>The result</strong> is written into the stacked r0. On exception return the hardware pops the frame, and the task sees the value in r0.</li>
+</ul>
+<p>One thing this toy kernel skips, and a real one must not: <strong>validate every argument</strong>. <code>SYS_WRITE</code> receives a pointer and a length from unprivileged code and reads that memory with privileged rights. A task could pass the address of kernel data or a peripheral, and the kernel would read it on its behalf. A real kernel checks the range against the task's own MPU regions first (FreeRTOS-MPU's <code>xPortIsAuthorizedToAccessBuffer</code> does this).</p>
+
+<h2>Running it</h2>
+```text
+[kernel] privileged thread mode: CONTROL = 0, MSP in use
+[user] CONTROL = 3 (nPRIV=1, SPSEL=1), SP = 0x20000868
+[user] tried to write CONTROL = 0: it still reads 3 (ignored, no fault)
+[user] executed CPSID I: PRIMASK = 0 (ignored, interrupts still on)
+  -> BusFault at PC 0x00000342, CFSR 0x00008200, BFAR 0xe000e010 [PRECISERR], from thread mode on PSP
+[user] wrote SysTick CSR: faulted
+  -> MemManage at PC 0x00000362, CFSR 0x00000082, MMFAR 0x40004000 [DACCVIOL], from thread mode on PSP
+[user] read the UART directly: faulted
+[user] ...but printing through SYS_WRITE works
+[user] SYS_ADD4(1, 2, 3, 4) = 10
+[user] 100000 SVC round trips took 231 SysTick periods of 10 us (QEMU icount)
+[kernel] exit(7) from the unprivileged task
+```
+<p>Every <code>[user]</code> line was printed by the unprivileged task through <code>SYS_WRITE</code> (formatted with <code>snprintf</code> into its own buffer first). The task couldn't touch the UART directly, but the system call could. <code>SYS_ADD4</code> shows four arguments in and a result out, and <code>SYS_EXIT</code> passed its status 7 to the kernel.</p>
+
+<h2>What it costs</h2>
+<p>100,000 calls to <code>SYS_TICKS</code> took 231 SysTick periods of 10 µs, so 2.31 ms of emulated time: about 23 ns per round trip. With QEMU's <code>-icount shift=0</code> that's about 23 <em>instructions</em> (wrapper, entry, dispatch, return), not cycles. QEMU doesn't charge for exception entry and return. On a real Cortex-M3, exception entry takes 12 cycles and return a similar number, so a round trip costs a few tens of cycles. That's still cheap, much cheaper than a Linux system call, because there's no address-space switch, no cache flush and no kernel stack switch beyond MSP/PSP.</p>
+
+<h2>SVC must be taken immediately</h2>
+<p>SVC is synchronous: the instruction can't complete until its exception is taken. In the same program we called SVC from the SysTick handler. SysTick had priority 0x40, more urgent than SVCall's 0x80:</p>
+```text
+[isr] calling SVC from SysTick (priority 0x40; SVCall is 0x80)...
+  -> HardFault at PC 0x00000292, CFSR 0x00000000, from MSP
+  HFSR 0x40000000: unrecoverable here
+```
+<p>Because SVCall couldn't preempt the running handler, the core escalated it to HardFault with <code>HFSR.FORCED</code> (see <a href="cortex-m-nvic-interrupt-priorities.html">NVIC priorities</a>). Unlike the other forced faults, CFSR is empty here: no usage, bus or memory fault happened. The same escalation happens if SVC is executed with <code>PRIMASK</code> set, or at any execution priority equal to or more urgent than SVCall's. That's why RTOS kernels provide separate <code>...FromISR()</code> functions instead of making interrupt handlers use system calls.</p>
+
+<h2>How real systems use it</h2>
+<ul>
+<li><strong>Starting the scheduler.</strong> FreeRTOS's Cortex-M3 port starts the first task with <code>svc 0</code>, and the SVC handler restores the first task's context (see <a href="rtos-context-switch-cortex-m.html">the RTOS context switch</a>).</li>
+<li><strong>Kernel calls from unprivileged tasks.</strong> FreeRTOS-MPU and Zephyr's user mode route API calls through SVC, with argument validation.</li>
+<li><strong>Secure firmware and bootloaders.</strong> Calls into a firmware library or a secure monitor, with a table of numbered services.</li>
+<li><strong>More than four arguments:</strong> pass a pointer to a struct, and validate it. Arguments 5+ on the caller's stack are also reachable from the frame (above the 8 stacked words), but a struct is simpler.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>SVC is a synchronous exception into privileged handler mode. The hardware stacks r0–r3, r12, LR, PC and xPSR on the caller's stack. The handler finds the call number as the low byte at stacked PC − 2, reads arguments from the stacked r0–r3, and returns a result by writing the stacked r0. Validate every argument. A round trip cost about 23 emulated instructions. SVC from a more urgent interrupt is a FORCED HardFault.</p></div>

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook | LowLevel Labs</title>
+<meta name="description" content="Three FreeRTOS tasks with known loads (30 %, 10 %, 10 %) on a Cortex-M3: what vTaskGetRunTimeStats reports and why it reads 20 %, an idle-hook load meter that agreed within 1 %, stack high-water marks from vTaskList, and the busy-wait mistake that made a task look lighter than it was.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rtos-cpu-load-runtime-stats.html">
+<meta property="og:title" content="Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook"><meta property="og:description" content="Three FreeRTOS tasks with known loads (30 %, 10 %, 10 %) on a Cortex-M3: what vTaskGetRunTimeStats reports and why it reads 20 %, an idle-hook load meter that agreed within 1 %, stack high-water marks from vTaskList, and the busy-wait mistake that made a task look lighter than it was.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rtos-cpu-load-runtime-stats.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rtos-cpu-load-runtime-stats.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rtos-cpu-load-runtime-stats.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook", "description": "Three FreeRTOS tasks with known loads (30 %, 10 %, 10 %) on a Cortex-M3: what vTaskGetRunTimeStats reports and why it reads 20 %, an idle-hook load meter that agreed within 1 %, stack high-water marks from vTaskList, and the busy-wait mistake that made a task look lighter than it was.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook</h1>
+<p class="lede">"How busy is the CPU?" decides whether a new feature fits, whether a task can be moved, and whether a watchdog reset was a deadline problem. FreeRTOS can tell you per task, for the price of one timer. We set up tasks with known loads and checked what the numbers really say.</p>
+<div class="byline"><span>10 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rtos-cpu-load-runtime-stats.png" width="1600" height="840" alt="Cover diagram: Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-setup">The setup</a></li><li><a href="#run-time-stats-need-a-clock">Run-time stats need a clock</a></li><li><a href="#the-first-measurement-was-wrong">The first measurement was wrong</a></li><li><a href="#what-vtaskgetruntimestats-said">What vTaskGetRunTimeStats said</a></li><li><a href="#a-lighter-load-meter-the-idle-hook">A lighter load meter: the idle hook</a></li><li><a href="#stack-high-water-marks-for-free">Stack high-water marks, for free</a></li><li><a href="#using-the-numbers">Using the numbers</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-setup">The setup</h2>
+<p>Three tasks with known CPU demand, each periodic with <a href="rtos-periodic-tasks-jitter.html"><code>xTaskDelayUntil</code></a>:</p>
+<ul>
+<li><strong>control</strong> (priority 3): 3 ms of work every 10 ms, so 30 %</li>
+<li><strong>logger</strong> (priority 2): 10 ms every 100 ms, so 10 %</li>
+<li><strong>ui</strong> (priority 1): 5 ms every 50 ms, so 10 %</li>
+</ul>
+<p>That totals 50 %, so the idle task should get the other half. A higher-priority monitor task first measures for one second with nothing else running, then starts the three workers, waits two seconds, and prints the statistics. It runs on a Cortex-M3 (QEMU <code>mps2-an385</code>) under FreeRTOS V11.</p>
+
+<h2 id="run-time-stats-need-a-clock">Run-time stats need a clock</h2>
+<p>With <code>configGENERATE_RUN_TIME_STATS</code> enabled, the kernel reads a counter at every context switch and adds the elapsed time to the task being switched out. You supply the counter, which should be 10–100 times faster than the tick. We used the board's second timer at 25 MHz, scaled to microseconds:</p>
+<pre><code class="language-c">/* FreeRTOSConfig.h */
+#define configGENERATE_RUN_TIME_STATS           1
+#define configUSE_STATS_FORMATTING_FUNCTIONS    1
+#define configRUN_TIME_COUNTER_TYPE             uint32_t
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() stats_timer_init()
+#define portGET_RUN_TIME_COUNTER_VALUE()         stats_timer_now()
+
+/* stats.c */
+void stats_timer_init(void) { T1_RELOAD = 0xFFFFFFFF; T1_VALUE = 0xFFFFFFFF; T1_CTRL = 1; }
+uint32_t stats_timer_now(void) { return (0xFFFFFFFFu - T1_VALUE) / 25u; }   /* microseconds */</code></pre>
+<p>A 32-bit microsecond counter wraps after 71 minutes. For longer runs use a 64-bit counter type, or read the stats periodically and work with differences.</p>
+
+<h2 id="the-first-measurement-was-wrong">The first measurement was wrong</h2>
+<p>The first version simulated each task's work with a busy-wait on the clock: "spin until 3 ms have passed". The stats then said logger had used 140 ms of CPU in two seconds instead of 200 ms. Nothing was wrong with the stats. The work was. While logger was spinning, control preempted it, and control's run time counted towards logger's 10 ms window. Logger's wall-clock window was right; its <em>CPU work</em> was 30 % short. To measure the measurement, the work must be a fixed amount of computation, so we replaced it with a loop of known length:</p>
+<pre><code class="language-c">static void work_us(uint32_t us)          /* a fixed amount of CPU work: 4 instructions x 250 = 1 us at 1 ns/instruction */
+{
+    uint32_t n = us * 250;
+    __asm__ volatile("1: nop\n nop\n subs %0, %0, #1\n bne 1b" : "+r"(n));
+}</code></pre>
+<p>The same trap exists in real code. A task that busy-waits for a peripheral "for 2 ms" really uses 2 ms of CPU only if nothing preempts it.</p>
+
+<h2 id="what-vtaskgetruntimestats-said">What vTaskGetRunTimeStats said</h2>
+<pre><code class="language-text">vTaskGetRunTimeStats (since start, including the 1 s calibration):
+Task            Abs time (us)   %
+monitor    	10		&lt;1%
+control    	600001		20%
+IDLE       	1999914		66%
+logger     	200039		6%
+ui         	200040		6%
+Tmr Svc    	0		&lt;1%</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Two bars: since boot (3 s) control 20 %, logger 7 %, ui 7 %, idle 66 %; during the 2 s load window control 30 %, logger 10 %, ui 10 %, idle 50 %">
+<text class="h" x="20" y="28">Same counters, two windows</text>
+<text class="s" x="20" y="64">since boot (3 s)</text>
+<rect class="wn" x="150" y="48" width="100" height="26"/><text x="200" y="66" text-anchor="middle" class="s">control 20%</text>
+<rect class="cu" x="250" y="48" width="35" height="26"/><rect class="b" x="285" y="48" width="35" height="26"/>
+<rect class="sg" x="320" y="48" width="330" height="26"/><text x="485" y="66" text-anchor="middle" class="s">IDLE 66%</text>
+<text class="s" x="20" y="124">last 2 s only</text>
+<rect class="wn" x="150" y="108" width="150" height="26"/><text x="225" y="126" text-anchor="middle" class="s">control 30%</text>
+<rect class="cu" x="300" y="108" width="50" height="26"/><text x="325" y="126" text-anchor="middle" class="s">10%</text>
+<rect class="b" x="350" y="108" width="50" height="26"/><text x="375" y="126" text-anchor="middle" class="s">10%</text>
+<rect class="sg" x="400" y="108" width="250" height="26"/><text x="525" y="126" text-anchor="middle" class="s">IDLE 50%</text>
+<text class="s" x="150" y="160">logger and ui are the two smaller bars. The 2 s figures are the "Abs time" deltas</text>
+<text class="s" x="150" y="180">divided by 2,000,000 µs, since the workers only existed during that window.</text>
+</svg><figcaption>The kernel's percentages are of total time since the scheduler started. For "load now", subtract two snapshots.</figcaption></figure>
+<p>The absolute times are exact: control 600,001 µs (3 ms × 200 periods), logger 200,039 µs, ui 200,040 µs, and they add up, with IDLE, to the 3,000,004 µs since the scheduler started. The percentages look wrong: 20 %, 6 %, 6 %. They're correct, but they're percentages of <em>everything since boot</em>, including the second when the workers didn't exist. Over the two seconds that matter, control used 30 %, logger and ui 10 % each, and idle 50 %, exactly as designed.</p>
+<p>So for a load meter, take two snapshots (<code>uxTaskGetSystemState()</code> returns each task's counter in a struct, without the text formatting) and divide the differences. Also note that ISRs aren't tasks. Interrupt time is charged to whichever task was running when the interrupt hit.</p>
+
+<h2 id="a-lighter-load-meter-the-idle-hook">A lighter load meter: the idle hook</h2>
+<p>If you only need total load, the idle task can measure it. Count loops in the idle hook, calibrate the count once with no load, and compare:</p>
+<pre><code class="language-c">static volatile uint32_t idle_loops;
+void vApplicationIdleHook(void) { idle_loops++; }                         /* counts while nothing else runs */
+
+/* in the monitor task */
+vTaskDelay(pdMS_TO_TICKS(1000));                       /* calibration: idle loops in 1 s with no load */
+uint32_t idle_max = idle_loops;
+/* ... start the workers, wait 2 s ... */
+printf("idle hook: %lu loops in 2 s under load -&gt; CPU load %lu %%\n", i1, (uint32_t)(100 - (uint64_t)i1 * 100 / (2ull * idle_max)));</code></pre>
+<pre><code class="language-text">idle hook: 62497148 loops in 1 s with nothing else running
+idle hook: 62486901 loops in 2 s under load -&gt; CPU load 51 %</code></pre>
+<p>That's within 1 % of the true 50 %. Under load, the idle task got two seconds' worth of half-speed looping, almost exactly one calibrated second. Note the 64-bit cast: our first version computed <code>i1 * 100</code> in 32 bits, overflowed at 62 million × 100, and reported 82 %. The idle hook is cheap and needs no timer, but it's only valid if nothing else changes the idle loop's speed, such as tickless idle or a <code>WFI</code> in the hook. Once the idle task sleeps, count sleep time instead.</p>
+
+<h2 id="stack-high-water-marks-for-free">Stack high-water marks, for free</h2>
+<pre><code class="language-text">vTaskList: name, state, priority, stack high-water mark (words), number
+monitor    	X	4	384	1
+control    	R	3	228	4
+IDLE       	R	0	230	2
+logger     	B	2	228	5
+ui         	B	1	228	6
+Tmr Svc    	B	5	480	3</code></pre>
+<p>The fourth column is the smallest amount of stack, in words, that has ever been free. The workers were created with 256 words and never used more than 28, so they could be cut to 64 with margin. The timer task, at 512 words with 480 free, is oversized too. High-water marks only show what has happened so far, so measure after exercising the worst-case paths, and keep stack overflow checking on (see <a href="stack-overflow-detection.html">stack overflow detection</a>). State letters: X running (the task that called vTaskList), R ready, B blocked.</p>
+
+<h2 id="using-the-numbers">Using the numbers</h2>
+<ul>
+<li><strong>Budget, don't guess.</strong> Keep total load well below 100 %, and the high-priority tasks' share low enough for <a href="rate-monotonic-scheduling-analysis.html">rate-monotonic</a> bounds to hold.</li>
+<li><strong>Log peaks, not just averages.</strong> Snapshot the counters every second and keep the worst interval.</li>
+<li><strong>Disable formatting in production</strong> if flash is tight. <code>uxTaskGetSystemState()</code> gives the raw numbers to send over a debug link.</li>
+<li><strong>Keep it on in release builds.</strong> The cost is one timer read per context switch.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Run-time stats charge each task's time from a fast counter you provide. Their percentages are since boot (ours read 20 %/6 %/6 % for tasks that really used 30 %/10 %/10 %), so subtract snapshots for current load. An idle-hook counter, calibrated once, agreed within 1 %, but use 64-bit arithmetic. A busy-wait on the clock understates CPU work under preemption. vTaskList's high-water marks showed 256-word stacks using only 28.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-periodic-tasks-jitter.html"><small>Previous in RTOS & VxWorks</small><span>Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

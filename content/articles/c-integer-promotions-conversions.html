@@ -1,0 +1,125 @@
+<!--meta
+title: C Integer Promotions and Conversions: The Rules Behind the Bugs
+description: Twelve one-line C expressions run on x86-64 Linux and on a Cortex-M3: uint8_t arithmetic done in int, ~ on a byte, signed vs unsigned comparisons that change answer with sizeof(long), plain char signedness, a uint16_t multiplication that overflows signed int, and what -Wall and UBSan catch.
+topic: c
+date: 2026-12-29
+read: 11 min read
+order: 120
+lede: C never does arithmetic on anything smaller than an int, and when signed meets unsigned it follows rules most people only half remember. The results look like compiler bugs until you know the rules. We ran the classic cases on a PC and a microcontroller, where some of them even give different answers.
+-->
+<h2>The two rules</h2>
+<p><strong>Integer promotion.</strong> Before any arithmetic, operands narrower than <code>int</code> (<code>char</code>, <code>short</code>, <code>uint8_t</code>, <code>uint16_t</code>, bit-fields, <code>_Bool</code>) are converted to <code>int</code>, or to <code>unsigned int</code> if int can't hold all their values, which never happens for 8- and 16-bit types when int is 32 bits.</p>
+<p><strong>The usual arithmetic conversions.</strong> When the two operands of a binary operator still have different types, they're brought to a common type. If one is unsigned and has at least the rank (size) of the other, the signed one is converted to unsigned. If the signed type is <em>bigger</em> and can hold every value of the unsigned one, the unsigned one is converted to the signed type.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Flow: narrow operands are promoted to int; then if types differ, signed converts to unsigned when the unsigned type is at least as wide; otherwise the wider signed type wins; the result is narrowed only when stored">
+<rect class="b" x="20" y="30" width="180" height="60"/><text x="110" y="56" text-anchor="middle" class="h">uint8_t, int16_t, char...</text><text x="110" y="76" text-anchor="middle" class="s">promoted to int</text>
+<rect class="cu" x="250" y="30" width="180" height="60"/><text x="340" y="56" text-anchor="middle" class="h">same type now?</text><text x="340" y="76" text-anchor="middle" class="s">yes: compute</text>
+<rect class="wn" x="480" y="30" width="180" height="60"/><text x="570" y="52" text-anchor="middle" class="h">signed vs unsigned</text><text x="570" y="70" text-anchor="middle" class="s">unsigned at least as wide:</text><text x="570" y="86" text-anchor="middle" class="s">signed becomes unsigned</text>
+<rect class="sg" x="480" y="130" width="180" height="60"/><text x="570" y="152" text-anchor="middle" class="h">signed type wider</text><text x="570" y="170" text-anchor="middle" class="s">and can hold all values:</text><text x="570" y="186" text-anchor="middle" class="s">unsigned becomes signed</text>
+<rect class="b" x="250" y="130" width="180" height="60"/><text x="340" y="156" text-anchor="middle" class="h">store the result</text><text x="340" y="176" text-anchor="middle" class="s">narrowed (wraps) only here</text>
+<path class="ln" d="M200 60h50M430 60h50"/><path class="ls dash" d="M570 90v40"/><path class="ln" d="M340 90v40"/>
+</svg><figcaption>Promotion first, then the common type. The result becomes narrow again only when you assign it.</figcaption></figure>
+<p>We put twelve one-liners in a program and ran it twice: built with GCC for x86-64 Linux, and with arm-none-eabi-gcc for a Cortex-M3 (run in QEMU), both at -O2.</p>
+
+<h2>Promotion to int</h2>
+```c
+uint8_t a = 200, b = 100;
+printf("1. uint8_t 200 + 100 = %d, and sizeof(a + b) = %u\n", a + b, (unsigned)sizeof(a + b));
+uint8_t c = a + b;
+printf("2. stored back into a uint8_t: %u\n", c);
+uint8_t m = 0x0F;
+printf("3. ~m == 0xF0 ? %s   (~m is %d)\n", (~m == 0xF0) ? "yes" : "no", ~m);
+printf("4. (uint8_t)~m == 0xF0 ? %s\n", ((uint8_t)~m == 0xF0) ? "yes" : "no");
+unsigned short us = 1; int shifted = us << 16;
+printf("11. unsigned short 1 << 16 = %d (not 0: it was promoted to int first)\n", shifted);
+```
+```text
+1. uint8_t 200 + 100 = 300, and sizeof(a + b) = 4
+2. stored back into a uint8_t: 44
+3. ~m == 0xF0 ? no   (~m is -16)
+4. (uint8_t)~m == 0xF0 ? yes
+11. unsigned short 1 << 16 = 65536 (not 0: it was promoted to int first)
+```
+<p>Both machines printed these lines identically. The sum of two bytes is an int, 300, 4 bytes wide. It wraps to 300 − 256 = 44 only when stored in a <code>uint8_t</code>. The one that bites register code is line 3: <code>m</code> is promoted to the int 0x0000000F before <code>~</code>, so <code>~m</code> is 0xFFFFFFF0 = −16, never equal to 0xF0. Code like <code>if (~reg_byte == MASK)</code> is always false. Cast the result back to the narrow type (line 4), or mask it with <code>&amp; 0xFF</code>. See also <a href="c-bit-manipulation-registers.html">bit manipulation for registers</a>.</p>
+
+<h2>Signed meets unsigned</h2>
+```c
+int neg = -1; unsigned one = 1;
+printf("5. -1 < 1u ? %s   (-1 becomes %u)\n", (neg < one) ? "yes" : "no", (unsigned)neg);
+long lneg = -1;
+printf("6. -1L < 1u ? %s   (long is %u bytes)\n", (lneg < one) ? "yes" : "no", (unsigned)sizeof(long));
+size_t len = 3; int i = -1;
+printf("12. int -1 < size_t 3 ? %s\n", (i < len) ? "yes" : "no");
+```
+```text
+[x86-64 Linux, gcc]
+5. -1 < 1u ? no   (-1 becomes 4294967295)
+6. -1L < 1u ? yes   (long is 8 bytes)
+12. int -1 < size_t 3 ? no
+[Cortex-M3, arm-none-eabi-gcc]
+5. -1 < 1u ? no   (-1 becomes 4294967295)
+6. -1L < 1u ? no   (long is 4 bytes)
+12. int -1 < size_t 3 ? no
+```
+<p>Lines 5 and 12: int and unsigned have the same rank, so −1 is converted to unsigned and becomes 4,294,967,295. The classic victim is <code>for (int i = 0; i &lt; len - 1; i++)</code> with an unsigned <code>len</code> of 0: <code>len - 1</code> is 4 billion.</p>
+<p>Line 6 is the surprise: <strong>the same expression gives opposite answers</strong>. On x86-64 Linux, <code>long</code> is 8 bytes and can hold every <code>unsigned int</code>, so the second rule applies: <code>1u</code> becomes a long, the comparison is signed, and −1 &lt; 1. On the Cortex-M3, <code>long</code> is 4 bytes, the same rank as unsigned int, so −1L becomes unsigned and the answer is no. Code ported between a 64-bit host and a 32-bit target, or between LP64 Linux and LLP64 Windows, can change behaviour this way without a single warning on the target.</p>
+
+<h2>Is char signed?</h2>
+```c
+char ch = (char)0xE9;                                  /* 'é' in Latin-1 */
+printf("7. char 0xE9 is %d, and (ch == 0xE9) is %s: plain char is %s here\n", ch, ch == 0xE9 ? "true" : "false",
+       (CHAR_MIN < 0) ? "signed" : "unsigned");
+```
+```text
+x86-64:    7. char 0xE9 is -23, and (ch == 0xE9) is false: plain char is signed here
+Cortex-M3: 7. char 0xE9 is 233, and (ch == 0xE9) is true: plain char is unsigned here
+```
+<p>The C standard leaves the signedness of plain <code>char</code> to the platform. The Arm procedure call standard makes it unsigned, and x86 ABIs make it signed. So a protocol parser that keeps bytes in <code>char</code> and compares them with values above 127, or uses them as an array index (a negative one, on x86), works on one target and breaks on the other. Use <code>uint8_t</code> for bytes and keep <code>char</code> for text. (GCC's <code>-funsigned-char</code> or <code>-fsigned-char</code> force one behaviour, but that hides the bug rather than fixing it.)</p>
+
+<h2>Overflow you can watch happen</h2>
+```c
+static volatile uint16_t big16 = 65535;
+uint16_t x = big16;
+uint32_t prod = x * x;                                 /* both promote to (signed) int */
+printf("8. uint16_t 65535 * 65535 = %lu (int multiplication: signed overflow, undefined behaviour)\n", (unsigned long)prod);
+uint32_t prod_ok = (uint32_t)x * x;
+printf("9. (uint32_t)65535 * 65535 = %lu\n", (unsigned long)prod_ok);
+uint8_t s = 1;
+printf("10. uint8_t 1 << 31 = %ld (shifting a promoted int into the sign bit)\n", (long)(s << 31));
+```
+```text
+x86-64 -O0:  8. uint16_t 65535 * 65535 = 4294836225 (int multiplication: signed overflow, undefined behaviour)
+x86-64 -O2:  8. uint16_t 65535 * 65535 = 18446744073709420545 (int multiplication: signed overflow, undefined behaviour)
+Cortex-M3:   8. uint16_t 65535 * 65535 = 4294836225 (int multiplication: signed overflow, undefined behaviour)
+both:        9. (uint32_t)65535 * 65535 = 4294836225
+both:       10. uint8_t 1 << 31 = -2147483648 (shifting a promoted int into the sign bit)
+```
+<p>Two <em>unsigned</em> 16-bit values are promoted to <em>signed</em> int, and 65535 × 65535 = 4,294,836,225 doesn't fit in a 32-bit int. Signed overflow is undefined behaviour (see <a href="c-undefined-behavior-embedded.html">undefined behaviour in embedded C</a>), and at -O2 on x86-64 we got a value that a <code>uint32_t</code> variable can't even hold. The generated code shows why: <code>imull %ebx, %ebx</code> wrapped to −131071 in a 32-bit register, then <code>movslq</code> sign-extended it for the 64-bit printf argument. Assuming signed overflow can't happen, the optimiser had concluded the product is non-negative, so sign extension looked equivalent to the zero extension a <code>uint32_t</code> needs. It printed 2<sup>64</sup> − 131071. The Cortex-M3 printed the "expected" number, by luck rather than right. The fix is to make the arithmetic unsigned and wide enough <em>before</em> it happens: <code>(uint32_t)x * x</code>. Casting the result afterwards is too late.</p>
+
+<h2>What the tools caught</h2>
+<p><code>gcc -Wall -Wextra -O2</code> on x86-64:</p>
+```text
+24:53: warning: comparison of promoted bitwise complement of an unsigned value with constant [-Wsign-compare]
+27:56: warning: comparison of integer expressions of different signedness: 'int' and 'unsigned int' [-Wsign-compare]
+31:90: warning: comparison is always false due to limited range of data type [-Wtype-limits]
+43:47: warning: comparison of integer expressions of different signedness: 'int' and 'size_t' {aka 'long unsigned int'} [-Wsign-compare]
+```
+<p>Four warnings: the <code>~m</code> trap (line 3 of the output), the two signed/unsigned comparisons, and the <code>char</code> comparison, which on x86 can never be true. Adding <code>-Wconversion -Wsign-conversion</code> produced no extra warnings for this file. The overflow and the shift were not caught at compile time, because they depend on run-time values. The undefined-behaviour sanitizer found both when the program ran:</p>
+```text
+$ gcc -O2 -fsanitize=undefined promo.c && ./a.out
+promo.c:34:23: runtime error: signed integer overflow: 65535 * 65535 cannot be represented in type 'int'
+promo.c:39:96: runtime error: left shift of 1 by 31 places cannot be represented in type 'int'
+```
+<p>That's a strong argument for compiling the portable parts of firmware (parsers, protocol logic, maths) for the PC and running their tests under the sanitizers (see <a href="unit-testing-embedded-c-host.html">unit testing on the host</a> and <a href="asan-valgrind-memory-bugs.html">ASan and Valgrind</a>).</p>
+
+<h2>Rules that avoid all of this</h2>
+<ul>
+<li><strong>Widen before the operation:</strong> <code>(uint32_t)a * b</code>, <code>(uint64_t)ticks * 1000</code>.</li>
+<li><strong>Narrow after <code>~</code> and <code>&lt;&lt;</code></strong> on small types: <code>(uint8_t)~mask</code>, <code>(uint16_t)(x &lt;&lt; 4)</code>.</li>
+<li><strong>Shift unsigned values:</strong> <code>1u &lt;&lt; 31</code>, never <code>1 &lt;&lt; 31</code>.</li>
+<li><strong>Don't compare signed with unsigned.</strong> Make one side's type explicit, and use <code>size_t</code> for sizes and indexes.</li>
+<li><strong>Use <code>uint8_t</code> for bytes.</strong> <code>char</code> is for text.</li>
+<li><strong>Turn on <code>-Wall -Wextra</code></strong> (see <a href="static-analysis-warnings-c.html">warnings and static analysis</a>) and run host builds under <code>-fsanitize=undefined</code>.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Anything narrower than int is promoted to int before arithmetic, so <code>~(uint8_t)0x0F</code> is −16 and two uint16_t values can overflow a signed int (undefined behaviour, visibly miscompiled at -O2 on x86-64). When signed meets unsigned of the same width, −1 becomes 4,294,967,295. sizeof(long) and the signedness of char differ between x86-64 and Arm, and flipped two of our results. Widen before the operation, narrow after, and let -Wall and UBSan check you.</p></div>

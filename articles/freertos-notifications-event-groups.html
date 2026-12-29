@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups | LowLevel Labs</title>
+<meta name="description" content="Measured on a Cortex-M3 under FreeRTOS 11: the RAM each signalling object costs, the round-trip time of a binary semaphore, a queue and a direct-to-task notification, how notifications count, and an event group waiting for two drivers at once.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/freertos-notifications-event-groups.html">
+<meta property="og:title" content="FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups"><meta property="og:description" content="Measured on a Cortex-M3 under FreeRTOS 11: the RAM each signalling object costs, the round-trip time of a binary semaphore, a queue and a direct-to-task notification, how notifications count, and an event group waiting for two drivers at once.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/freertos-notifications-event-groups.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/freertos-notifications-event-groups.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/freertos-notifications-event-groups.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups", "description": "Measured on a Cortex-M3 under FreeRTOS 11: the RAM each signalling object costs, the round-trip time of a binary semaphore, a queue and a direct-to-task notification, how notifications count, and an event group waiting for two drivers at once.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups</h1>
+<p class="lede">"Wake that task when this happens" is the most common thing an RTOS does. FreeRTOS gives you four ways to say it: semaphores, queues, event groups and direct-to-task notifications. They differ in RAM, speed and what they can express. We measured all four.</p>
+<div class="byline"><span>11 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/freertos-notifications-event-groups.png" width="1600" height="840" alt="Cover diagram: FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#four-ways-to-signal-a-task">Four ways to signal a task</a></li><li><a href="#round-trip-time">Round-trip time</a></li><li><a href="#notifications-count-if-you-ask-them-to">Notifications count, if you ask them to</a></li><li><a href="#event-groups-wait-for-all-of-several-things">Event groups: wait for ALL of several things</a></li><li><a href="#which-one-to-use">Which one to use</a></li></ol></aside>
+<article class="prose">
+<h2 id="four-ways-to-signal-a-task">Four ways to signal a task</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Four signalling mechanisms: semaphore and queue are separate kernel objects any task can wait on; event group holds bits several tasks can wait on with AND/OR; task notification is a value inside the receiving task's TCB">
+<rect class="b" x="20" y="30" width="150" height="110"/><text x="95" y="54" text-anchor="middle" class="h">binary semaphore</text><text x="95" y="76" text-anchor="middle" class="s">an object: give / take</text><text x="95" y="96" text-anchor="middle" class="s">any task may wait</text><text x="95" y="124" text-anchor="middle" class="m s">88 B</text>
+<rect class="b" x="185" y="30" width="150" height="110"/><text x="260" y="54" text-anchor="middle" class="h">queue</text><text x="260" y="76" text-anchor="middle" class="s">an object that</text><text x="260" y="96" text-anchor="middle" class="s">carries data</text><text x="260" y="124" text-anchor="middle" class="m s">96 B (1 x u32)</text>
+<rect class="b" x="350" y="30" width="150" height="110"/><text x="425" y="54" text-anchor="middle" class="h">event group</text><text x="425" y="76" text-anchor="middle" class="s">24 bits; wait for</text><text x="425" y="96" text-anchor="middle" class="s">ALL or ANY of a set</text><text x="425" y="124" text-anchor="middle" class="m s">40 B</text>
+<rect class="sg" x="515" y="30" width="145" height="110"/><text x="587" y="54" text-anchor="middle" class="h">task notification</text><text x="587" y="76" text-anchor="middle" class="s">a value inside the</text><text x="587" y="96" text-anchor="middle" class="s">receiver's TCB</text><text x="587" y="124" text-anchor="middle" class="m s">0 B extra</text>
+<text class="s" x="20" y="170">RAM measured with xPortGetFreeHeapSize() before and after each create (heap_4, Cortex-M3).</text>
+<text class="s" x="20" y="192">Semaphores, queues and event groups exist independently of tasks; a notification is addressed</text>
+<text class="s" x="20" y="212">to one particular task, and only that task can wait on it.</text>
+</svg><figcaption>The trade-off in one picture: objects are flexible and cost RAM; notifications are free but have exactly one receiver.</figcaption></figure>
+<p>The RAM numbers come from the heap before and after each create call, on a Cortex-M3 (QEMU <code>mps2-an385</code>) running FreeRTOS V11 with heap_4:</p>
+<pre><code class="language-text">RAM: binary semaphore 88 B, 1-item queue 96 B, event group 40 B, notification 0 B extra (in the TCB)</code></pre>
+<p>A binary semaphore in FreeRTOS <em>is</em> a queue: length 1, item size 0, so no item storage. Its 88 bytes are a queue control block plus the heap's per-block overhead. The 1-item queue adds 8 bytes, its 4-byte item rounded up to the heap's alignment. Notifications cost nothing extra because every task control block already contains <code>configTASK_NOTIFICATION_ARRAY_ENTRIES</code> notification values (1 by default) and a state byte for each.</p>
+
+<h2 id="round-trip-time">Round-trip time</h2>
+<p>The test has a priority-2 task signal a priority-3 waiter 10,000 times. Because the waiter has higher priority, every signal causes an immediate switch to the waiter, which counts the event and blocks again, switching back. So each round trip includes two context switches (see <a href="rtos-context-switch-cortex-m.html">the RTOS context switch</a>). Time comes from the board's 25 MHz timer, with QEMU's <code>-icount shift=0</code> (one instruction per nanosecond).</p>
+<pre><code class="language-c">static void waiter_task(void *p)         /* priority 3: wakes as soon as it is signalled */
+{
+    int mode = (int)p; uint32_t v;
+    for (;;) {
+        if (mode == M_SEM) xSemaphoreTake(sem, portMAX_DELAY);
+        else if (mode == M_QUEUE) xQueueReceive(q, &amp;v, portMAX_DELAY);
+        else ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        got++;
+    }
+}
+/* in the priority-2 task: */
+for (uint32_t i = 0; i &lt; N; i++) {
+    if (mode == M_SEM) xSemaphoreGive(sem);
+    else if (mode == M_QUEUE) xQueueSend(q, &amp;i, portMAX_DELAY);
+    else xTaskNotifyGive(waiter);
+}</code></pre>
+<pre><code class="language-text">binary semaphore       signal + switch to the waiter + block again:  779 ns per round trip (10000/10000 delivered)
+queue (1 x uint32_t)   signal + switch to the waiter + block again:  823 ns per round trip (10000/10000 delivered)
+task notification      signal + switch to the waiter + block again:  488 ns per round trip (10000/10000 delivered)</code></pre>
+<p>The notification round trip is 37% shorter than the semaphore's, because it skips the queue machinery: no queue lock, no list of waiting tasks to search, no item copy. The queue is the slowest, since it also copies the 4-byte item in and out. These are instruction counts from an emulator, so the ratios are what transfer to silicon, not the nanoseconds.</p>
+<p>(A bug in our first version is worth knowing about. We reused one waiter task and switched its mode between runs. The waiter was still blocked on the <em>semaphore</em> when the queue run started, so the queue filled up after one item and the sender blocked forever. One waiter per mode fixed it. A task can only be blocked on one thing at a time.)</p>
+
+<h2 id="notifications-count-if-you-ask-them-to">Notifications count, if you ask them to</h2>
+<pre><code class="language-c">vTaskSuspend(waiter);                                /* waiter can't run: gives pile up in its notification value */
+xTaskNotifyGive(waiter); xTaskNotifyGive(waiter); xTaskNotifyGive(waiter);
+printf("3 gives while the waiter couldn't run: notification value = %lu\n", ulTaskNotifyValueClear(waiter, 0));</code></pre>
+<pre><code class="language-text">3 gives while the waiter couldn't run: notification value = 3</code></pre>
+<p><code>xTaskNotifyGive()</code> increments the target's notification value, so nothing is lost while the task can't run. <code>ulTaskNotifyTake(pdTRUE, ...)</code>, as used in the waiter, returns the count and clears it to zero, behaving like a binary semaphore that tells you how many gives were merged. <code>ulTaskNotifyTake(pdFALSE, ...)</code> decrements by one instead, behaving like a counting semaphore. <code>xTaskNotify()</code> with <code>eSetBits</code> turns the value into 32 event bits, and <code>eSetValueWithOverwrite</code> into a one-item mailbox.</p>
+
+<h2 id="event-groups-wait-for-all-of-several-things">Event groups: wait for ALL of several things</h2>
+<p>A task often needs "the ADC conversion <em>and</em> the UART frame are both ready". With semaphores that takes two waits and careful ordering. An event group waits for a combination of bits directly:</p>
+<pre><code class="language-c">#define BIT_ADC  (1u &lt;&lt; 0)
+#define BIT_UART (1u &lt;&lt; 1)
+static void producer(void *p)            /* two "drivers" finish at different times */
+{
+    uint32_t bit = (uint32_t)p;
+    vTaskDelay(pdMS_TO_TICKS(bit == BIT_ADC ? 30 : 70));
+    xEventGroupSetBits(eg, bit);
+    vTaskDelete(NULL);
+}
+/* waiter: clear on exit = pdTRUE, wait for ALL = pdTRUE */
+EventBits_t b = xEventGroupWaitBits(eg, BIT_ADC | BIT_UART, pdTRUE, pdTRUE, pdMS_TO_TICKS(200));</code></pre>
+<pre><code class="language-text">event group: wait for ADC AND UART (timeout 200 ms)
+  t= 30 ms: ADC  sets its bit
+  t= 70 ms: UART sets its bit
+  woke at t=70 ms with bits 0x3 (both)
+  wait for ADC OR UART again, nobody sets anything: returned 0x0 after 50 ms (timeout)</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="Timeline: ADC sets bit 0 at 30 ms, the waiter stays blocked; UART sets bit 1 at 70 ms and the waiter wakes with both bits">
+<path class="ln" d="M40 110h600"/>
+<text class="m s" x="40" y="132">0</text><text class="m s" x="196" y="132">30 ms</text><text class="m s" x="404" y="132">70 ms</text>
+<rect class="b" x="200" y="56" width="110" height="34"/><text x="255" y="78" text-anchor="middle" class="s">ADC: bit 0</text>
+<rect class="b" x="408" y="56" width="110" height="34"/><text x="463" y="78" text-anchor="middle" class="s">UART: bit 1</text>
+<path class="ln" d="M210 90v20M418 90v20"/>
+<rect class="sg" x="530" y="56" width="120" height="34"/><text x="590" y="78" text-anchor="middle" class="s">waiter wakes: 0x3</text>
+<text class="s" x="40" y="40">waiter blocked in xEventGroupWaitBits(ADC | UART, wait for all)</text>
+<path class="lc dash" d="M40 48h490"/>
+<text class="s" x="40" y="160">bit 0 alone didn't wake it; bit 1 completed the set, and both bits were cleared on exit</text>
+</svg><figcaption>The waiter slept through the first bit and woke exactly when the set was complete.</figcaption></figure>
+<p>The waiter ignored the ADC bit at 30 ms and woke at 70 ms, when the set was complete, with both bits cleared on exit. A second wait, for <em>either</em> bit, timed out after 50 ms and returned 0. Several tasks can wait on the same group with different masks. <code>xEventGroupSync()</code> builds a rendezvous where N tasks each set their bit and all wait for everyone. Two cautions: <code>xEventGroupSetBits</code> from an ISR has to be deferred to the timer task (<code>xEventGroupSetBitsFromISR</code> does that), so it's slower than a notification from an ISR, and a bit carries no count. Two events before the waiter runs look like one.</p>
+
+<h2 id="which-one-to-use">Which one to use</h2>
+<ul>
+<li><strong>One ISR or task waking one specific task</strong>, the most common case: a task notification. It's the fastest, costs no RAM, and works from ISRs with <code>vTaskNotifyGiveFromISR()</code> (see <a href="rtos-isr-deferred-processing.html">ISR to task</a>).</li>
+<li><strong>Several possible receivers, or the receiver isn't known when the code is written</strong>: a semaphore.</li>
+<li><strong>Data must travel with the event</strong> (more than one 32-bit value, or several pending items): a queue (see <a href="rtos-semaphore-mutex-queue.html">semaphores, mutexes and queues</a>).</li>
+<li><strong>Waiting for a combination of conditions, or one event waking many tasks</strong>: an event group.</li>
+<li><strong>Mutual exclusion</strong>: none of these, use a mutex, which has priority inheritance (see <a href="rtos-priority-inversion.html">priority inversion</a>).</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Measured on FreeRTOS V11 on a Cortex-M3: a binary semaphore costs 88 B, a 1-item queue 96 B, an event group 40 B, and a task notification 0 B. A notification round trip took 488 ns against 779 ns for a semaphore and 823 ns for a queue. Notifications count gives, but have exactly one receiver. Event groups wait for ALL or ANY of several bits, and woke our task only when both drivers had finished.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="rtos-deadlock-lock-ordering.html"><small>Previous in RTOS & VxWorks</small><span>Deadlock in an RTOS: Reproduce It, Detect It, Fix It</span></a><a class="pn next" href="rtos-periodic-tasks-jitter.html"><small>Next in RTOS & VxWorks</small><span>Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

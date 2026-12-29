@@ -1,0 +1,127 @@
+<!--meta
+title: Strict Aliasing and restrict: What the Optimizer Assumes About Pointers
+description: A function that returns a stale value at -O2 because an int and a float pointer "can't" alias, the char exception, type punning done safely with memcpy, -fno-strict-aliasing, and how restrict lets GCC hoist a load out of a loop, and silently changes results when the promise is broken.
+topic: c
+date: 2026-12-29
+read: 10 min read
+order: 130
+lede: When two pointers might point at the same memory, the compiler has to be careful: every store through one could change what the other sees. C gives it two ways to stop worrying: rules about which types may alias, and the restrict keyword. Both make code faster, and both produce wrong answers when the code breaks the promise. We made it happen.
+-->
+<h2>The rule</h2>
+<p>C's <strong>strict aliasing</strong> rule (C11 6.5p7) says an object may only be accessed through an lvalue of its own type (or a compatible, qualified or signed/unsigned variant), through an aggregate or union containing it, or through a <strong>character type</strong>. Everything else, such as reading an <code>int</code> through a <code>float *</code>, is undefined behaviour. In return, the compiler may assume that pointers to different types don't point at the same memory, and keep values in registers across stores through the other type.</p>
+```c
+__attribute__((noinline)) int set_both(int *i, float *f)       /* may the compiler assume i != f? */
+{
+    *i = 1;
+    *f = 0.0f;
+    return *i;                 /* strict aliasing: a float store can't change an int, so return 1 */
+}
+
+__attribute__((noinline)) int set_both_char(int *i, unsigned char *c)
+{
+    *i = 1;
+    *c = 0;                    /* char may alias anything: the compiler must reload *i */
+    return *i;
+}
+```
+<p>We called both with the same address for both pointers, which is exactly what the rule forbids for <code>set_both</code>:</p>
+```c
+int x = 0;
+int r = set_both(&x, (float *)&x);
+printf("set_both(&x, (float *)&x) returned %d, x is now %d\n", r, x);
+x = 0;
+printf("set_both_char(&x, (unsigned char *)&x) returned %d\n", set_both_char(&x, (unsigned char *)&x));
+```
+
+<h2>What happened</h2>
+```text
+== gcc -O0
+set_both(&x, (float *)&x) returned 0, x is now 0
+set_both_char(&x, (unsigned char *)&x) returned 0
+== gcc -O2
+set_both(&x, (float *)&x) returned 1, x is now 0
+set_both_char(&x, (unsigned char *)&x) returned 0
+== gcc -O2 -fno-strict-aliasing
+set_both(&x, (float *)&x) returned 0, x is now 0
+set_both_char(&x, (unsigned char *)&x) returned 0
+```
+<p>At -O2, <code>set_both</code> returned 1 while <code>x</code> was actually 0: the function returned a value that was no longer in memory. The generated code shows why:</p>
+```text
+set_both (-O2):                      set_both (-O2 -fno-strict-aliasing):
+	movl	$1, (%rdi)             	movl	$1, (%rdi)
+	movl	$1, %eax               	movl	$0x00000000, (%rsi)
+	movl	$0x00000000, (%rsi)    	movl	(%rdi), %eax
+	ret                            	ret
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="With strict aliasing the compiler forwards the stored 1 to the return value without reloading; without it, it reloads after the float store and sees 0">
+<text class="h" x="20" y="24">-O2: "a float store can't change an int"</text>
+<rect class="b" x="20" y="36" width="140" height="40"/><text x="90" y="61" text-anchor="middle" class="m s">*i = 1</text>
+<rect class="sg" x="180" y="36" width="140" height="40"/><text x="250" y="61" text-anchor="middle" class="m s">ret = 1</text>
+<rect class="wn" x="340" y="36" width="140" height="40"/><text x="410" y="61" text-anchor="middle" class="m s">*f = 0.0f</text>
+<text class="s" x="500" y="61">returns 1, memory holds 0</text>
+<text class="h" x="20" y="124">-O2 -fno-strict-aliasing: "they might be the same"</text>
+<rect class="b" x="20" y="136" width="140" height="40"/><text x="90" y="161" text-anchor="middle" class="m s">*i = 1</text>
+<rect class="wn" x="180" y="136" width="140" height="40"/><text x="250" y="161" text-anchor="middle" class="m s">*f = 0.0f</text>
+<rect class="sg" x="340" y="136" width="140" height="40"/><text x="410" y="161" text-anchor="middle" class="m s">ret = *i</text>
+<text class="s" x="500" y="161">reloads: returns 0</text>
+</svg><figcaption>The optimised version never reads memory again. It "knows" the answer is still 1.</figcaption></figure>
+<p>With strict aliasing, GCC returned the constant it had just stored, and even scheduled the float store after loading the return register. With <code>-fno-strict-aliasing</code> it reloads <code>*i</code> after the float store. The <code>unsigned char *</code> version always reloads, at every level, because character types are allowed to alias anything. That's what makes <code>memcpy</code> and byte-wise buffer code legal.</p>
+
+<h2>Type punning, done right</h2>
+<p>The usual reason for breaking the rule is reinterpreting bits: a float's IEEE-754 representation, or a received byte buffer as a struct:</p>
+```c
+static float bits_to_float_bad(uint32_t u) { return *(float *)&u; }          /* type punning through a pointer */
+static float bits_to_float_ok(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return f; }
+```
+```text
+alias.c:29:54: warning: dereferencing type-punned pointer will break strict-aliasing rules [-Wstrict-aliasing]
+0x40490fdb as float: bad 3.14159, memcpy 3.14159
+```
+<p>Both printed π here. The bad version happened to work in this program, and GCC warned about it at -O2. The <code>memcpy</code> version is always correct, and costs nothing: GCC recognises a 4-byte memcpy between locals and compiles it to a register move. In C, a <code>union</code> with one member written and another read is also allowed (C11 6.5.2.3 footnote 95, unlike C++). C++20 has <code>std::bit_cast</code>.</p>
+<p>For received buffers, either <code>memcpy</code> into a properly typed local struct, or parse fields byte by byte with shifts, which also fixes <a href="c-struct-padding-alignment-endianness.html">endianness and alignment</a>. Casting <code>(struct hdr *)rx_buf</code> breaks both aliasing and, on cores without unaligned access, alignment.</p>
+<p><strong>Kernel and firmware note:</strong> the Linux kernel is built with <code>-fno-strict-aliasing</code>, because it does this kind of punning everywhere. Many embedded codebases do the same for the same reason. It's a legitimate choice with a small performance cost, but know whether your project makes it.</p>
+
+<h2>restrict: a promise you make</h2>
+<p>Strict aliasing doesn't help when both pointers have the same type. Here the compiler must assume <code>src</code> might point into <code>dst</code>:</p>
+```c
+__attribute__((noinline)) void add_to_all(int *dst, const int *src, int n)   /* dst and src may overlap */
+{
+    for (int k = 0; k < n; k++) dst[k] += *src;
+}
+__attribute__((noinline)) void add_to_all_r(int *restrict dst, const int *restrict src, int n)
+{
+    for (int k = 0; k < n; k++) dst[k] += *src;
+}
+```
+<p>The generated loops (at <code>-O2 -fno-tree-vectorize</code>, to keep them readable):</p>
+```text
+add_to_all:                          add_to_all_r:
+	movl	(%rsi), %eax           	movl	(%rsi), %eax        ; load *src ONCE
+	addl	%eax, (%rdi)           	...
+	addq	$4, %rdi               	addl	%eax, (%rdi)        ; unrolled x2,
+	cmpq	%rdx, %rdi             	addl	%eax, 4(%rdi)       ; no reload
+	jne	.L6  (reload every time)   	addq	$8, %rdi
+```
+<p>Without <code>restrict</code>, <code>*src</code> is reloaded on every iteration, because the previous store to <code>dst[k]</code> might have changed it. With <code>restrict</code>, it's loaded once before the loop and the loop is unrolled. In bigger loops this is also what lets the compiler vectorise (see <a href="simd-sse-neon-vectorization.html">SIMD vectorisation</a>). <code>memcpy</code>'s parameters are <code>restrict</code> for this reason, and <code>memmove</code>'s aren't.</p>
+<p>And when the promise is broken, by passing <code>&amp;b[0]</code> as <code>src</code> while it's also part of <code>dst</code>:</p>
+```text
+== gcc -O0
+add_to_all(a, &a[0]):   2 3 3 3
+add_to_all_r(b, &b[0]): 2 3 3 3
+== gcc -O2
+add_to_all(a, &a[0]):   2 3 3 3
+add_to_all_r(b, &b[0]): 2 2 2 2
+```
+<p>The non-restrict version gives the "aliasing-aware" answer 2 3 3 3 at every level: <code>a[0]</code> becomes 2 first, and later elements add the new value. The restrict version gave 2 3 3 3 at -O0 and 2 2 2 2 at -O2, because <code>*src</code> was read once. Neither warning nor crash: just a different answer, and only in the optimised build. <code>-fno-strict-aliasing</code> doesn't help here, since <code>restrict</code> is a separate promise.</p>
+
+<h2>Rules</h2>
+<ul>
+<li><strong>Never read an object through a pointer to an unrelated type.</strong> Use <code>memcpy</code> (free for small sizes), a union (C only), or byte access.</li>
+<li><strong><code>char</code>, <code>signed char</code> and <code>unsigned char</code> may alias anything</strong>, but <code>uint8_t</code> is only guaranteed to if it's a typedef of <code>unsigned char</code>, which it is on all mainstream compilers.</li>
+<li><strong>Use <code>restrict</code> only when you can guarantee no overlap</strong>, and document it at the API. It's worth it on hot loops over separate arrays: DSP, image processing, copies.</li>
+<li><strong>Heed <code>-Wstrict-aliasing</code></strong>, which is enabled by <code>-Wall</code> at -O2. If the codebase can't follow the rule, build it with <code>-fno-strict-aliasing</code> deliberately, not by accident.</li>
+<li><strong>Test optimised builds.</strong> Both bugs here were invisible at -O0 (see <a href="compiler-optimization-levels-embedded.html">optimisation levels</a>).</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Under strict aliasing, GCC may assume pointers to different types never overlap. With an int and a float pointer to the same address, our function returned a stale 1 at -O2 while memory held 0. Character types may alias anything, and memcpy does type punning safely at no cost. <code>restrict</code> lets the compiler load a value once instead of every iteration, and when we broke that promise the result silently changed from 2 3 3 3 to 2 2 2 2 at -O2.</p></div>

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From Kernel to PID 1: initramfs, /init and the Command Line | LowLevel Labs</title>
+<meta name="description" content="Booting Ubuntu&#x27;s 6.8 kernel in QEMU with a 1 MB busybox initramfs to see each step to user space: the boot log milestones, how unknown command-line words reach init as argv and environment, what PID 1 must do, and the two panics you get when it&#x27;s missing or exits.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-boot-initramfs-pid1.html">
+<meta property="og:title" content="From Kernel to PID 1: initramfs, /init and the Command Line"><meta property="og:description" content="Booting Ubuntu&#x27;s 6.8 kernel in QEMU with a 1 MB busybox initramfs to see each step to user space: the boot log milestones, how unknown command-line words reach init as argv and environment, what PID 1 must do, and the two panics you get when it&#x27;s missing or exits.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-boot-initramfs-pid1.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-boot-initramfs-pid1.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-boot-initramfs-pid1.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "From Kernel to PID 1: initramfs, /init and the Command Line", "description": "Booting Ubuntu's 6.8 kernel in QEMU with a 1 MB busybox initramfs to see each step to user space: the boot log milestones, how unknown command-line words reach init as argv and environment, what PID 1 must do, and the two panics you get when it's missing or exits.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/boot.html">Boot & platform</a></div>
+<h1>From Kernel to PID 1: initramfs, /init and the Command Line</h1>
+<p class="lede">The last thing the Linux kernel does at boot is run one program. Everything else on the system, from systemd to your shell, descends from it. We boot a real kernel with the smallest possible initramfs and watch exactly how it gets there, what it hands over, and what happens when the handover fails.</p>
+<div class="byline"><span>11 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-boot-initramfs-pid1.png" width="1600" height="840" alt="Cover diagram: From Kernel to PID 1: initramfs, /init and the Command Line" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-path-to-user-space">The path to user space</a></li><li><a href="#a-minimal-initramfs">A minimal initramfs</a></li><li><a href="#the-milestones-in-the-log">The milestones in the log</a></li><li><a href="#what-pid-1-receives">What PID 1 receives</a></li><li><a href="#being-pid-1">Being PID 1</a></li><li><a href="#when-there-is-no-pid-1">When there is no PID 1</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-path-to-user-space">The path to user space</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 210" role="img" aria-label="Boot path: bootloader loads kernel, initramfs and command line; kernel initialises, unpacks the initramfs into rootfs, frees init memory, executes /init as PID 1">
+<rect class="b" x="20" y="40" width="140" height="70"/><text x="90" y="66" text-anchor="middle" class="h">bootloader</text><text x="90" y="86" text-anchor="middle" class="s">kernel + initramfs</text><text x="90" y="102" text-anchor="middle" class="s">+ command line</text>
+<rect class="cu" x="190" y="40" width="140" height="70"/><text x="260" y="66" text-anchor="middle" class="h">kernel init</text><text x="260" y="86" text-anchor="middle" class="s">memory, CPUs,</text><text x="260" y="102" text-anchor="middle" class="s">built-in drivers</text>
+<rect class="cu" x="360" y="40" width="140" height="70"/><text x="430" y="66" text-anchor="middle" class="h">unpack initramfs</text><text x="430" y="86" text-anchor="middle" class="s">into a RAM fs</text><text x="430" y="102" text-anchor="middle" class="s">mounted at /</text>
+<rect class="sg" x="530" y="40" width="130" height="70"/><text x="595" y="66" text-anchor="middle" class="h">exec /init</text><text x="595" y="86" text-anchor="middle" class="s">PID 1</text><text x="595" y="102" text-anchor="middle" class="s">user space starts</text>
+<path class="ln" d="M160 75h30M330 75h30M500 75h30"/>
+<text class="s" x="20" y="146">If the initramfs has no usable /init (or rdinit=), the kernel instead mounts the device in root=</text>
+<text class="s" x="20" y="166">and tries init=, /sbin/init, /etc/init, /bin/init, /bin/sh in that order.</text>
+<text class="s" x="20" y="194">Our setup: QEMU -kernel (Ubuntu 6.8.0-31) -initrd (gzip cpio, 1156 KB) acting as the bootloader.</text>
+</svg><figcaption>Four stages, with one fallback. The initramfs is the normal path on every modern distribution.</figcaption></figure>
+<p>Before the kernel runs, a bootloader (see <a href="bootloader-to-kernel-handoff.html">the bootloader-to-kernel handoff</a> and <a href="u-boot-bootloader-explained.html">U-Boot</a>) has put three things in memory: the kernel image, an optional initramfs, and a command line. We used QEMU's <code>-kernel</code>, <code>-initrd</code> and <code>-append</code> options as the bootloader, and Ubuntu's real 6.8.0-31 kernel.</p>
+
+<h2 id="a-minimal-initramfs">A minimal initramfs</h2>
+<p>An initramfs is a cpio archive, usually compressed, that the kernel unpacks into a RAM filesystem and uses as the root directory. Ours contains a static busybox, links for its commands, empty <code>/proc</code>, <code>/sys</code> and <code>/dev</code>, and a shell script as <code>/init</code>:</p>
+<pre><code class="language-text">#!/bin/bash
+# mkrd.sh &lt;out.cpio.gz&gt; &lt;init-file&gt;: busybox initramfs whose /init is the given file
+W=$(mktemp -d); mkdir -p $W/{bin,proc,sys,dev}
+cp /bin/busybox $W/bin/; for a in $(/bin/busybox --list); do [ "$a" = busybox ] || ln -sf busybox $W/bin/$a; done
+cp "$2" $W/init; chmod +x $W/init
+(cd $W &amp;&amp; find . | cpio -o -H newc 2&gt;/dev/null | gzip -1) &gt; "$1"; rm -rf $W</code></pre>
+<p>The <code>[ "$a" = busybox ] ||</code> guard is there because of a real failure. Busybox lists itself among its applets, so the loop replaced the binary with a symlink to itself. The kernel then refused every init candidate with <code>error -40</code> (ELOOP, too many levels of symbolic links) and panicked with "No working init found". The archive must also be in the <code>newc</code> format. Our very first attempt had no <code>cpio</code> installed, produced an empty file, and the kernel reported "Initramfs unpacking failed: junk at the end of compressed archive".</p>
+<pre><code class="language-text">#!/bin/sh
+mount -t proc proc /proc
+echo "init: I am PID $$, my argv is: $0 $*"
+echo "init: environment the kernel passed (/proc/1/environ):"; tr "\0" "\n" &lt; /proc/1/environ | sed "s/^/  /"
+echo "init: /proc/cmdline = $(cat /proc/cmdline)"
+echo "init: uptime when init ran: $(cut -d' ' -f1 /proc/uptime) s"
+echo "init: processes:"; ps -o pid,ppid,comm | head -8
+poweroff -f</code></pre>
+<h2 id="the-milestones-in-the-log">The milestones in the log</h2>
+<p>Booted without <code>quiet</code>, the kernel printed 417 lines. These mark the path to user space (TCG emulation, so the times are slow, but the order is what counts):</p>
+<pre><code class="language-text">[    0.000000] Linux version 6.8.0-31-generic (buildd@lcy02-amd64-080) (x86_64-linux-gnu-gcc-13 ...
+[    0.000000] Command line: console=ttyS0 panic=-1 llfoo=bar hello world
+[    0.063367] smpboot: Allowing 2 CPUs, 0 hotplug CPUs
+[    0.089002] Memory: 460572K/523768K available (22528K kernel code, 4438K rwdata, 14288K rodata, 4976K init, 4736K bss, ...)
+[    1.402061] clocksource: Switched to clocksource hpet
+[    1.586706] Trying to unpack rootfs image as initramfs...
+[    1.750334] Freeing initrd memory: 1156K
+[    2.244356] Freeing unused kernel image (initmem) memory: 4976K
+[    2.248911] Write protecting the kernel read-only data: 36864k
+[    2.395911] Run /init as init process</code></pre>
+<p>Two lines are worth decoding. <strong>"Freeing initrd memory"</strong>: once unpacked, the compressed archive is no longer needed. <strong>"Freeing unused kernel image (initmem)"</strong>: functions and data marked <code>__init</code> run only during boot, and their 4976 KB (listed as "4976K init" in the Memory line) are returned to the page allocator just before user space starts. After that, the kernel write-protects its own read-only data and runs <code>/init</code>.</p>
+
+<h2 id="what-pid-1-receives">What PID 1 receives</h2>
+<p>We booted with the command line <code>console=ttyS0 quiet panic=-1 llfoo=bar hello world</code>. The kernel understands the first three words. The last three mean nothing to it:</p>
+<pre><code class="language-text">init: I am PID 1, my argv is: /init hello world
+init: environment the kernel passed (/proc/1/environ):
+  HOME=/
+  TERM=linux
+  llfoo=bar
+init: /proc/cmdline = console=ttyS0 quiet panic=-1 llfoo=bar hello world
+init: uptime when init ran: 2.34 s</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Command line words: known parameters consumed by the kernel; unknown words without equals sign become init's argv; unknown name=value become init's environment">
+<rect class="b" x="20" y="30" width="640" height="40"/><text x="340" y="56" text-anchor="middle" class="m s">console=ttyS0  quiet  panic=-1  llfoo=bar  hello  world</text>
+<rect class="cu" x="20" y="110" width="200" height="56"/><text x="120" y="134" text-anchor="middle" class="h">kernel uses</text><text x="120" y="154" text-anchor="middle" class="s">console, quiet, panic</text>
+<rect class="sg" x="240" y="110" width="200" height="56"/><text x="340" y="134" text-anchor="middle" class="h">init's argv</text><text x="340" y="154" text-anchor="middle" class="s">hello world</text>
+<rect class="wn" x="460" y="110" width="200" height="56"/><text x="560" y="134" text-anchor="middle" class="h">init's environment</text><text x="560" y="154" text-anchor="middle" class="s">llfoo=bar (+ HOME, TERM)</text>
+<path class="ln" d="M120 70v40M340 70v40M560 70v40"/>
+</svg><figcaption>Unknown words without "=" become arguments. Unknown name=value pairs become environment variables.</figcaption></figure>
+<p>The environment was exactly <code>HOME=/</code>, <code>TERM=linux</code> and our <code>llfoo=bar</code>. (An earlier version printed <code>env</code> from the shell, which also showed <code>PATH</code>, <code>PWD</code> and <code>SHLVL</code>. The shell had added those itself. Reading <code>/proc/1/environ</code> shows only what the kernel passed.) Words containing a dot, like <code>systemd.unit=rescue.target</code>, are treated as module parameters and not passed this way. Programs like systemd simply read <code>/proc/cmdline</code> themselves. Anything after <code>--</code> on the command line is passed to init untouched.</p>
+
+<h2 id="being-pid-1">Being PID 1</h2>
+<pre><code class="language-text">init: processes:
+PID   PPID  COMMAND
+    1     0 init
+    2     0 kthreadd
+    3     2 pool_workqueue_
+    4     2 kworker/R-rcu_g
+    5     2 kworker/R-rcu_p</code></pre>
+<p>Our script is PID 1, with parent 0. PID 2, <code>kthreadd</code>, is the parent of every kernel thread. PID 1 has duties no other process has (see <a href="linux-processes-fork-exec.html">processes, fork and exec</a> and <a href="sysvinit-vs-systemd.html">SysV init vs systemd</a>):</p>
+<ul>
+<li><strong>Reap orphans.</strong> When a process's parent exits, the process is re-parented to PID 1, which must <code>wait()</code> for it, or zombies accumulate.</li>
+<li><strong>Signals.</strong> The kernel doesn't deliver signals to PID 1 for which it hasn't installed a handler, even SIGTERM and SIGKILL from inside its namespace. That's why a container's init must handle SIGTERM itself.</li>
+<li><strong>Start and supervise everything else</strong>, then handle shutdown.</li>
+<li><strong>Never exit.</strong></li>
+</ul>
+
+<h2 id="when-there-is-no-pid-1">When there is no PID 1</h2>
+<p>An init that exits with status 3:</p>
+<pre><code class="language-text">init: doing my job... and exiting with status 3
+[    3.297148] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300</code></pre>
+<p>The exit code is shown in <code>wait()</code> status format: 3 shifted left by 8. There was a second, accidental lesson here. Our first version exited straight after the <code>echo</code>, and that line <em>never appeared</em>. The panic stopped the machine before the tty layer had sent the text to the serial port. Only after adding <code>sleep 1</code> did it show up. When an init dies, its last words may be lost, so log to something persistent.</p>
+<p>An <code>rdinit=</code> naming a file that isn't in the initramfs:</p>
+<pre><code class="language-text">[    2.142726] /dev/root: Can't open blockdev
+[    2.143817] VFS: Cannot open root device "" or unknown-block(0,0): error -6
+[    2.144205] Please append a correct "root=" boot option; here are the available partitions:
+[    2.147371] Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)</code></pre>
+<p>The kernel doesn't complain about the missing file. It silently falls back to the pre-initramfs path, tries to mount a root block device, finds none (we passed no <code>root=</code> and no disk), and panics with a message about the root filesystem. So "Unable to mount root fs" with an initramfs present usually means the initramfs's init is missing, not executable, or can't find its interpreter.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The kernel unpacks the initramfs into a RAM filesystem and executes <code>/init</code> (or <code>rdinit=</code>) as PID 1, right after freeing its own __init memory. Unknown command-line words become init's arguments, and unknown name=value pairs its environment. PID 1 must reap orphans and must never exit: exiting panics with "Attempted to kill init!". A missing init silently falls back to <code>root=</code>, then panics with a misleading VFS message.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="uart-firmware-update-protocol.html"><small>Previous in Boot & platform</small><span>Firmware Update over UART: A Bootloader Protocol That Survives Errors</span></a><a class="pn next" href="linux-boot-time-initcall-debug.html"><small>Next in Boot & platform</small><span>Measuring Linux Boot Time with initcall_debug</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

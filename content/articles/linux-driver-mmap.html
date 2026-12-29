@@ -1,0 +1,159 @@
+<!--meta
+title: Implementing mmap in a Linux Driver
+description: A misc driver that lets user space map a 4 MB kernel buffer two ways, remap_vmalloc_range up front and a .fault handler on demand, tested on Ubuntu's 6.8 kernel in QEMU: page-fault counts, the size check that prevents a security hole, and read() vs mmap measured.
+topic: drivers
+date: 2026-12-29
+read: 13 min read
+order: 95
+lede: read() copies data from the driver into the process, every time. mmap() hands the process the driver's pages themselves, with no copy and no system call per access. We build both mmap styles into a real driver, load it into a real kernel, and count the page faults and milliseconds.
+-->
+<h2>Copy or share</h2>
+<p>A character driver's <code>read()</code> (see <a href="linux-character-device-read-write.html">character device read and write</a>) moves bytes with <code>copy_to_user()</code>: from the driver's buffer into a buffer the process owns. With <code>mmap()</code>, the driver instead makes the process's page tables point at the driver's own physical pages. After that, both sides see the same memory.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="read copies data from a kernel buffer into a separate user buffer; mmap maps the same physical pages into the process's address space so no copy is made">
+<text class="h" x="30" y="24">read(): two copies of the data</text>
+<rect class="cu" x="30" y="40" width="170" height="54"/><text x="115" y="64" text-anchor="middle" class="h">driver buffer</text><text x="115" y="82" text-anchor="middle" class="s">kernel memory</text>
+<rect class="b" x="260" y="40" width="170" height="54"/><text x="345" y="64" text-anchor="middle" class="h">user buffer</text><text x="345" y="82" text-anchor="middle" class="s">process memory</text>
+<path class="lc" d="M200 67h60"/><text class="s" x="204" y="60">copy_to_user</text>
+<text class="h" x="30" y="140">mmap(): one copy, two views</text>
+<rect class="cu" x="230" y="156" width="200" height="54"/><text x="330" y="180" text-anchor="middle" class="h">physical pages</text><text x="330" y="198" text-anchor="middle" class="s">from vmalloc_user()</text>
+<rect class="b" x="30" y="156" width="150" height="54"/><text x="105" y="180" text-anchor="middle" class="s">kernel virtual</text><text x="105" y="198" text-anchor="middle" class="s">address (buf)</text>
+<rect class="b" x="480" y="156" width="180" height="54"/><text x="570" y="180" text-anchor="middle" class="s">user virtual address</text><text x="570" y="198" text-anchor="middle" class="s">from mmap()</text>
+<path class="ls" d="M180 183h50M480 183h-50"/>
+<text class="s" x="30" y="236">the process's page-table entries point at the driver's pages (see virtual memory and the MMU)</text>
+</svg><figcaption>With mmap, a store by the process is immediately visible to the driver, and the reverse.</figcaption></figure>
+<p>This pays off for large or continuous data, like camera frames, ADC or radio sample streams and DMA rings. It also suits small status blocks a device updates constantly, and it's how user-space drivers reach registers (UIO, VFIO). The price is that the kernel is no longer in the middle of each access. Synchronisation and page lifetimes become the driver's problem. The background on page tables is in <a href="virtual-memory-mmu-tlb.html">virtual memory, the MMU and the TLB</a>.</p>
+
+<h2>The test setup</h2>
+<p>We built the module against Ubuntu's 6.8.0-31 kernel headers and booted that exact kernel in QEMU (x86-64, no KVM) with a busybox initramfs. The test program is a static binary. The driver allocates a 4 MB buffer and registers two misc devices (see <a href="linux-misc-char-driver-from-scratch.html">a misc driver from scratch</a>): <code>/dev/llmap_remap</code> and <code>/dev/llmap_fault</code>. A kernel timer plays the device, writing a counter into the buffer every 10 ms.</p>
+```c
+#define BUF_SIZE (4u << 20)                 /* 4 MB shared buffer */
+static char *buf;                           /* vmalloc_user(): zeroed, page-aligned, mappable */
+static atomic_t faults = ATOMIC_INIT(0);
+static struct timer_list tick;
+static u32 ticks;
+
+static void tick_fn(struct timer_list *t)   /* the "device" writes a counter into the buffer every 10 ms */
+{
+    WRITE_ONCE(*(u32 *)(buf + 64), ++ticks);
+    mod_timer(&tick, jiffies + msecs_to_jiffies(10));
+}
+
+static int __init llmap_init(void)
+{
+    int r;
+    buf = vmalloc_user(BUF_SIZE);
+    if (!buf) return -ENOMEM;
+    r = misc_register(&remap_dev); if (r) goto e1;
+    r = misc_register(&fault_dev); if (r) goto e2;
+    timer_setup(&tick, tick_fn, 0); mod_timer(&tick, jiffies + 1);
+    pr_info("llmap: %u KB buffer at %px (vmalloc), first page pfn %#lx\n", BUF_SIZE >> 10, buf, page_to_pfn(vmalloc_to_page(buf)));
+    return 0;
+e2: misc_deregister(&remap_dev);
+e1: vfree(buf); return r;
+}
+```
+<p><code>vmalloc_user()</code> matters here. It returns zeroed memory and marks the area as allowed to be mapped into user space. Plain <code>kmalloc</code> memory can be mapped too, but it might share a page with unrelated kernel data, which would then leak to the process. Zeroing matters for the same reason.</p>
+<p>The kernel log from the run:</p>
+```text
+[    2.428265] llmap: 4096 KB buffer at ffffb87c4028f000 (vmalloc), first page pfn 0x2af0
+```
+
+<h2>Style 1: map everything at mmap() time</h2>
+```c
+static int remap_mmap(struct file *f, struct vm_area_struct *vma)
+{
+    unsigned long len = vma->vm_end - vma->vm_start;
+    if (vma->vm_pgoff || len > BUF_SIZE) return -EINVAL;  /* refuse mappings past the buffer */
+    return remap_vmalloc_range(vma, buf, 0);              /* map every page now */
+}
+```
+<p><code>remap_vmalloc_range()</code> walks the vmalloc area page by page and inserts each page into the process's page tables before <code>mmap()</code> returns. The two checks before it are the security boundary. Without them, a process could ask for 8 MB, or an offset beyond the buffer, and get pages that belong to someone else.</p>
+
+<h2>Style 2: a .fault handler</h2>
+```c
+static vm_fault_t llmap_fault(struct vm_fault *vmf)
+{
+    unsigned long off = vmf->pgoff << PAGE_SHIFT;
+    if (off >= BUF_SIZE) return VM_FAULT_SIGBUS;
+    vmf->page = vmalloc_to_page(buf + off);
+    get_page(vmf->page);                                  /* the core mm drops this reference later */
+    atomic_inc(&faults);
+    return 0;
+}
+static const struct vm_operations_struct fault_vmops = { .fault = llmap_fault };
+
+static int fault_mmap(struct file *f, struct vm_area_struct *vma)
+{
+    if (vma->vm_end - vma->vm_start > BUF_SIZE) return -EINVAL;
+    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+    vma->vm_ops = &fault_vmops;                           /* nothing mapped yet */
+    return 0;
+}
+```
+<p>Here <code>mmap()</code> only records the mapping. The first time the process touches each page, the CPU takes a page fault (see <a href="page-faults-copy-on-write.html">page faults</a>), the kernel finds our VMA, and calls <code>.fault</code> to ask which page belongs at that offset. <code>VM_DONTEXPAND</code> stops <code>mremap()</code> from growing the mapping. <code>VM_DONTDUMP</code> keeps device memory out of core dumps. (<code>vm_flags_set()</code> is the 6.3+ way to change <code>vm_flags</code>. Older kernels assigned the field directly.)</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Fault-based mmap: mmap installs no pages; the first access to each page faults into the driver's fault handler, which returns the page; the second access needs no fault">
+<rect class="b" x="20" y="40" width="140" height="60"/><text x="90" y="66" text-anchor="middle" class="h">mmap()</text><text x="90" y="86" text-anchor="middle" class="s">VMA only</text>
+<rect class="wn" x="200" y="40" width="150" height="60"/><text x="275" y="66" text-anchor="middle" class="h">first touch</text><text x="275" y="86" text-anchor="middle" class="s">page fault</text>
+<rect class="cu" x="390" y="40" width="140" height="60"/><text x="460" y="66" text-anchor="middle" class="h">.fault()</text><text x="460" y="86" text-anchor="middle" class="s">return the page</text>
+<rect class="sg" x="570" y="40" width="90" height="60"/><text x="615" y="66" text-anchor="middle" class="h">PTE</text><text x="615" y="86" text-anchor="middle" class="s">installed</text>
+<path class="ln" d="M160 70h40M350 70h40M530 70h40"/>
+<text class="s" x="20" y="140">remap_vmalloc_range: all PTEs installed inside mmap(), so no faults later.</text>
+<text class="s" x="20" y="162">.fault: one fault per page on first touch, then none. The driver sees which pages are used.</text>
+</svg><figcaption>Both end with the same page-table entries. They differ in when the work happens.</figcaption></figure>
+
+<h2>What the run showed</h2>
+<p>The test program maps each device, reads the device counter through the mapping twice 100 ms apart, writes a string, touches every page twice while counting minor faults (<code>getrusage</code>), and tries an oversized mapping:</p>
+```c
+uint8_t *p = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+volatile uint32_t *ctr = (uint32_t *)(p + 64);
+uint32_t a = *ctr; usleep(100000); uint32_t b = *ctr;
+memcpy(p, "hello, kernel!!", 16);
+for (unsigned i = 0; i < SZ; i += 4096) sum += p[i];       /* touch every page once */
+```
+```text
+--- /dev/llmap_remap
+mapped 4096 KB at 0x77b854b19000; minor faults during mmap(): 0
+device counter read through the mapping: 5, 100 ms later 14 (no system call in between)
+touching all 1024 pages: 1 minor faults, 0.24 ms
+touching them again: 0 minor faults, 0.15 ms
+mmap of 8 MB (past the buffer): refused (EINVAL)
+(checksum 208)
+--- /dev/llmap_fault
+mapped 4096 KB at 0x77b854b19000; minor faults during mmap(): 0
+device counter read through the mapping: 15, 100 ms later 24 (no system call in between)
+touching all 1024 pages: 1024 minor faults, 8.43 ms
+touching them again: 0 minor faults, 0.22 ms
+mmap of 8 MB (past the buffer): refused (EINVAL)
+(checksum 208)
+```
+<p>And from the kernel, when each file was closed:</p>
+```text
+[    2.590569] llmap: release, fault handler ran 0 times so far; buf[0..15] = "hello, kernel!!"
+[    2.705036] llmap: release, fault handler ran 1024 times so far; buf[0..15] = "hello, kernel!!"
+```
+<ul>
+<li><strong>Shared both ways.</strong> The process saw the kernel timer's counter advance (5 → 14) without a system call, and the kernel saw the string the process wrote.</li>
+<li><strong>remap:</strong> no faults in the buffer. All 1024 pages were already mapped before the loop started, so the one minor fault counted must have come from some other page of the process.</li>
+<li><strong>fault:</strong> exactly 1024 faults for 1024 pages, matching the handler's own count. The first pass took 8.43 ms instead of 0.24 ms, about 8 µs per fault <em>in this emulator</em>. The second pass cost nothing extra.</li>
+<li>Both devices refused the 8 MB mapping.</li>
+</ul>
+<p>A detail that cost us a hang: the first version of the test looped on <code>read()</code> after <code>lseek(fd, 0, SEEK_SET)</code>. A misc device without an <code>.llseek</code> method rejects <code>lseek</code>, so the offset stayed at the end, <code>read()</code> returned 0 forever, and the loop never ended. Adding <code>.llseek = default_llseek</code> to the file operations, and checking return values in the test, fixed it.</p>
+
+<h2>read() vs mmap()</h2>
+<p>Finally, the program pulled 4 MB of device data into its view 50 times: once with <code>read()</code> into its own buffer, once by reading every cache line in place through the mapping:</p>
+```text
+--- 50 x 4 MB: read() into a buffer 83.9 ms, reading in place through mmap 12.5 ms
+```
+<p>That's 6.7 times faster in place. The 200 MB of <code>copy_to_user()</code> traffic is the difference. These are TCG-emulated times, so trust the ratio more than the absolute numbers. And it's a best case for mmap: big, sequential, read-mostly data. For small or infrequent transfers, <code>read()</code> is simpler, carries its own synchronisation, and is often just as fast.</p>
+
+<h2>Rules for mmap in drivers</h2>
+<ul>
+<li><strong>Validate <code>vm_pgoff</code> and the length</strong> on every call. This is the security boundary.</li>
+<li><strong>Map only memory meant for it.</strong> Use <code>vmalloc_user()</code>, whole pages from <code>alloc_pages()</code>, or <code>dma_alloc_coherent()</code> buffers with <code>dma_mmap_coherent()</code> (see the <a href="linux-kernel-dma-api.html">DMA API</a>). For device registers, use <code>io_remap_pfn_range()</code> with <code>pgprot_noncached()</code>.</li>
+<li><strong>Get lifetimes right.</strong> A mapping can outlive <code>close()</code>, and even the process's file descriptor. Don't free the buffer while any VMA still maps it. Reference-count it, or tie it to the module's lifetime as this example does.</li>
+<li><strong>Synchronise explicitly.</strong> Use a sequence counter in the shared area, and notification through <code>poll()</code>/eventfd (see <a href="linux-driver-wait-queues-poll.html">wait queues and poll</a>). On weakly ordered CPUs, use barriers on both sides (see <a href="memory-ordering-barriers-atomics.html">memory ordering</a>).</li>
+<li><strong>Think about caching</strong> for anything a device also accesses by DMA (see <a href="dma-cache-coherency.html">DMA and cache coherency</a>).</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>mmap() makes user page tables point at the driver's pages. <code>remap_vmalloc_range()</code> installs them all at mmap time (0 faults later). A <code>.fault</code> handler installs them on first touch (1024 faults for 1024 pages, then none). Always refuse mappings past the buffer. Reading 4 MB in place was 6.7× faster than copying it with read(). Synchronisation and page lifetimes are now your job.</p></div>

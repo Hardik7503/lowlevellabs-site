@@ -1,0 +1,159 @@
+<!--meta
+title: State Machines for Firmware: Click, Double-Click and Long Press
+description: Turning a bouncing push button into clean click, double-click and long-press events with a debounce layer and an explicit state machine, tested on six recorded inputs; the naive edge counter got five of them wrong.
+topic: firmware
+date: 2026-12-29
+read: 11 min read
+order: 130
+lede: Firmware is full of behaviour that depends on what happened before: protocols, power sequencing, user input. Written as nested flags and timers, it becomes unreadable fast. Written as an explicit state machine, it stays small, testable and traceable. A single push button with three gestures is enough to show the difference.
+-->
+<h2>The problem</h2>
+<p>The product has one button and wants three gestures from it: a <strong>click</strong>, a <strong>double-click</strong> and a <strong>long press</strong> (held 800 ms). Two things make this harder than it looks:</p>
+<ul>
+<li><strong>Contacts bounce.</strong> For a few milliseconds after a press or release, a mechanical switch makes and breaks contact several times, so the pin toggles several times.</li>
+<li><strong>The gestures overlap.</strong> All three start with a press. Whether the user meant a click or the first half of a double-click is only known 300 ms later, when a second press does or doesn't come.</li>
+</ul>
+<p>We generated six input recordings at 1 kHz (one sample per millisecond), with optional 1 ms bounces at each edge, and fed them to two implementations. The first is a naive one that counts rising edges:</p>
+```c
+static int naive_clicks(const uint8_t *raw, int n) { int c = 0; for (int i = 1; i < n; i++) c += raw[i] && !raw[i - 1]; return c; }
+```
+
+<h2>Layer 1: debounce</h2>
+<p>The first layer turns raw samples into clean <code>PRESS</code> and <code>RELEASE</code> events. A new level must hold for 10 consecutive samples before it counts:</p>
+```c
+enum { DEBOUNCE_MS = 10, LONG_MS = 800, DOUBLE_GAP_MS = 300 };
+typedef enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_TICK } event_t;
+
+typedef struct { int stable, count; } debounce_t;
+static event_t debounce(debounce_t *d, int raw)
+{
+    if (raw == d->stable) { d->count = 0; return EV_NONE; }
+    if (++d->count < DEBOUNCE_MS) return EV_NONE;
+    d->stable = raw; d->count = 0;
+    return raw ? EV_PRESS : EV_RELEASE;
+}
+```
+<p>Ten milliseconds of agreement is a typical choice. Mechanical switches usually settle within a few ms, but worn or cheap ones can bounce longer. The cost is 10 ms of latency on every edge.</p>
+
+<h2>Layer 2: the gesture state machine</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="State diagram: IDLE to DOWN on press; DOWN to WAIT_SECOND on release; DOWN to LONG after 800 ms emitting LONG_PRESS; WAIT_SECOND to IDLE after 300 ms emitting CLICK; WAIT_SECOND to DOWN2 on press; DOWN2 to IDLE on release emitting DOUBLE_CLICK; LONG to IDLE on release">
+<rect class="b" x="20" y="40" width="110" height="46"/><text x="75" y="68" text-anchor="middle" class="h">IDLE</text>
+<rect class="cu" x="190" y="40" width="110" height="46"/><text x="245" y="68" text-anchor="middle" class="h">DOWN</text>
+<rect class="cu" x="370" y="40" width="140" height="46"/><text x="440" y="68" text-anchor="middle" class="h">WAIT_SECOND</text>
+<rect class="cu" x="570" y="40" width="90" height="46"/><text x="615" y="68" text-anchor="middle" class="h">DOWN2</text>
+<rect class="wn" x="190" y="170" width="110" height="46"/><text x="245" y="198" text-anchor="middle" class="h">LONG</text>
+<path class="ln" d="M130 63h60"/><text class="s" x="138" y="56">press</text>
+<path class="ln" d="M300 63h70"/><text class="s" x="306" y="56">release</text>
+<path class="ln" d="M510 63h60"/><text class="s" x="518" y="56">press</text>
+<path class="ln" d="M245 86v84"/><text class="s" x="252" y="122">held 800 ms</text><text class="s tc" x="252" y="140">→ LONG_PRESS</text>
+<path class="ls" d="M190 193H75V86"/><text class="s" x="90" y="186">release</text>
+<path class="ls dash" d="M440 86v70H75"/><text class="s tc" x="452" y="150">300 ms, no press → CLICK</text>
+<path class="ls dash" d="M615 86v150H50V86"/><text class="s tc" x="400" y="252">release → DOUBLE_CLICK</text>
+</svg><figcaption>Five named states. The outputs happen on transitions, and two of them are triggered by time, not by the button.</figcaption></figure>
+```c
+typedef enum { ST_IDLE, ST_DOWN, ST_LONG, ST_WAIT_SECOND, ST_DOWN2 } state_t;
+typedef struct { state_t st; uint32_t t_enter; } gesture_t;
+
+static void go(gesture_t *g, state_t to, uint32_t now)       /* the only place a state changes */
+{
+    if (trace) printf("    %5u ms  %s -> %s\n", now, st_name[g->st], st_name[to]);
+    g->st = to; g->t_enter = now;
+}
+
+static const char *gesture(gesture_t *g, event_t ev, uint32_t now)
+{
+    uint32_t in_state = now - g->t_enter;
+    switch (g->st) {
+    case ST_IDLE:
+        if (ev == EV_PRESS) go(g, ST_DOWN, now);
+        break;
+    case ST_DOWN:
+        if (ev == EV_RELEASE) go(g, ST_WAIT_SECOND, now);
+        else if (ev == EV_TICK && in_state >= LONG_MS) { go(g, ST_LONG, now); return "LONG_PRESS"; }
+        break;
+    case ST_LONG:
+        if (ev == EV_RELEASE) go(g, ST_IDLE, now);
+        break;
+    case ST_WAIT_SECOND:
+        if (ev == EV_PRESS) go(g, ST_DOWN2, now);
+        else if (ev == EV_TICK && in_state >= DOUBLE_GAP_MS) { go(g, ST_IDLE, now); return "CLICK"; }
+        break;
+    case ST_DOWN2:
+        if (ev == EV_RELEASE) { go(g, ST_IDLE, now); return "DOUBLE_CLICK"; }
+        break;
+    }
+    return NULL;
+}
+```
+<p>Three design choices make this robust:</p>
+<ul>
+<li><strong>The state is one enum.</strong> With flags like <code>pressed</code>, <code>waiting</code> and <code>long_sent</code>, eight combinations exist and most are nonsense. With an enum, only the five real states can exist.</li>
+<li><strong>Time is an event.</strong> <code>EV_TICK</code> arrives every millisecond, and each state measures its own age (<code>in_state</code>), so timeouts need no separate timer variables.</li>
+<li><strong>Every transition goes through <code>go()</code></strong>, which is where tracing, timestamps and assertions live.</li>
+</ul>
+<p>The driver loop feeds both layers:</p>
+```c
+for (int t = 0; t < ms; t++) {
+    event_t e = debounce(&d, pin[t]);
+    const char *out = NULL;
+    if (e != EV_NONE) out = gesture(&g, e, (uint32_t)t);
+    if (!out) out = gesture(&g, EV_TICK, (uint32_t)t);
+    if (out) printf("  %5d ms  -> %s\n", t, out);
+}
+```
+
+<h2>Results on six recordings</h2>
+```text
+1. clean short press
+    529 ms  -> CLICK
+  (naive edge counter: 1 clicks)
+2. the same press with 4 contact bounces at each edge
+    536 ms  -> CLICK
+  (naive edge counter: 8 clicks)
+3. long press, 1.2 s
+    915 ms  -> LONG_PRESS
+  (naive edge counter: 6 clicks)
+4. two presses 100 ms apart
+    414 ms  -> DOUBLE_CLICK
+  (naive edge counter: 12 clicks)
+5. two presses 500 ms apart
+    512 ms  -> CLICK
+   1112 ms  -> CLICK
+  (naive edge counter: 8 clicks)
+6. a 4 ms glitch (ESD, a knock)
+  (naive edge counter: 1 clicks)
+```
+<p>The state machine was right every time. The naive counter was right only for the clean press, and wrong in the other five cases. It even counted a 4 ms glitch as a click, which the 10 ms debounce simply ignores.</p>
+<p>The trace for recording 4 shows the machine at work. The presses start at 100 ms and 300 ms, each with 3 bounces:</p>
+```text
+      115 ms  IDLE -> DOWN
+      214 ms  DOWN -> WAIT_SECOND
+      315 ms  WAIT_SECOND -> DOWN2
+      414 ms  DOWN2 -> IDLE
+    414 ms  -> DOUBLE_CLICK
+```
+<p>Each edge is seen about 15 ms after it began: 5 ms of bounces, then the 10 ms of stability the debouncer requires. And the long press:</p>
+```text
+      115 ms  IDLE -> DOWN
+      915 ms  DOWN -> LONG
+    915 ms  -> LONG_PRESS
+     1314 ms  LONG -> IDLE
+```
+<p>LONG_PRESS fires while the button is still held, exactly 800 ms after the debounced press, which is what users expect for "hold to power off".</p>
+<p><strong>One trade-off is visible in recording 1:</strong> the click was reported at 529 ms, about 300 ms after the release at ~229 ms. Supporting double-clicks means waiting to see if a second press comes. If a product doesn't need double-clicks, delete <code>ST_WAIT_SECOND</code> and <code>ST_DOWN2</code>, report CLICK on release, and clicks become instant.</p>
+
+<h2>Where the machine runs</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="An ISR or timer samples the pin and posts events to a queue; a task or main loop runs the state machine and acts on the outputs">
+<rect class="wn" x="20" y="50" width="170" height="70"/><text x="105" y="78" text-anchor="middle" class="h">1 ms timer ISR</text><text x="105" y="98" text-anchor="middle" class="s">sample pin, debounce</text>
+<rect class="b" x="250" y="50" width="160" height="70"/><text x="330" y="78" text-anchor="middle" class="h">event queue</text><text x="330" y="98" text-anchor="middle" class="s">PRESS, RELEASE, TICK</text>
+<rect class="cu" x="470" y="50" width="190" height="70"/><text x="565" y="78" text-anchor="middle" class="h">task / main loop</text><text x="565" y="98" text-anchor="middle" class="s">gesture state machine</text>
+<path class="ln" d="M190 85h60M410 85h60"/>
+</svg><figcaption>Interrupts produce events; a task consumes them. The state machine never runs in interrupt context.</figcaption></figure>
+<p>In firmware, the sampling and debouncing fit naturally in a 1 ms timer interrupt or a periodic task. The gesture machine should run in a task or the super-loop, fed through a queue (see <a href="rtos-isr-deferred-processing.html">deferring work from ISRs</a> and the <a href="super-loop-cooperative-scheduler.html">super-loop scheduler</a>). That keeps interrupts short, and the same machine can be fed from a test harness.</p>
+<p>The same pattern handles much bigger problems: protocol parsers (idle, header, payload, checksum), modem and Wi-Fi connection managers, battery chargers, and boot sequences. When a machine grows past a dozen states, two techniques keep it manageable. A <strong>transition table</strong> (state × event → next state + action) makes the whole behaviour reviewable at a glance. <strong>Hierarchical states</strong> let common transitions, like "any state + fault → ERROR", be written once.</p>
+
+<h2>Testing</h2>
+<p>All six recordings ran on a PC, in well under a second, through exactly the code that would run on the device. That's the real payoff of separating layers and treating time as an input: no hardware, no sleeps, no flaky timing. Recordings captured from a real button with a logic analyser can be replayed the same way, and every bug report becomes a regression test (more in <a href="unit-testing-embedded-c-host.html">unit testing embedded C on the host</a>).</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Separate the electrical problem (debounce: a level must hold 10 ms) from the logical one (a gesture state machine). Name the states with an enum, feed the machine events including time, and route every transition through one function. On six recordings the state machine was always right, while counting edges was wrong five times. Supporting double-click delays single clicks by the 300 ms gap.</p></div>

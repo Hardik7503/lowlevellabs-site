@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift | LowLevel Labs</title>
+<meta name="description" content="A 10 ms FreeRTOS task with variable work and a higher-priority interferer, start times measured with a hardware timer: vTaskDelay drifted 225 ms in 100 periods, xTaskDelayUntil held 999 ms with 1.5 ms worst-case lateness, and vTaskDelay(1) slept anywhere from 1 µs to 1 ms.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/rtos-periodic-tasks-jitter.html">
+<meta property="og:title" content="Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift"><meta property="og:description" content="A 10 ms FreeRTOS task with variable work and a higher-priority interferer, start times measured with a hardware timer: vTaskDelay drifted 225 ms in 100 periods, xTaskDelayUntil held 999 ms with 1.5 ms worst-case lateness, and vTaskDelay(1) slept anywhere from 1 µs to 1 ms.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/rtos-periodic-tasks-jitter.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/rtos-periodic-tasks-jitter.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/rtos-periodic-tasks-jitter.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift", "description": "A 10 ms FreeRTOS task with variable work and a higher-priority interferer, start times measured with a hardware timer: vTaskDelay drifted 225 ms in 100 periods, xTaskDelayUntil held 999 ms with 1.5 ms worst-case lateness, and vTaskDelay(1) slept anywhere from 1 \u00b5s to 1 ms.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/rtos.html">RTOS & VxWorks</a></div>
+<h1>Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift</h1>
+<p class="lede">"Run this every 10 ms" sounds like the simplest thing an RTOS can do. Two FreeRTOS calls appear to do it, and one of them doesn't. We timed every period of a realistic task with a hardware timer and measured exactly how far each version drifts and jitters.</p>
+<div class="byline"><span>10 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/rtos-periodic-tasks-jitter.png" width="1600" height="840" alt="Cover diagram: Periodic RTOS Tasks: vTaskDelay vs xTaskDelayUntil, Jitter and Drift" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-test">The test</a></li><li><a href="#vtaskdelay-relative-so-it-drifts">vTaskDelay: relative, so it drifts</a></li><li><a href="#xtaskdelayuntil-absolute-so-it-doesn-t">xTaskDelayUntil: absolute, so it doesn&#x27;t</a></li><li><a href="#the-tick-sets-the-resolution">The tick sets the resolution</a></li><li><a href="#where-the-remaining-jitter-comes-from">Where the remaining jitter comes from</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-test">The test</h2>
+<p>A periodic task (priority 2) records its start time from a 25 MHz hardware timer, does 1–4 ms of work (random), and waits for its next 10 ms period. A higher-priority "interferer" (priority 3) wakes every 7 ms and burns 0.5–1.5 ms, standing in for a radio stack or a USB handler. Everything runs under FreeRTOS on a Cortex-M3 (QEMU <code>mps2-an385</code>, 1 ms tick, deterministic <code>-icount</code> time).</p>
+<pre><code class="language-c">static void interferer(void *p)          /* priority 3: wakes every 7 ms and burns 0.5-1.5 ms */
+{
+    (void)p;
+    for (;;) { vTaskDelay(pdMS_TO_TICKS(7)); busy_us(500 + rand_u(1000)); }
+}
+static void periodic(void *p)            /* priority 2 */
+{
+    int until = (int)p;
+    TickType_t last = xTaskGetTickCount();
+    for (int i = 0; i &lt;= PERIODS; i++) {
+        starts[i] = now_us();
+        busy_us(1000 + rand_u(3000));    /* 1-4 ms of work */
+        if (until) xTaskDelayUntil(&amp;last, pdMS_TO_TICKS(10));
+        else vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    done = 1;
+    vTaskDelete(NULL);
+}</code></pre>
+<p>Over 100 periods it reports the shortest, longest and average period, the total (ideally 1000 ms), and the worst lateness of a start compared with the ideal schedule <code>start[0] + i × 10 ms</code>.</p>
+
+<h2 id="vtaskdelay-relative-so-it-drifts">vTaskDelay: relative, so it drifts</h2>
+<pre><code class="language-text">vTaskDelay         period min 10272 us, max 14459 us, average 12249 us; 100 periods took 1224 ms (ideal 1000), worst start 224998 us late</code></pre>
+<p><code>vTaskDelay(10)</code> means "block for 10 ticks <em>from now</em>". Now is whenever the work, and any preemption during it, happens to finish. So each period is 10 ms <em>plus</em> the work time: 10.3 to 14.5 ms here, averaging 12.2 ms. Nothing ever corrects the error. After 100 periods the task was 1224 ms into a 1000 ms schedule, a full 225 ms behind. A control loop or a sampling task written this way runs at the wrong rate.</p>
+
+<h2 id="xtaskdelayuntil-absolute-so-it-doesn-t">xTaskDelayUntil: absolute, so it doesn't</h2>
+<pre><code class="language-text">xTaskDelayUntil    period min  8520 us, max 11480 us, average  9999 us; 100 periods took 999 ms (ideal 1000), worst start 1469 us late</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Timeline comparison: with vTaskDelay each period starts 10 ms after the work ended so starts drift later; with xTaskDelayUntil wake times are fixed at 0, 10, 20, 30 ms regardless of work length">
+<text class="h" x="20" y="24">vTaskDelay(10): the delay starts after the work</text>
+<rect class="cu" x="40" y="36" width="40" height="26"/><path class="ln dash" d="M80 49h100"/><rect class="cu" x="180" y="36" width="70" height="26"/><path class="ln dash" d="M250 49h100"/><rect class="cu" x="350" y="36" width="30" height="26"/><path class="ln dash" d="M380 49h100"/><rect class="cu" x="480" y="36" width="55" height="26"/>
+<text class="s" x="40" y="80">starts: 0, 14, 31, 44 ms ... drift accumulates</text>
+<text class="h" x="20" y="120">xTaskDelayUntil(&amp;last, 10): wake at last + 10, every time</text>
+<path class="ls" d="M40 132v44M180 132v44M320 132v44M460 132v44M600 132v44"/>
+<rect class="sg" x="40" y="140" width="40" height="26"/><rect class="sg" x="180" y="140" width="70" height="26"/><rect class="sg" x="320" y="140" width="30" height="26"/><rect class="sg" x="460" y="140" width="55" height="26"/><rect class="sg" x="600" y="140" width="40" height="26"/>
+<text class="m s" x="34" y="194">0</text><text class="m s" x="168" y="194">10</text><text class="m s" x="308" y="194">20</text><text class="m s" x="448" y="194">30</text><text class="m s" x="588" y="194">40 ms</text>
+<text class="s" x="40" y="218">work length changes how much idle time is left, not when the next period starts</text>
+</svg><figcaption>A relative delay adds the work time to every period. An absolute deadline absorbs it. (Schematic, not to scale.)</figcaption></figure>
+<p><code>xTaskDelayUntil(&amp;last, 10)</code> blocks until tick <code>last + 10</code>, then sets <code>last += 10</code>. The schedule is anchored to absolute times, so the length of the work changes only how much idle time is left. A start that was delayed by the interferer is followed by a shorter period, which is why the periods range from 8.5 to 11.5 ms while averaging exactly 9999 µs. 100 periods took 999 ms. The worst start was 1.47 ms late, roughly one worst-case run of the higher-priority task.</p>
+<p>Two details matter in real code:</p>
+<ul>
+<li><strong>Initialise <code>last</code> once, before the loop.</strong> Calling <code>xTaskGetTickCount()</code> inside the loop turns it back into a relative delay.</li>
+<li><strong>Check the return value.</strong> <code>xTaskDelayUntil</code> returns <code>pdFALSE</code> if the next wake time had already passed, because the work overran its period. It doesn't block in that case, so the task immediately starts the next period. Count overruns; they are deadline misses. (The older <code>vTaskDelayUntil</code> did the same but returned nothing.)</li>
+</ul>
+
+<h2 id="the-tick-sets-the-resolution">The tick sets the resolution</h2>
+<p>The same program also called <code>vTaskDelay(1)</code> 200 times, each at a random point inside a tick:</p>
+<pre><code class="language-text">vTaskDelay(1) with a 1 ms tick, 200 calls at random phase: slept 1..1000 us</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 160" role="img" aria-label="vTaskDelay(1) called just before a tick interrupt returns almost immediately; called just after a tick it waits nearly a full tick">
+<path class="ln" d="M40 90h600"/>
+<path class="ls" d="M120 70v40M320 70v40M520 70v40"/><text class="m s" x="106" y="128">tick</text><text class="m s" x="306" y="128">tick</text><text class="m s" x="506" y="128">tick</text>
+<rect class="wn" x="300" y="40" width="20" height="24"/><text class="s" x="200" y="34">called here: ~1 µs</text>
+<rect class="sg" x="330" y="40" width="190" height="24"/><text class="s" x="350" y="34">called here: ~1 ms</text>
+<text class="s" x="40" y="152">A delay of N ticks ends at the Nth tick interrupt from now, so it lasts between N-1 and N tick periods.</text>
+</svg><figcaption>vTaskDelay(N) waits for N tick interrupts, not N full periods.</figcaption></figure>
+<p>A delay of N ticks ends at the Nth tick interrupt after the call. If the call comes just before a tick, the first of those is microseconds away. So <code>vTaskDelay(N)</code> lasts between N−1 and N tick periods. For "at least 1 ms" with a 1 ms tick, ask for 2. For timing finer than a tick, use a hardware timer (see <a href="linux-timers-hrtimers-timerfd.html">high-resolution timers</a> for the Linux equivalent) rather than raising the tick rate, which costs CPU time on every tick. <code>pdMS_TO_TICKS()</code> also rounds down, so with a 100 Hz tick, <code>pdMS_TO_TICKS(15)</code> is 1 tick.</p>
+
+<h2 id="where-the-remaining-jitter-comes-from">Where the remaining jitter comes from</h2>
+<ul>
+<li><strong>Preemption.</strong> A higher-priority task or an interrupt can delay a start by up to its own execution time: our 1.5 ms. Rate-monotonic priority assignment, with shorter periods getting higher priority, bounds this (see <a href="rate-monotonic-scheduling-analysis.html">rate-monotonic analysis</a>).</li>
+<li><strong>Tick quantisation.</strong> Tasks can only be woken on tick boundaries.</li>
+<li><strong>Variable work</strong>, if you use a relative delay, adds directly to the period.</li>
+<li><strong>Tickless idle</strong> (see <a href="rtos-software-timers-tickless-idle.html">software timers and tickless idle</a>) changes nothing about the schedule, but adds wake-up latency from low-power states.</li>
+</ul>
+<p>When even a millisecond of jitter is too much, which is typical for ADC sampling in control and audio, take the timing out of software. Let a hardware timer trigger the ADC directly and DMA the samples into a buffer. The task then only has to process each block before the next one is full, and the samples themselves are perfectly periodic.</p>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>vTaskDelay(10)</code> waits 10 ms after the work, so the period becomes 10 ms + work. Over 100 periods it drifted 225 ms. <code>xTaskDelayUntil(&amp;last, 10)</code> keeps an absolute schedule: 999 ms for 100 periods, with jitter bounded by preemption (1.5 ms here). Initialise <code>last</code> once and count <code>pdFALSE</code> returns as overruns. A one-tick delay can be almost zero, so use hardware triggering when timing must be exact.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="freertos-notifications-event-groups.html"><small>Previous in RTOS & VxWorks</small><span>FreeRTOS Task Notifications vs Semaphores, Queues and Event Groups</span></a><a class="pn next" href="rtos-cpu-load-runtime-stats.html"><small>Next in RTOS & VxWorks</small><span>Measuring CPU Load in FreeRTOS: Run-Time Stats and the Idle Hook</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

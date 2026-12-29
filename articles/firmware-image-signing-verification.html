@@ -137,7 +137,7 @@ Ed25519: Signature Verification Failure</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>A CRC proves an image wasn't damaged, not who made it. Our bootloader ran an attacker's image because its CRC had been recomputed. A signature over the header and body (ECDSA P-256: 91-byte public key; Ed25519: 44) rejects it. Lock the public key in place, keep the private key in an HSM, and enforce a minimum version to stop rollbacks.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="firmware-image-formats-elf-bin-hex.html"><small>Previous in Boot & platform</small><span>Firmware Image Formats: ELF, BIN, Intel HEX and S-Records</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="firmware-image-formats-elf-bin-hex.html"><small>Previous in Boot & platform</small><span>Firmware Image Formats: ELF, BIN, Intel HEX and S-Records</span></a><a class="pn next" href="uart-firmware-update-protocol.html"><small>Next in Boot & platform</small><span>Firmware Update over UART: A Bootloader Protocol That Survives Errors</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">
