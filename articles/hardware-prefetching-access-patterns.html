@@ -204,7 +204,7 @@ bits 6-11 advance by 1 each step          -&gt;  lines spread over all 64 sets</
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Hardware prefetchers fetch lines before they're requested when they recognise a pattern: consecutive lines, pairs of lines, constant strides. A dependent pointer chase through 512 MB cost 5.95 ns per load in memory order and 174 ns in random order. Skipping every other line cost twice as much per line, because lines are fetched in pairs. Power-of-two strides from 256 B to 4 KB cost 17–21 ns per line, slower than random access (9.6 ns), while a 4160-byte stride cost 10.6 ns, because power-of-two strides concentrate on the same cache sets and memory banks. Software prefetch gained about 20% only when issued 64 elements ahead. Lay data out sequentially, pack what you use, and pad power-of-two strides.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="superscalar-out-of-order-execution.html"><small>Previous in CPU internals</small><span>Superscalar and Out-of-Order Execution, Measured</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="superscalar-out-of-order-execution.html"><small>Previous in CPU internals</small><span>Superscalar and Out-of-Order Execution, Measured</span></a><a class="pn next" href="cortex-m-mpu-memory-protection.html"><small>Next in CPU internals</small><span>The Cortex-M MPU: Catching NULL Pointers, Wild Writes and Code in RAM</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

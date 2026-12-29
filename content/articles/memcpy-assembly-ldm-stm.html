@@ -1,0 +1,141 @@
+<!--meta
+title: Writing memcpy in Assembly: Bytes, Words and LDM/STM on Cortex-M
+description: Four hand-written Cortex-M3 copy loops against newlib-nano's memcpy, measured in instructions per byte; the benchmark bug that added a memcmp to every measurement; unaligned sources; and why GCC compiles a home-made memcpy into a call to itself.
+topic: asm
+date: 2026-12-29
+read: 11 min read
+order: 100
+lede: Copying memory is the simplest loop there is, and one of the best for learning what an instruction set offers. We wrote four versions in Cortex-M3 assembly, from one byte per iteration to 32 bytes with LDM/STM, measured them, hit two classic traps along the way, and found the reason a home-made memcpy can recurse forever.
+-->
+<h2>Four loops</h2>
+<p>All four take the usual <code>(dst, src, n)</code> in r0, r1, r2 (see <a href="calling-conventions-aarch64-x86-64.html">calling conventions</a>) and use post-increment addressing, so the pointers advance for free:</p>
+```text
+@ copies.s: four ways to copy n bytes on a Cortex-M3.  void f(void *dst, const void *src, size_t n)
+    .syntax unified
+    .thumb
+    .text
+
+    .global copy_bytes          @ 1 byte per iteration
+    .thumb_func
+copy_bytes:
+    cbz   r2, 2f
+1:  ldrb  r3, [r1], #1          @ load a byte, advance src
+    strb  r3, [r0], #1          @ store it, advance dst
+    subs  r2, r2, #1
+    bne   1b
+2:  bx    lr
+
+    .global copy_words          @ 4 bytes per iteration (n must be a multiple of 4)
+    .thumb_func
+copy_words:
+    cbz   r2, 2f
+1:  ldr   r3, [r1], #4
+    str   r3, [r0], #4
+    subs  r2, r2, #4
+    bne   1b
+2:  bx    lr
+
+    .global copy_ldm4           @ 16 bytes per iteration with LDM/STM (n multiple of 16)
+    .thumb_func
+copy_ldm4:
+    push  {r4-r6}
+    cbz   r2, 2f
+1:  ldmia r1!, {r3-r6}          @ four words in one instruction
+    stmia r0!, {r3-r6}
+    subs  r2, r2, #16
+    bne   1b
+2:  pop   {r4-r6}
+    bx    lr
+
+    .global copy_ldm8           @ 32 bytes per iteration (n multiple of 32)
+    .thumb_func
+copy_ldm8:
+    push  {r4-r10}
+    cbz   r2, 2f
+1:  ldmia r1!, {r3-r10}
+    stmia r0!, {r3-r10}
+    subs  r2, r2, #32
+    bne   1b
+2:  pop   {r4-r10}
+    bx    lr
+```
+<p><code>.thumb_func</code> marks each label as a Thumb function, so its address has bit 0 set and C can call it. The LDM versions use more registers per iteration, so they must save and restore the callee-saved ones (r4 and up) that they borrow. <code>LDMIA r1!, {r3-r10}</code> loads eight consecutive words and adds 32 to r1 in one instruction.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Bytes moved per loop iteration: byte loop 1 byte in 4 instructions, word loop 4 bytes in 4 instructions, LDM/STM of 4 registers 16 bytes in 4 instructions, LDM/STM of 8 registers 32 bytes in 4 instructions">
+<text class="h" x="20" y="24">Every loop is 4 instructions; what changes is how many bytes each one moves</text>
+<text class="s" x="170" y="56" text-anchor="end">byte loop</text><rect class="wn" x="180" y="42" width="15" height="20"/><text class="m s" x="202" y="57">1 B / iteration</text>
+<text class="s" x="170" y="92" text-anchor="end">word loop</text><rect class="cu" x="180" y="78" width="60" height="20"/><text class="m s" x="246" y="93">4 B</text>
+<text class="s" x="170" y="128" text-anchor="end">LDM/STM x4</text><rect class="cu" x="180" y="114" width="240" height="20"/><text class="m s" x="426" y="129">16 B</text>
+<text class="s" x="170" y="164" text-anchor="end">LDM/STM x8</text><rect class="sg" x="180" y="150" width="480" height="20"/><text class="m s" x="600" y="190">32 B</text>
+<text class="s" x="180" y="192">(load, store, subtract, branch)</text>
+</svg><figcaption>The loop overhead (subs + bne) is the same in all four. Moving more per instruction amortises it.</figcaption></figure>
+
+<h2>The benchmark, and the bug in it</h2>
+<p>Each version copied 4096 bytes on a Cortex-M3 in QEMU (<code>mps2-an385</code>) with <code>-icount shift=0</code>, where every instruction takes exactly 1 ns. Timer readings in ns are therefore instruction counts. The first results made no sense: the byte loop took 25,600 ns for 4096 iterations of 4 instructions, 56 % more than the 16,384 it should be. A calibration loop of plain <code>nop</code>s confirmed the clock was right (4000 instructions = 4000 ns), and isolated loads and stores cost exactly one instruction each. So the problem was in the benchmark.</p>
+<p>The disassembly of the timing function showed it. The C code read the timer, called the copy, read the timer again, then checked the result with <code>memcmp</code>. GCC had moved the second timer read <em>after</em> <code>memcmp</code>. A <code>volatile</code> read is only ordered against other volatile accesses, not against an ordinary library call that touches unrelated memory. So every measurement included a byte-by-byte comparison of 4096 bytes (it's the same class of problem as the <a href="compiler-optimization-levels-embedded.html">0 µs CRC benchmark</a>). Compiler barriers fixed it:</p>
+```c
+memset(dst, 0, sizeof dst);
+__asm__ volatile("" ::: "memory");                         /* keep memset() before the first read */
+uint32_t t0 = T0_VALUE;
+f(dst + doff, src + soff, N);
+uint32_t t1 = T0_VALUE;
+__asm__ volatile("" ::: "memory");                         /* and memcmp() after the second */
+int ok = memcmp(dst + doff, src + soff, N) == 0;
+```
+
+<h2>Results</h2>
+```text
+copying 4096 bytes (QEMU -icount shift=0: 1 instruction = 1 ns)
+C byte loop (-O2)           16360 ns  (3.99 instructions per byte)  ok
+asm byte loop               16400 ns  (4.00 instructions per byte)  ok
+asm word loop                4080 ns  (0.99 instructions per byte)  ok
+asm LDM/STM x4               1040 ns  (0.25 instructions per byte)  ok
+asm LDM/STM x8                520 ns  (0.12 instructions per byte)  ok
+newlib-nano memcpy           2320 ns  (0.56 instructions per byte)  ok
+newlib-nano memcpy, src+1    2320 ns  (0.56 instructions per byte)  ok
+asm word loop, src+1         4120 ns  (1.00 instructions per byte)  ok
+```
+<p>Now every loop matches its design exactly: 4, 1, 0.25 and 0.125 instructions per byte. GCC compiled the C byte loop (<code>while (n--) *d++ = *s++;</code>) to essentially the same 4-instruction loop as the hand-written one. newlib-nano's <code>memcpy</code> sits in the middle, at 0.56. It's written for small code size, copying words with alignment handling rather than unrolling into big LDM blocks.</p>
+<p><strong>But instructions are not cycles.</strong> QEMU counts every instruction as one, and that flatters LDM/STM enormously. On a real Cortex-M3, <code>LDM</code> and <code>STM</code> take 1 + N cycles for N registers, plus memory wait states. Using the Cortex-M3 instruction timings (LDR 2 cycles, STR about 2, SUBS 1, a taken branch 2–4), a 32-byte LDM/STM iteration is about 9 + 9 + 1 + 2 ≈ 21 cycles, or 0.65 cycles per byte, against roughly 6–8 cycles per byte for the byte loop on zero-wait-state memory. Those are estimates from the published timings, not measurements. The ranking holds on silicon, but the gap is around 10×, not the 32× these instruction counts suggest. With flash wait states or slow external RAM, the bus is often the limit, and all the word-sized versions converge.</p>
+
+<h2>Unaligned sources</h2>
+<p>With the source offset by one byte, <code>copy_words</code> still produced a correct copy, at the same instruction count. Cortex-M3 supports unaligned <code>LDR</code>/<code>STR</code> (unless <code>CCR.UNALIGN_TRP</code> is set). QEMU doesn't charge for them, but real hardware splits each unaligned word access into several bus transactions. <code>LDM</code>/<code>STM</code> and <code>LDRD</code> always need word alignment and fault otherwise (see <a href="cortex-m-hardfault-decoding.html">UNALIGNED in the fault article</a>), so the LDM versions here would fault with src+1. On Cortex-M0, which has no unaligned access at all, even <code>copy_words</code> would fault. A general-purpose memcpy therefore aligns the destination first, uses word or LDM copies for the middle, and handles a misaligned source with loads plus shifts, or byte copies, plus a byte tail.</p>
+
+<h2>The memcpy that calls itself</h2>
+<p>If you provide your own <code>memcpy</code> in C, for a bootloader or a freestanding library, GCC may compile it into a call to <code>memcpy</code>:</p>
+```c
+void *memcpy(void *restrict d, const void *restrict s, size_t n)   /* a home-made memcpy */
+{
+    unsigned char *dp = d; const unsigned char *sp = s;
+    for (size_t i = 0; i < n; i++) dp[i] = sp[i];
+    return d;
+}
+```
+```text
+== -O2
+00000000 <memcpy>:
+   0:	push	{r4, lr}
+   2:	mov	r4, r0
+   4:	cbz	r2, a <memcpy+0xa>
+   6:	bl	0 <memcpy>
+   a:	mov	r0, r4
+   c:	pop	{r4, pc}
+== -O2 -fno-tree-loop-distribute-patterns
+00000000 <memcpy>:
+   0:	cbz	r2, 18 <memcpy+0x18>
+   ...
+   c:	ldrb.w	r2, [r3, #1]!
+  10:	cmp	r3, r1
+  12:	strb.w	r2, [ip, #1]!
+  16:	bne.n	c <memcpy+0xc>
+```
+<p>At -O2, GCC's loop-distribution pass recognises "copy n bytes" and replaces the loop with a call to the library function, which here is the function itself: infinite recursion, then a stack overflow. Compiling that file with <code>-fno-tree-loop-distribute-patterns</code>, or with <code>-ffreestanding</code> (which also gave a plain loop in our test), keeps the loop. The same pass turns zeroing loops into <code>memset</code> calls, which matters in startup code that runs before a C library is usable (see <a href="cortex-m-reset-to-main.html">from reset to main</a>).</p>
+
+<h2>When to write it yourself</h2>
+<ul>
+<li><strong>Almost never for general use.</strong> Your C library's memcpy handles alignment, overlap rules and small sizes. Full newlib and vendor libraries have speed-optimised versions (newlib-nano is optimised for size).</li>
+<li><strong>Yes for fixed, hot, aligned copies</strong>, such as moving a DMA block or a display frame of known size and alignment, where an LDM/STM loop of a known length is simple and fast. On Cortex-M with a DMA controller, consider memory-to-memory DMA instead.</li>
+<li><strong>Use <code>memmove</code> when regions overlap.</strong> All these loops copy forwards, which corrupts the data when <code>dst</code> lies inside <code>src</code>.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>With every loop at 4 instructions, bytes per instruction is what matters: 1 byte (4 instructions per byte), 1 word (1), LDM/STM x4 (0.25), x8 (0.125). newlib-nano's size-optimised memcpy took 0.56. On silicon LDM costs 1 + N cycles, so the real gain is smaller. A volatile timer read doesn't order library calls, which inflated our first results by 56 %. And GCC can turn a home-made memcpy into a call to itself: compile it with <code>-fno-tree-loop-distribute-patterns</code>.</p></div>

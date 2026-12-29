@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Measuring Linux Boot Time with initcall_debug | LowLevel Labs</title>
+<meta name="description" content="Where the kernel&#x27;s time to /init goes, measured on Ubuntu&#x27;s 6.8 kernel in QEMU: 893 initcalls timed with initcall_debug, the twelve slowest, boot milestones from dmesg, and why printing the boot log over a 115200-baud UART can cost seconds on real hardware.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-boot-time-initcall-debug.html">
+<meta property="og:title" content="Measuring Linux Boot Time with initcall_debug"><meta property="og:description" content="Where the kernel&#x27;s time to /init goes, measured on Ubuntu&#x27;s 6.8 kernel in QEMU: 893 initcalls timed with initcall_debug, the twelve slowest, boot milestones from dmesg, and why printing the boot log over a 115200-baud UART can cost seconds on real hardware.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-boot-time-initcall-debug.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-boot-time-initcall-debug.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-boot-time-initcall-debug.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Measuring Linux Boot Time with initcall_debug", "description": "Where the kernel's time to /init goes, measured on Ubuntu's 6.8 kernel in QEMU: 893 initcalls timed with initcall_debug, the twelve slowest, boot milestones from dmesg, and why printing the boot log over a 115200-baud UART can cost seconds on real hardware.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/boot.html">Boot & platform</a></div>
+<h1>Measuring Linux Boot Time with initcall_debug</h1>
+<p class="lede">"Boot is slow" is not actionable. "acpi_init takes 165 ms" is. The kernel can time every one of its initialisation functions for you with a single command-line option. Here is how to collect and read those numbers, from a real boot, and the console setting that quietly adds seconds on embedded boards.</p>
+<div class="byline"><span>10 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-boot-time-initcall-debug.png" width="1600" height="840" alt="Cover diagram: Measuring Linux Boot Time with initcall_debug" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#initcalls">Initcalls</a></li><li><a href="#collecting-the-numbers">Collecting the numbers</a></li><li><a href="#the-milestones">The milestones</a></li><li><a href="#the-console-can-cost-seconds">The console can cost seconds</a></li><li><a href="#other-tools-for-the-same-job">Other tools for the same job</a></li></ol></aside>
+<article class="prose">
+<h2 id="initcalls">Initcalls</h2>
+<p>Most of what the kernel does between "Linux version" and "Run /init" happens in <strong>initcalls</strong>: functions registered with <code>module_init()</code>, <code>subsys_initcall()</code>, <code>device_initcall()</code> and friends. They run in levels (early, core, postcore, arch, subsys, fs, device, late), in link order within each level. Built-in drivers' <code>module_init</code> functions are device-level initcalls (see <a href="linux-kernel-modules-loading.html">modules and loading</a>). Each one can take microseconds or hundreds of milliseconds, and the boot can't proceed past a slow one, unless it's asynchronous.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 160" role="img" aria-label="Initcall levels in order: early, core, postcore, arch, subsys, fs, rootfs, device, late; then free init memory and run /init">
+<rect class="b" x="20" y="40" width="62" height="50"/><text x="51" y="70" text-anchor="middle" class="s">early</text>
+<rect class="b" x="86" y="40" width="62" height="50"/><text x="117" y="70" text-anchor="middle" class="s">core</text>
+<rect class="b" x="152" y="40" width="70" height="50"/><text x="187" y="70" text-anchor="middle" class="s">postcore</text>
+<rect class="b" x="226" y="40" width="55" height="50"/><text x="253" y="70" text-anchor="middle" class="s">arch</text>
+<rect class="b" x="285" y="40" width="62" height="50"/><text x="316" y="70" text-anchor="middle" class="s">subsys</text>
+<rect class="b" x="351" y="40" width="45" height="50"/><text x="373" y="70" text-anchor="middle" class="s">fs</text>
+<rect class="b" x="400" y="40" width="58" height="50"/><text x="429" y="70" text-anchor="middle" class="s">rootfs</text>
+<rect class="cu" x="462" y="40" width="72" height="50"/><text x="498" y="64" text-anchor="middle" class="s">device</text><text x="498" y="80" text-anchor="middle" class="s">(drivers)</text>
+<rect class="b" x="538" y="40" width="45" height="50"/><text x="560" y="70" text-anchor="middle" class="s">late</text>
+<rect class="sg" x="590" y="40" width="70" height="50"/><text x="625" y="64" text-anchor="middle" class="s">free init,</text><text x="625" y="80" text-anchor="middle" class="s">run /init</text>
+<text class="s" x="20" y="120">initcall_debug logs every function's start and its duration: "initcall X returned 0 after N usecs".</text>
+<text class="s" x="20" y="142">The initramfs is unpacked at the rootfs level; built-in driver probes run at the device level.</text>
+</svg><figcaption>Initcall levels run in this order. Within a level, the order is the link order of the kernel image.</figcaption></figure>
+
+<h2 id="collecting-the-numbers">Collecting the numbers</h2>
+<p>Add <code>initcall_debug</code> to the kernel command line. The messages are logged at debug level, so with the default console log level they go into the kernel log buffer but not onto the console. Our first attempt saw only three of them on the serial port. So we read them from <code>dmesg</code> inside the initramfs, with a bigger buffer (<code>log_buf_len=4M</code>) so none were overwritten:</p>
+<pre><code class="language-text">#!/bin/sh
+mount -t proc proc /proc
+echo "=== uptime at init: $(cut -d' ' -f1 /proc/uptime) s"
+dmesg &gt; /dmesg.txt
+echo "=== initcalls logged: $(grep -c 'initcall .* returned' /dmesg.txt)"
+echo "=== slowest 12 initcalls (usecs name)"
+grep 'initcall .* returned' /dmesg.txt | sed -E 's/.*initcall ([^ ]+) returned (-?[0-9]+) after ([0-9]+) usecs/\3 \1/' | sort -rn | head -12
+echo "=== total time spent in initcalls (us)"
+grep 'initcall .* returned' /dmesg.txt | sed -E 's/.* after ([0-9]+) usecs/\1/' | awk '{s+=$1} END {print s}'
+poweroff -f</code></pre>
+<p>Booted with <code>console=ttyS0 quiet panic=-1 initcall_debug log_buf_len=4M</code> (Ubuntu 6.8.0-31, QEMU x86-64 without KVM, 2 vCPUs):</p>
+<pre><code class="language-text">=== uptime at init: 2.37 s
+=== initcalls logged: 893
+=== slowest 12 initcalls (usecs name)
+165000 acpi_init+0x0/0x170
+88884 inet_init+0x0/0x330
+69528 jent_mod_init+0x0/0x100
+66986 hid_bpf_init+0x0/0xc0
+62485 serial8250_init+0x0/0x220
+31042 slab_sysfs_init+0x0/0x110
+30806 chr_dev_init+0x0/0xf0
+29000 oom_init+0x0/0x70
+27930 inet6_init+0x0/0x3f0
+24019 loop_init+0x0/0x190
+17307 load_system_certificate_list+0x0/0x40
+15376 piix_init+0x0/0x40
+=== total time spent in initcalls (us)
+989010</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="Bar chart of the twelve slowest initcalls: acpi_init 165 ms, inet_init 89, jent_mod_init 70, hid_bpf_init 67, serial8250_init 62, slab_sysfs_init 31, chr_dev_init 31, oom_init 29, inet6_init 28, loop_init 24, load_system_certificate_list 17, piix_init 15">
+<text class="s" x="200" y="30" text-anchor="end">acpi_init</text><rect class="wn" x="210" y="18" width="412" height="16"/><text class="m s" x="628" y="31">165</text>
+<text class="s" x="200" y="52" text-anchor="end">inet_init</text><rect class="cu" x="210" y="40" width="222" height="16"/><text class="m s" x="438" y="53">89</text>
+<text class="s" x="200" y="74" text-anchor="end">jent_mod_init</text><rect class="cu" x="210" y="62" width="174" height="16"/><text class="m s" x="390" y="75">70</text>
+<text class="s" x="200" y="96" text-anchor="end">hid_bpf_init</text><rect class="cu" x="210" y="84" width="167" height="16"/><text class="m s" x="383" y="97">67</text>
+<text class="s" x="200" y="118" text-anchor="end">serial8250_init</text><rect class="cu" x="210" y="106" width="156" height="16"/><text class="m s" x="372" y="119">62</text>
+<text class="s" x="200" y="140" text-anchor="end">slab_sysfs_init</text><rect class="b" x="210" y="128" width="78" height="16"/><text class="m s" x="294" y="141">31</text>
+<text class="s" x="200" y="162" text-anchor="end">chr_dev_init</text><rect class="b" x="210" y="150" width="77" height="16"/><text class="m s" x="293" y="163">31</text>
+<text class="s" x="200" y="184" text-anchor="end">oom_init</text><rect class="b" x="210" y="172" width="72" height="16"/><text class="m s" x="288" y="185">29</text>
+<text class="s" x="200" y="206" text-anchor="end">inet6_init</text><rect class="b" x="210" y="194" width="70" height="16"/><text class="m s" x="286" y="207">28</text>
+<text class="s" x="200" y="228" text-anchor="end">loop_init</text><rect class="b" x="210" y="216" width="60" height="16"/><text class="m s" x="276" y="229">24</text>
+<text class="s" x="200" y="250" text-anchor="end">load_system_certificate_list</text><rect class="b" x="210" y="238" width="43" height="16"/><text class="m s" x="259" y="251">17</text>
+<text class="s" x="200" y="272" text-anchor="end">piix_init</text><rect class="b" x="210" y="260" width="38" height="16"/><text class="m s" x="254" y="273">15</text>
+</svg><figcaption>Milliseconds per initcall, one real boot. Under emulation everything is slower, but the ranking points at what to look at.</figcaption></figure>
+<p>893 initcalls added up to 989 ms of the 2.37 s before init. The five slowest alone account for 453 ms. What they are:</p>
+<ul>
+<li><strong>acpi_init</strong> (165 ms) parses the firmware's ACPI tables and enumerates the platform. Device-tree systems (most embedded Arm boards) don't run it at all.</li>
+<li><strong>inet_init</strong> (89 ms) and <strong>inet6_init</strong> (28 ms) bring up the IPv4 and IPv6 stacks.</li>
+<li><strong>jent_mod_init</strong> (70 ms) initialises the CPU jitter entropy source, which deliberately runs timing loops to collect randomness, so it's slower under emulation.</li>
+<li><strong>serial8250_init</strong> (62 ms) probes the PC-style serial ports, including the console.</li>
+</ul>
+<p>Treat the absolute numbers with care: this is software-emulated x86, where some operations are many times slower than on silicon. On a real board, run the same measurement and you get the board's own ranking. The method is the point.</p>
+
+<h2 id="the-milestones">The milestones</h2>
+<pre><code class="language-text">[    0.686576] Freeing SMP alternatives memory: 48K
+[    0.971484] smp: Brought up 1 node, 2 CPUs
+[    1.502897] Trying to unpack rootfs image as initramfs...
+[    1.586224] Freeing initrd memory: 1156K
+[    2.145890] Freeing unused kernel image (initmem) memory: 4976K
+[    2.284021] Run /init as init process</code></pre>
+<p>Printk timestamps give the coarse picture: about 1 s before the second CPU is up, 0.1 s to unpack a 1.1 MB initramfs, and another 0.7 s of driver initcalls before init. The details of what happens after "Run /init" are covered in <a href="linux-boot-initramfs-pid1.html">from kernel to PID 1</a>. For user space, <code>systemd-analyze blame</code> and <code>systemd-analyze critical-chain</code> do the same job one level up.</p>
+
+<h2 id="the-console-can-cost-seconds">The console can cost seconds</h2>
+<p>We booted three times each with <code>quiet</code>, with the default log level, and with <code>ignore_loglevel</code> (every message to the console):</p>
+<pre><code class="language-text">console=ttyS0 quiet panic=-1 | run 1 | init at 2.38 s
+console=ttyS0 quiet panic=-1 | run 2 | init at 2.58 s
+console=ttyS0 quiet panic=-1 | run 3 | init at 2.48 s
+console=ttyS0 panic=-1 | run 1 | init at 2.54 s
+console=ttyS0 panic=-1 | run 2 | init at 2.48 s
+console=ttyS0 panic=-1 | run 3 | init at 2.49 s
+console=ttyS0 panic=-1 ignore_loglevel | run 1 | init at 2.60 s
+console=ttyS0 panic=-1 ignore_loglevel | run 2 | init at 2.50 s
+console=ttyS0 panic=-1 ignore_loglevel | run 3 | init at 2.49 s</code></pre>
+<p>No measurable difference: run-to-run noise (2.38–2.58 s) is bigger than any effect. That's an honest result, but only for QEMU. Its emulated serial port isn't limited by a baud rate, so text costs almost nothing to print.</p>
+<p>On real hardware it does cost. The verbose boot printed 417 lines, 27,563 bytes. At 115200 baud with 8N1 framing (10 bits per byte), that is 27,563 × 10 / 115200 = <strong>2.39 s</strong> of serial transmission. The kernel's console output is synchronous during early boot, so a large part of that time can show up directly in the boot. This is a calculation, not a measurement. Measure it on your board, but it's why production embedded kernels boot with <code>quiet</code> (or <code>loglevel=3</code>) and keep the full log in the buffer for <code>dmesg</code>.</p>
+
+<h2 id="other-tools-for-the-same-job">Other tools for the same job</h2>
+<ul>
+<li><strong><code>printk.time=1</code></strong> (usually on by default) gives the timestamps. <code>initcall_debug</code> adds per-function timing.</li>
+<li><strong><code>scripts/bootgraph.pl</code></strong> in the kernel tree turns an <code>initcall_debug</code> dmesg into an SVG timeline.</li>
+<li><strong>ftrace at boot</strong> (<code>ftrace=function_graph ftrace_graph_filter=...</code>) shows what happens inside a slow initcall (see <a href="ftrace-trace-events.html">ftrace and trace events</a>).</li>
+<li><strong>The usual fixes:</strong> build the needed drivers in and the rest as modules loaded later; remove unused subsystems from the config; mark slow probes for asynchronous probing (<code>PROBE_PREFER_ASYNCHRONOUS</code>); use a faster console or <code>quiet</code>; use an uncompressed or LZ4-compressed kernel when storage is fast and the CPU is slow.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p><code>initcall_debug</code> times every kernel initialisation function. Read the results from dmesg, because they're debug-level messages. In our boot, 893 initcalls took 989 ms of the 2.37 s before /init, and five of them took 453 ms. QEMU showed no cost from a verbose console, but on a 115200-baud UART the 27.5 KB boot log alone would take about 2.4 s to transmit. Boot real products with <code>quiet</code>.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-boot-initramfs-pid1.html"><small>Previous in Boot & platform</small><span>From Kernel to PID 1: initramfs, /init and the Command Line</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

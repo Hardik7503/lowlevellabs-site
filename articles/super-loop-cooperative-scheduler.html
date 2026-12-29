@@ -200,7 +200,7 @@ if (pend &amp;&amp; v &gt; 12500) t++;               /* counter already wrapped,
 
 <div class="key"><strong>Key takeaway</strong>
 <p>Without an RTOS, response time is set by the longest piece of work the main loop runs between checks. On a Cortex-M3, a super loop with a blocking 40 ms job responded to events in up to 36 ms and lost 5 of 54 because one flag can't count. Splitting the same job into 1 ms state-machine steps cut the worst case to 0.97 ms with nothing lost. A fixed-rate cooperative scheduler (<code>next_due += period</code>, <code>wfi</code> when idle) kept a 10 ms task within 0.96 ms of its schedule, but its event response was bounded by its longest task, 4.1 ms. Cooperative designs stay simple as long as every job returns quickly; when one can't, it's time for preemption.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="newlib-bare-metal-printf-malloc.html"><small>Previous in Embedded firmware</small><span>printf and malloc on Bare Metal: Retargeting newlib</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="newlib-bare-metal-printf-malloc.html"><small>Previous in Embedded firmware</small><span>printf and malloc on Bare Metal: Retargeting newlib</span></a><a class="pn next" href="cortex-m-hardfault-decoding.html"><small>Next in Embedded firmware</small><span>Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

@@ -1,0 +1,114 @@
+<!--meta
+title: The Cortex-M MPU: Catching NULL Pointers, Wild Writes and Code in RAM
+description: Six memory accesses on a Cortex-M3 with the MPU off and then on: NULL reads at three offsets, a write to a const, running code from RAM. Region setup on PMSAv7, MMFAR pointing at the exact address, the guard-size trap, and how GCC turned our NULL test into a trap instruction.
+topic: cpu
+date: 2026-12-29
+read: 12 min read
+order: 80
+lede: On most Cortex-M parts, a NULL pointer read returns data, a stray write to a constant may silently succeed, and RAM is happily executed. The MPU, a few registers almost every Cortex-M3/M4/M7 has, turns each of those into an immediate fault at the guilty instruction. Here is how to set it up and what it catches.
+-->
+<h2>Without protection</h2>
+<p>The test program tries six accesses, five of them bugs, and reports whether each one faulted. A shared fault handler reports MemManage faults and then <em>skips</em> the faulting instruction, so one run can try everything. With the MPU off, on a Cortex-M3 in QEMU (<code>mps2-an385</code>):</p>
+```text
+MPU_TYPE 0x00000800: 8 regions
+[MPU off]
+read *NULL: 0x20400000
+read NULL->value (offset 0x10): no fault
+read NULL->value (offset 0x200): no fault
+write to const calibration: no fault, it now reads 9999
+call code in RAM: ran (returned 7)
+ordinary RAM write: fine
+```
+<p>Nothing faulted. Address 0 is the start of code memory, where the vector table lives. <code>*NULL</code> returned 0x20400000, the initial stack pointer. A <code>const</code> was overwritten: this board's code memory is SRAM, and on real flash the write would be ignored or cause a bus error, depending on the part. Two hand-assembled instructions in a RAM array (<code>movs r0, #7; bx lr</code>) ran as a function. Each of these bugs would silently corrupt state or let an attacker run injected code.</p>
+
+<h2>An optimiser surprise first</h2>
+<p>The first version of the test wrote <code>volatile uint32_t *null = 0; v = *null;</code>. It produced hundreds of lines of UsageFaults at one address. The disassembly showed why:</p>
+```text
+     1ca:	udf	#255	@ 0xff
+```
+<p>GCC had proved the pointer was NULL, so the load is undefined behaviour, and it replaced the load with a trap instruction (<code>-fisolate-erroneous-paths-dereference</code>, on at -O2). Our recovering fault handler then skipped the 2-byte trap and ran into what followed, over and over. Real code rarely dereferences a <em>provably</em> NULL pointer, but tests do. We hid the address behind a volatile variable so the compiler had to emit a real load. (A second bug in the same test: the fault counter was declared without <code>volatile</code> in the test file, so the compiler read a stale copy and reported "no fault" even when the handler had run. Variables shared with exception handlers need <code>volatile</code>, see <a href="c-volatile-memory-mapped-io.html">volatile</a>.)</p>
+
+<h2>Three regions</h2>
+<p>The Cortex-M3 MPU (PMSAv7) has eight regions. Each has a base address (<code>MPU_RBAR</code>) and an attribute/size register (<code>MPU_RASR</code>), selected through <code>MPU_RNR</code>:</p>
+```c
+#define MPU_CTRL REG(0xE000ED94)     /* bit0 ENABLE, bit2 PRIVDEFENA */
+#define MPU_RNR  REG(0xE000ED98)
+#define MPU_RBAR REG(0xE000ED9C)
+#define MPU_RASR REG(0xE000EDA0)
+#define AP_NONE 0u
+#define AP_RW   3u
+#define AP_RO   6u
+#define RASR(ap, xn, log2size) (((xn) << 28) | ((ap) << 24) | (((log2size) - 1) << 1) | 1u)
+
+memcpy(ram_vectors, vectors, sizeof ram_vectors);                /* the guard covers 0x0-0xFF, */
+SCB_VTOR = (uint32_t)ram_vectors;                                /* so move the vector table */
+MPU_RNR = 0; MPU_RBAR = 0x00000000; MPU_RASR = RASR(AP_RO,   0, 22);   /* 4 MB code: read-only, executable */
+MPU_RNR = 1; MPU_RBAR = 0x20000000; MPU_RASR = RASR(AP_RW,   1, 22);   /* 4 MB RAM: read-write, execute-never */
+MPU_RNR = 2; MPU_RBAR = 0x00000000; MPU_RASR = RASR(AP_NONE, 1, 8);    /* 256 B at 0: no access (wins: higher number) */
+MPU_CTRL = 1u | 4u;                                              /* enable, default map for privileged elsewhere */
+__asm__ volatile("dsb\n isb");
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Memory map with MPU regions: region 2 no-access 256 bytes at 0 overlapping region 0 read-only executable 4 MB code; region 1 read-write execute-never 4 MB RAM at 0x20000000; peripherals use the privileged default map">
+<rect class="wn" x="30" y="30" width="250" height="34"/><text x="42" y="52" class="s">region 2: 0x0-0xFF, no access, XN</text>
+<rect class="cu" x="30" y="64" width="250" height="70"/><text x="42" y="88" class="s">region 0: 0x0 - 0x3FFFFF (4 MB)</text><text x="42" y="108" class="s">read-only, executable: code + consts</text>
+<rect class="sg" x="30" y="150" width="250" height="56"/><text x="42" y="174" class="s">region 1: 0x20000000, 4 MB</text><text x="42" y="192" class="s">read-write, execute-never: RAM</text>
+<rect class="b" x="30" y="216" width="250" height="26"/><text x="42" y="234" class="s">peripherals: privileged default map</text>
+<text class="h" x="330" y="44">Rules on PMSAv7 (Cortex-M3/M4/M7)</text>
+<text class="s" x="330" y="70">size = 2^(SIZE+1), 32 bytes to 4 GB</text>
+<text class="s" x="330" y="92">base must be aligned to the size</text>
+<text class="s" x="330" y="114">8 subregions per region (SRD) can be disabled</text>
+<text class="s" x="330" y="136">overlap: the HIGHER region number wins</text>
+<text class="s" x="330" y="158">PRIVDEFENA: privileged code falls back</text>
+<text class="s" x="330" y="178">to the default map outside all regions</text>
+<text class="s" x="330" y="204">ARMv8-M (M23/M33/M55) PMSAv8 uses base + limit</text>
+<text class="s" x="330" y="224">instead, with 32-byte granularity and no overlaps</text>
+</svg><figcaption>Three regions: a no-access hole at address 0 punched into a read-only code region, and execute-never RAM.</figcaption></figure>
+<p>The AP field gives read/write permissions separately for privileged and unprivileged code. 6 means read-only for both, 3 means read-write for both, and 0 means no access. Unprivileged-only rules are what make <a href="cortex-m-privilege-msp-psp.html">privilege separation</a> work. XN forbids instruction fetches. The <code>dsb; isb</code> make sure the new settings apply to the next instruction. A real setup would also set the TEX/C/B memory-type bits (normal cacheable memory for code and RAM, device memory for peripherals), which matter on cores with caches like the Cortex-M7.</p>
+
+<h2>What the MPU caught</h2>
+```text
+[MPU on]
+  -> MemManage at PC 0x000001d2, CFSR 0x00000082, MMFAR 0x00000000 [DACCVIOL], from MSP
+read *NULL: faulted
+  -> MemManage at PC 0x000001e4, CFSR 0x00000082, MMFAR 0x00000010 [DACCVIOL], from MSP
+read NULL->value (offset 0x10): faulted
+read NULL->value (offset 0x200): no fault
+  -> MemManage at PC 0x00000216, CFSR 0x00000082, MMFAR 0x00001f7c [DACCVIOL], from MSP
+write to const calibration: faulted, it now reads 1234
+  -> MemManage at PC 0x20000004, CFSR 0x00000001 [IACCVIOL], from MSP
+call code in RAM: faulted (returned -1)
+ordinary RAM write: fine
+4 faults caught
+```
+<ul>
+<li><strong>NULL reads:</strong> DACCVIOL with <code>MMFAR</code> = 0x0, then 0x10 for the structure member. CFSR 0x82 is DACCVIOL plus MMARVALID (see <a href="cortex-m-hardfault-decoding.html">decoding faults</a>).</li>
+<li><strong>The const write:</strong> DACCVIOL with MMFAR = 0x1F7C, which is exactly where the linker put <code>calibration</code> (<code>nm</code>: <code>00001f7c T calibration</code>). The value stayed 1234.</li>
+<li><strong>Code in RAM:</strong> IACCVIOL with the stacked PC = 0x20000004, the RAM array itself. For instruction faults MMFAR isn't valid. The PC is the address.</li>
+<li><strong>Normal RAM writes</strong> still work. The MPU only refuses what the regions forbid.</li>
+</ul>
+
+<h2>The guard has a size</h2>
+<p>The read of <code>NULL->value</code> at offset 0x200 did <em>not</em> fault. It's beyond the 256-byte guard, inside the readable code region. A NULL pointer to a large structure (or an array index from NULL) reaches as far as the member offset. Size the guard for your largest structures. 1–4 KB is common, and costs nothing if that area holds no code. Arrange it in the linker script by starting code above it, with the vector table relocated or placed elsewhere.</p>
+<p>About the vector table: with VTOR left at 0 under the no-access region, exceptions in QEMU still worked. We tested that variant too. We moved the table to RAM anyway, because it removes any dependence on how a particular core fetches vectors under an MPU. Check your core's reference manual before relying on the other behaviour.</p>
+
+<h2>Stack guards and per-task regions</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 160" role="img" aria-label="Each task stack has a small no-access guard region below it; an overflow hits the guard and faults instead of corrupting the next stack">
+<rect class="sg" x="20" y="40" width="190" height="60"/><text x="115" y="66" text-anchor="middle" class="h">task A stack</text><text x="115" y="86" text-anchor="middle" class="s">grows down</text>
+<rect class="wn" x="20" y="100" width="190" height="20"/><text x="115" y="115" text-anchor="middle" class="s">guard: no access</text>
+<rect class="sg" x="240" y="40" width="190" height="60"/><text x="335" y="66" text-anchor="middle" class="h">task B stack</text><text x="335" y="86" text-anchor="middle" class="s">grows down</text>
+<rect class="wn" x="240" y="100" width="190" height="20"/><text x="335" y="115" text-anchor="middle" class="s">guard: no access</text>
+<text class="s" x="460" y="60">an overflow hits the guard:</text><text class="s" x="460" y="80">MemManage at the push,</text><text class="s" x="460" y="100">not corruption of the</text><text class="s" x="460" y="120">neighbouring stack</text>
+</svg><figcaption>Guard regions turn silent stack overflows into immediate faults. RTOS ports reprogram one region at each context switch.</figcaption></figure>
+<p>With an RTOS, the same mechanism protects stacks. A small no-access region below each task's stack, reprogrammed on every context switch, makes an overflow fault at the push that overflows (see <a href="stack-overflow-detection.html">stack overflow detection</a>, and the ARMv8-M <code>PSPLIM</code> register, which does it without the MPU). FreeRTOS-MPU and Zephyr go further and give each unprivileged task regions for exactly its own stack and data, so one task's bug can't touch another's memory.</p>
+
+<h2>Rules</h2>
+<ul>
+<li><strong>Enable it in release builds too.</strong> The checks are done by the hardware and add no instructions to your code.</li>
+<li><strong>Guard address 0</strong> with a region sized for your biggest structure, and <strong>make RAM execute-never</strong>, except a dedicated region for code that must run from RAM (see <a href="gcc-attributes-linker-sections.html">.ramfunc</a>).</li>
+<li><strong>Make code and constants read-only.</strong></li>
+<li><strong>Handle MemManage:</strong> log the PC, MMFAR and CFSR, then reset. Don't "skip and continue" in a product, as our test harness did.</li>
+<li><strong>Mind the alignment rule</strong> on PMSAv7. Region sizes are powers of two and must be aligned, so plan the linker script around them, and use subregion disable bits to trim.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Without the MPU, NULL reads, const writes and code execution from RAM all silently worked on our Cortex-M3. Three regions (read-only code, execute-never RAM, a 256-byte no-access hole at 0) turned four of the five bugs into MemManage faults, with MMFAR giving the exact address. The fifth, a NULL member at offset 0x200, got past the guard, so size it for your structures. And when testing NULL, keep the compiler from proving it.</p></div>

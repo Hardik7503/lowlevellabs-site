@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained | LowLevel Labs</title>
+<meta name="description" content="A fault handler that prints the stacked frame and decodes CFSR, HFSR, MMFAR and BFAR, then seven real faults on a Cortex-M3: bad address, divide by zero, unaligned LDRD, undefined instruction, a bad function pointer, executing system space, and escalation to HardFault.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/cortex-m-hardfault-decoding.html">
+<meta property="og:title" content="Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained"><meta property="og:description" content="A fault handler that prints the stacked frame and decodes CFSR, HFSR, MMFAR and BFAR, then seven real faults on a Cortex-M3: bad address, divide by zero, unaligned LDRD, undefined instruction, a bad function pointer, executing system space, and escalation to HardFault.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/cortex-m-hardfault-decoding.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/cortex-m-hardfault-decoding.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/cortex-m-hardfault-decoding.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained", "description": "A fault handler that prints the stacked frame and decodes CFSR, HFSR, MMFAR and BFAR, then seven real faults on a Cortex-M3: bad address, divide by zero, unaligned LDRD, undefined instruction, a bad function pointer, executing system space, and escalation to HardFault.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/firmware.html">Embedded firmware</a></div>
+<h1>Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained</h1>
+<p class="lede">"It crashed into HardFault_Handler" is where most fault debugging starts and stops. Yet at the moment of a fault, a Cortex-M core has already recorded which instruction failed, why, and usually the exact address involved. Here is a handler that reads all of it out, and seven faults triggered on purpose to see what each one looks like.</p>
+<div class="byline"><span>13 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/cortex-m-hardfault-decoding.png" width="1600" height="840" alt="Cover diagram: Decoding a Cortex-M HardFault: Every Fault, Triggered and Explained" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-the-core-saves-for-you">What the core saves for you</a></li><li><a href="#a-handler-that-tells-you">A handler that tells you</a></li><li><a href="#a-read-from-nowhere-busfault">A read from nowhere: BusFault</a></li><li><a href="#usage-faults">Usage faults</a></li><li><a href="#executing-where-you-mustn-t-memmanage">Executing where you mustn&#x27;t: MemManage</a></li><li><a href="#escalation-to-hardfault">Escalation to HardFault</a></li><li><a href="#in-a-product-save-reset-decode">In a product: save, reset, decode</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-the-core-saves-for-you">What the core saves for you</h2>
+<p>Whenever a Cortex-M takes an exception, a fault included, the hardware pushes eight registers onto the current stack before the handler's first instruction runs (the mechanism is described in <a href="bare-metal-interrupts-systick-exceptions.html">exceptions and the stacked frame</a>). Separately, the System Control Block holds fault status registers that say what went wrong:</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 290" role="img" aria-label="The eight-word stacked frame on the left; on the right the fault registers CFSR split into MMFSR, BFSR and UFSR bytes, HFSR, MMFAR and BFAR">
+<text class="h" x="30" y="24">Stacked frame (at MSP or PSP)</text>
+<rect class="b" x="30" y="34" width="250" height="26"/><text class="m s" x="42" y="52">+0x00  r0</text>
+<rect class="b" x="30" y="60" width="250" height="26"/><text class="m s" x="42" y="78">+0x04  r1</text>
+<rect class="b" x="30" y="86" width="250" height="26"/><text class="m s" x="42" y="104">+0x08  r2</text>
+<rect class="b" x="30" y="112" width="250" height="26"/><text class="m s" x="42" y="130">+0x0C  r3</text>
+<rect class="b" x="30" y="138" width="250" height="26"/><text class="m s" x="42" y="156">+0x10  r12</text>
+<rect class="sg" x="30" y="164" width="250" height="26"/><text class="m s" x="42" y="182">+0x14  LR: usually the caller</text>
+<rect class="wn" x="30" y="190" width="250" height="26"/><text class="m s" x="42" y="208">+0x18  PC: the faulting instr.</text>
+<rect class="b" x="30" y="216" width="250" height="26"/><text class="m s" x="42" y="234">+0x1C  xPSR</text>
+<text class="h" x="330" y="24">Fault registers (System Control Block)</text>
+<rect class="cu" x="330" y="34" width="110" height="44"/><text x="385" y="54" text-anchor="middle" class="h">UFSR</text><text x="385" y="70" text-anchor="middle" class="s">bits 31-16</text>
+<rect class="cu" x="440" y="34" width="110" height="44"/><text x="495" y="54" text-anchor="middle" class="h">BFSR</text><text x="495" y="70" text-anchor="middle" class="s">bits 15-8</text>
+<rect class="cu" x="550" y="34" width="110" height="44"/><text x="605" y="54" text-anchor="middle" class="h">MMFSR</text><text x="605" y="70" text-anchor="middle" class="s">bits 7-0</text>
+<text class="m s" x="330" y="98">CFSR 0xE000ED28: one bit per cause</text>
+<rect class="b" x="330" y="112" width="330" height="40"/><text class="m s" x="342" y="137">HFSR 0xE000ED2C: FORCED, VECTTBL</text>
+<rect class="b" x="330" y="160" width="330" height="40"/><text class="m s" x="342" y="185">MMFAR 0xE000ED34: MemManage address</text>
+<rect class="b" x="330" y="208" width="330" height="40"/><text class="m s" x="342" y="233">BFAR  0xE000ED38: BusFault address</text>
+<text class="s" x="30" y="274">MMFAR and BFAR are only meaningful when CFSR's MMARVALID (bit 7) or BFARVALID (bit 15) is set.</text>
+</svg><figcaption>Everything needed to explain most faults: the instruction (stacked PC), its caller (stacked LR), the reason (CFSR, HFSR), and the address (MMFAR or BFAR).</figcaption></figure>
+<p>On a Cortex-M3/M4/M7 there are four fault exceptions: <strong>HardFault</strong> (always enabled), and three "configurable" ones, <strong>MemManage</strong> (MPU and execute-never violations), <strong>BusFault</strong> (errors reported by the bus) and <strong>UsageFault</strong> (bad instructions, bad state, division by zero, unaligned access). The configurable ones are disabled at reset, so every fault escalates to HardFault until you enable them. Cortex-M0/M0+ only have HardFault and no CFSR at all, so there the stacked PC is nearly all you get.</p>
+
+<h2 id="a-handler-that-tells-you">A handler that tells you</h2>
+<p>The frame may be on either stack. Bare-metal code and interrupt handlers run on MSP, while RTOS tasks run on PSP. Bit 2 of the <code>EXC_RETURN</code> value the core puts in LR on exception entry says which. The entry therefore has to be a few instructions of assembly, in a <code>naked</code> function so the compiler adds no prologue that moves the stack pointer first:</p>
+<pre><code class="language-c">__attribute__((naked)) void fault_entry(void)
+{
+    __asm__ volatile(
+        "tst   lr, #4      \n"   /* EXC_RETURN bit 2: which stack holds the frame? */
+        "ite   eq          \n"
+        "mrseq r0, msp     \n"
+        "mrsne r0, psp     \n"
+        "mov   r1, lr      \n"
+        "b     fault_report\n");
+}
+void HardFault_Handler(void)  __attribute__((alias("fault_entry")));
+void MemManage_Handler(void)  __attribute__((alias("fault_entry")));
+void BusFault_Handler(void)   __attribute__((alias("fault_entry")));
+void UsageFault_Handler(void) __attribute__((alias("fault_entry")));</code></pre>
+<p>The C side prints the frame and decodes every set CFSR bit with a lookup table:</p>
+<pre><code class="language-c">static const char *const cfsr_bits[32] = {
+    [0] = "MMFSR.IACCVIOL: instruction fetch from a no-execute or no-access address",
+    [1] = "MMFSR.DACCVIOL: data access to a protected address",
+    [7] = "MMFSR.MMARVALID: MMFAR holds the faulting address",
+    [9] = "BFSR.PRECISERR: precise data bus error (BFAR is the address)",
+    [10] = "BFSR.IMPRECISERR: imprecise data bus error (stacked PC is NOT the culprit)",
+    [15] = "BFSR.BFARVALID: BFAR holds the faulting address",
+    [16] = "UFSR.UNDEFINSTR: undefined instruction",
+    [17] = "UFSR.INVSTATE: invalid state (EPSR.T = 0: branch to an even address?)",
+    [24] = "UFSR.UNALIGNED: unaligned access",
+    [25] = "UFSR.DIVBYZERO: divide by zero",
+    /* ... plus the stacking/unstacking bits ... */
+};
+
+void fault_report(uint32_t *frame, uint32_t exc_return)
+{
+    static const char *const names[] = { [3] = "HardFault", [4] = "MemManage", [5] = "BusFault", [6] = "UsageFault" };
+    uint32_t n = SCB_ICSR &amp; 0x1FF, cfsr = SCB_CFSR, hfsr = SCB_HFSR;    /* which exception is active */
+    printf("\n*** %s (exception %lu), stack %s, EXC_RETURN 0x%08lx\n", names[n] ? names[n] : "?", n,
+           (exc_return &amp; 4) ? "PSP" : "MSP", exc_return);
+    printf("  stacked r0 0x%08lx r1 0x%08lx r2 0x%08lx r3 0x%08lx r12 0x%08lx\n", frame[0], frame[1], frame[2], frame[3], frame[4]);
+    printf("  stacked LR 0x%08lx  PC 0x%08lx  xPSR 0x%08lx\n", frame[5], frame[6], frame[7]);
+    printf("  CFSR 0x%08lx  HFSR 0x%08lx\n", cfsr, hfsr);
+    for (int b = 0; b &lt; 32; b++) if ((cfsr &gt;&gt; b) &amp; 1) printf("    %s\n", cfsr_bits[b] ? cfsr_bits[b] : "(reserved bit)");
+    if (hfsr &amp; (1u &lt;&lt; 30)) printf("    HFSR.FORCED: a configurable fault escalated to HardFault\n");
+    if (cfsr &amp; (1u &lt;&lt; 7))  printf("  MMFAR 0x%08lx\n", SCB_MMFAR);
+    if (cfsr &amp; (1u &lt;&lt; 15)) printf("  BFAR  0x%08lx\n", SCB_BFAR);
+    qemu_exit();                                   /* a product would save the record and reset */
+}</code></pre>
+<p>At startup, one line enables the three configurable handlers (<code>SHCSR</code> bits 16–18):</p>
+<pre><code class="language-c">SCB_SHCSR |= 7u &lt;&lt; 16;                       /* enable MemManage, BusFault, UsageFault handlers */</code></pre>
+<p>We then built one test binary per fault (<code>-DTEST=n</code>) and ran each on a Cortex-M3 in QEMU (<code>mps2-an385</code>).</p>
+
+<h2 id="a-read-from-nowhere-busfault">A read from nowhere: BusFault</h2>
+<pre><code class="language-text">reading unmapped 0x30000000...
+
+*** BusFault (exception 5), stack MSP, EXC_RETURN 0xfffffff9
+  stacked r0 0x30000000 r1 0x0000001f r2 0x40004000 r3 0x12000000 r12 0x0000001f
+  stacked LR 0x0000033b  PC 0x00000300  xPSR 0x21000000
+  CFSR 0x00008200  HFSR 0x00000000
+    BFSR.PRECISERR: precise data bus error (BFAR is the address)
+    BFSR.BFARVALID: BFAR holds the faulting address
+  BFAR  0x30000000</code></pre>
+<p>Everything is there. BFAR is the address we read. The stacked r0 even shows it was the function's first argument. And the stacked PC and LR name the code:</p>
+<pre><code class="language-text">$ arm-none-eabi-addr2line -f -e t2.elf 0x300 0x33a
+load
+/home/claude/scratch/b9/fault/fault.c:63
+main
+/home/claude/scratch/b9/fault/fault.c:95</code></pre>
+<p>(The LR is 0x33b. Clear the Thumb bit and you get 0x33a, the return address inside <code>main</code>.) At 0x300 is the single instruction <code>ldr r0, [r0, #0]</code> of our <code>load()</code> function.</p>
+<p><strong>Precise vs imprecise:</strong> PRECISERR means the stacked PC is the guilty instruction. On real silicon, writes often go through a write buffer, so a bus error from a store can arrive several instructions later as IMPRECISERR. The PC is then past the culprit and BFAR isn't valid. QEMU reported all our bus errors as precise. On hardware, temporarily setting <code>ACTLR.DISDEFWBUF</code> (Cortex-M3/M4) disables the write buffer so imprecise faults become precise while you debug.</p>
+
+<h2 id="usage-faults">Usage faults</h2>
+<p><strong>Division by zero</strong> doesn't fault by default. The M3's <code>SDIV</code> returns 0. Only with <code>CCR.DIV_0_TRP</code> set does it trap:</p>
+<pre><code class="language-text">10 / 0 with DIV_0_TRP clear = 0 (no fault!)
+now with DIV_0_TRP set...
+
+*** UsageFault (exception 6), stack MSP, EXC_RETURN 0xfffffff9
+  stacked r0 0x0000000a r1 0x00000000 r2 0x40004000 r3 0xffffffe6 r12 0x0000001a
+  stacked LR 0x0000035b  PC 0x00000300  xPSR 0x01000000
+  CFSR 0x02000000  HFSR 0x00000000
+    UFSR.DIVBYZERO: divide by zero</code></pre>
+<p>The stacked r0 = 10 and r1 = 0 are the operands of <code>sdiv r0, r0, r1</code> at 0x300. (A side lesson: our first version called <code>divide(10, zero)</code> without using the result, and GCC deleted the call entirely, because it could prove the function had no side effects. Keep the result in a <code>volatile</code> when you test this.)</p>
+<p><strong>Unaligned access:</strong> an ordinary <code>LDR</code> from an odd address works on Cortex-M3, unless <code>CCR.UNALIGN_TRP</code> is set. <code>LDRD</code>, <code>LDM</code> and <code>STM</code> always require alignment:</p>
+<pre><code class="language-text">unaligned LDR with UNALIGN_TRP clear = 0x22111111 (no fault)
+unaligned LDRD...
+
+*** UsageFault (exception 6), stack MSP, EXC_RETURN 0xfffffff9
+  stacked r0 0x20000005 r1 0x200001c8 r2 0x40004000 r3 0xffffffee r12 0x00000012
+  stacked LR 0x0000034d  PC 0x00000304  xPSR 0x01000000
+  CFSR 0x01000000  HFSR 0x00000000
+    UFSR.UNALIGNED: unaligned access</code></pre>
+<p>The value 0x22111111 is three bytes of the first word and one of the second, reassembled by the hardware. This is how a cast like <code>*(uint64_t *)(buf + 1)</code> can work for months and then fault when the compiler starts using <code>LDRD</code>.</p>
+<p><strong>Undefined instruction</strong> (<code>udf #0</code>):</p>
+<pre><code class="language-text">*** UsageFault (exception 6), stack MSP, EXC_RETURN 0xfffffff9
+  stacked LR 0x0000015d  PC 0x0000032a  xPSR 0x01000000
+  CFSR 0x00010000  HFSR 0x00000000
+    UFSR.UNDEFINSTR: undefined instruction</code></pre>
+<p>Expect this one when executing data or a corrupted code image, and also from GCC itself. When it can prove a pointer is NULL, GCC replaces the dereference with a <code>udf</code> trap (see the <a href="cortex-m-mpu-memory-protection.html">MPU article</a>, where it happened to us).</p>
+<p><strong>A function pointer with bit 0 clear:</strong></p>
+<pre><code class="language-text">calling a function pointer with bit 0 clear (0x000001bc)...
+
+*** UsageFault (exception 6), stack MSP, EXC_RETURN 0xfffffff9
+  stacked LR 0x000001f1  PC 0x000001bc  xPSR 0x20000000
+  CFSR 0x00020000  HFSR 0x00000000
+    UFSR.INVSTATE: invalid state (EPSR.T = 0: branch to an even address?)</code></pre>
+<p>Cortex-M executes only Thumb code, and bit 0 of a branch target must be 1. Look at xPSR: bit 24 (the T bit) is 0 here, while it's 1 (0x01000000) in every other dump. INVSTATE almost always means a corrupted or wrongly built function pointer, such as an address taken from a linker symbol without <code>| 1</code>, or a vector table entry written by hand.</p>
+
+<h2 id="executing-where-you-mustn-t-memmanage">Executing where you mustn't: MemManage</h2>
+<pre><code class="language-text">jumping to 0xE0000000...
+
+*** MemManage (exception 4), stack MSP, EXC_RETURN 0xfffffff9
+  stacked r0 0x0000000a r1 0x200001b8 r2 0x40004000 r3 0xe0000001 r12 0x00000019
+  stacked LR 0x0000032f  PC 0xe0000000  xPSR 0x01000000
+  CFSR 0x00000001  HFSR 0x00000000
+    MMFSR.IACCVIOL: instruction fetch from a no-execute or no-access address</code></pre>
+<p>The default memory map marks the system region (0xE0000000 and up) and the device regions execute-never, so even without an MPU a jump there faults. For instruction faults, the stacked PC is the bad target itself, and the stacked LR (0x32f) is where the jump came from. With the <a href="cortex-m-mpu-memory-protection.html">MPU</a> you can extend the same protection to RAM and catch NULL pointers.</p>
+
+<h2 id="escalation-to-hardfault">Escalation to HardFault</h2>
+<p>We ran the divide-by-zero test again without enabling the configurable handlers:</p>
+<pre><code class="language-text">*** HardFault (exception 3), stack MSP, EXC_RETURN 0xfffffff9
+  stacked r0 0x0000000a r1 0x00000000 r2 0x40004000 r3 0xffffffe6 r12 0x0000001a
+  stacked LR 0x0000034f  PC 0x00000300  xPSR 0x01000000
+  CFSR 0x02000000  HFSR 0x40000000
+    UFSR.DIVBYZERO: divide by zero
+    HFSR.FORCED: a configurable fault escalated to HardFault</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 220" role="img" aria-label="A configurable fault goes to its own handler if enabled and allowed by priority; otherwise it escalates to HardFault with HFSR.FORCED set, and CFSR still holds the cause">
+<rect class="wn" x="20" y="80" width="130" height="56"/><text x="85" y="104" text-anchor="middle" class="h">fault</text><text x="85" y="124" text-anchor="middle" class="s">e.g. DIVBYZERO</text>
+<rect class="b" x="190" y="70" width="170" height="76"/><text x="275" y="96" text-anchor="middle" class="h">handler enabled</text><text x="275" y="116" text-anchor="middle" class="s">and priority allows?</text><text x="275" y="134" text-anchor="middle" class="s">not already in a fault?</text>
+<rect class="sg" x="410" y="24" width="250" height="56"/><text x="535" y="48" text-anchor="middle" class="h">UsageFault / BusFault / MemManage</text><text x="535" y="68" text-anchor="middle" class="s">HFSR = 0</text>
+<rect class="cu" x="410" y="136" width="250" height="56"/><text x="535" y="160" text-anchor="middle" class="h">HardFault, HFSR.FORCED</text><text x="535" y="180" text-anchor="middle" class="s">the cause is still in CFSR</text>
+<path class="ln" d="M150 108h40"/><path class="ls" d="M360 90L410 52"/><text class="s" x="372" y="62">yes</text><path class="lc" d="M360 126L410 164"/><text class="s" x="374" y="160">no</text>
+</svg><figcaption>A FORCED HardFault is a configurable fault that couldn't be taken as itself. Read CFSR, not just HFSR.</figcaption></figure>
+<p>CFSR is identical, and HFSR says FORCED. The same escalation happens when a fault occurs inside a fault handler, when the fault's priority isn't higher than the current execution priority (for example, interrupts masked with <code>FAULTMASK</code>, or a fault inside a higher-priority handler), and, as shown in the <a href="cortex-m-svc-system-calls.html">SVC article</a>, when an SVC is issued where it can't be taken. HFSR's VECTTBL bit instead means a bus error while reading the vector table itself, a sign of a bad VTOR or corrupted RAM vector table.</p>
+
+<h2 id="in-a-product-save-reset-decode">In a product: save, reset, decode</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="Field workflow: the fault handler saves registers into a noinit area and resets; after reboot the application reports the record; on the PC addr2line decodes it with the release ELF">
+<rect class="wn" x="20" y="40" width="190" height="80"/><text x="115" y="66" text-anchor="middle" class="h">fault handler</text><text x="115" y="86" text-anchor="middle" class="s">copy frame + CFSR, HFSR,</text><text x="115" y="104" text-anchor="middle" class="s">MMFAR, BFAR; reset</text>
+<rect class="cu" x="245" y="40" width="190" height="80"/><text x="340" y="66" text-anchor="middle" class="h">after reboot</text><text x="340" y="86" text-anchor="middle" class="s">find the record in .noinit,</text><text x="340" y="104" text-anchor="middle" class="s">log or upload, clear it</text>
+<rect class="sg" x="470" y="40" width="190" height="80"/><text x="565" y="66" text-anchor="middle" class="h">on the PC</text><text x="565" y="86" text-anchor="middle" class="s">addr2line with the</text><text x="565" y="104" text-anchor="middle" class="s">exact release ELF</text>
+<path class="ln" d="M210 80h35M435 80h35"/>
+</svg><figcaption>Nobody reads a UART in the field, so the record has to survive a reset.</figcaption></figure>
+<ul>
+<li><strong>Save the record somewhere a reset doesn't clear</strong>, such as a <a href="gcc-attributes-linker-sections.html"><code>.noinit</code> RAM section</a> (our boot counter survived two resets there) or a reserved flash page, then reset through <code>AIRCR.SYSRESETREQ</code>.</li>
+<li><strong>Keep the ELF of every release.</strong> A PC without symbols is just a number. Debuggers and <code>addr2line</code> need the exact build.</li>
+<li><strong>Add the stack.</strong> 32–64 words from above the frame let you <a href="stack-frames-unwinding-backtraces.html">recover more callers</a> heuristically.</li>
+<li><strong>Watch for MSTKERR/STKERR</strong> (CFSR bits 4 and 12). The fault happened while <em>pushing</em> the frame, typically a <a href="stack-overflow-detection.html">stack overflow</a>, and the frame may be incomplete.</li>
+<li><strong>Clear CFSR</strong> (write 1s back) if the handler returns, so the next fault isn't mixed with the old bits.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>The stacked PC is the faulting instruction and the stacked LR its caller. EXC_RETURN bit 2 says whether the frame is on MSP or PSP. CFSR says why (one bit per cause), and MMFAR/BFAR say where, when marked valid. Enable the MemManage, BusFault and UsageFault handlers. A FORCED HardFault keeps the real cause in CFSR. In a product, save the record, reset, and decode with addr2line and the release ELF.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="super-loop-cooperative-scheduler.html"><small>Previous in Embedded firmware</small><span>Super Loops, State Machines and Cooperative Schedulers</span></a><a class="pn next" href="flash-wear-leveling-power-loss.html"><small>Next in Embedded firmware</small><span>Storing Settings in Flash: Wear Leveling and Power-Loss Safety</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

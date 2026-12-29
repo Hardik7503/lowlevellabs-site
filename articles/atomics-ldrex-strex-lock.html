@@ -195,7 +195,7 @@ collect2: error: ld returned 1 exit status</code></pre>
 
 <div class="key"><strong>Key takeaway</strong>
 <p>counter++ is load, add, store. An interrupt between them lost 50 and 401 updates in our runs. LDREX/STREX detect the interruption and retry, and lost none. C11 atomics generate that loop (plus DMBs unless relaxed) on Cortex-M3, need interrupt masking on Cortex-M0, and become a single <code>lock</code> instruction on x86. volatile is not atomic.</p></div>
-<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="stack-frames-unwinding-backtraces.html"><small>Previous in Assembly</small><span>Stack Frames, Unwinding and Backtraces</span></a></nav>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="stack-frames-unwinding-backtraces.html"><small>Previous in Assembly</small><span>Stack Frames, Unwinding and Backtraces</span></a><a class="pn next" href="thumb2-instruction-encoding.html"><small>Next in Assembly</small><span>Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits</span></a></nav>
 </article></div>
 </main>
 <footer class="foot"><div class="wrap">

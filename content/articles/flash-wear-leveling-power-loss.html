@@ -1,0 +1,128 @@
+<!--meta
+title: Storing Settings in Flash: Wear Leveling and Power-Loss Safety
+description: Two ways to save a configuration record to NOR flash, simulated with real flash rules: erase-and-rewrite wore one sector 10,000 times and lost the data in 1751 of 2000 power cuts; an append-only log spread wear to ~40 erases per sector and never lost both copies.
+topic: firmware
+date: 2026-12-29
+read: 12 min read
+order: 125
+lede: Every product keeps a few bytes that must survive a reset, such as calibration, settings and counters, usually in the microcontroller's own flash. The obvious way to save them wears the flash out and loses everything if power fails at the wrong moment. We measured exactly how badly, and what a few extra lines of design buy back.
+-->
+<h2>The rules of NOR flash</h2>
+<p>Internal microcontroller flash (and NOR flash chips, see <a href="nor-vs-nand.html">NOR vs NAND</a>) has three properties that shape everything:</p>
+<ul>
+<li><strong>Erase works on whole sectors</strong> (from 1 KB to 128 KB depending on the part) and sets every bit to 1, so erased flash reads 0xFF.</li>
+<li><strong>Programming can only clear bits</strong>, turning 1s into 0s. To turn a 0 back into a 1 you must erase the whole sector again. Many parts also forbid programming the same word twice, or need it written in 8- or 16-byte units.</li>
+<li><strong>Each sector survives a limited number of erase cycles.</strong> The datasheet gives the endurance, commonly 10,000–100,000 cycles for MCU flash. An erase also takes milliseconds, during which the sector holds neither the old data nor the new.</li>
+</ul>
+<p>To compare designs without wearing out a board, we wrote a small simulator that enforces these rules. It has 4 sectors of 4 KB, erase in 256-byte steps, programming by AND-ing bytes, and an erase counter per sector. It can also cut the power after any number of steps:</p>
+```c
+static uint8_t flash[SECTORS][SECTOR_SIZE];
+static unsigned erases[SECTORS];
+static long ops_left = -1;                 /* power cut after this many byte-writes/erase steps (-1: never) */
+
+static int step(void) { if (ops_left == 0) { power_lost = 1; return 0; } if (ops_left > 0) ops_left--; return 1; }
+static void flash_erase(int s)
+{
+    for (int i = 0; i < SECTOR_SIZE; i += 256) {          /* erase progresses in chunks; a cut leaves a mix */
+        if (!step()) return;
+        memset(&flash[s][i], 0xFF, 256);
+    }
+    erases[s]++;
+}
+static void flash_program(int s, int off, const void *data, int n)
+{
+    const uint8_t *d = data;
+    for (int i = 0; i < n; i++) {
+        if (!step()) return;
+        flash[s][off + i] &= d[i];                         /* can only clear bits */
+    }
+}
+```
+<p>The record being saved is 64 bytes: a magic number, a sequence number, 52 bytes of settings and a CRC-32 over the rest (see <a href="crc-checksums-embedded.html">CRCs</a>):</p>
+```c
+typedef struct { uint32_t magic, seq; uint8_t payload[52]; uint32_t crc; } record_t;   /* 64 bytes */
+#define MAGIC 0x43464721u
+static int valid(const record_t *r) { return r->magic == MAGIC && r->crc == crc32(r, offsetof(record_t, crc)); }
+```
+
+<h2>Strategy A: erase and rewrite</h2>
+```c
+static void a_save(const record_t *r) { flash_erase(0); flash_program(0, 0, r, sizeof *r); }
+static int a_load(record_t *out) { memcpy(out, flash[0], sizeof *out); return valid(out); }
+```
+<p>This is the version most firmware starts with: one sector, one record at offset 0, erase then write.</p>
+
+<h2>Strategy B: an append-only log</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Four sectors used as a ring of 64-byte slots. New records go in the next empty slot; when the log enters a sector it is erased first, removing the oldest records, never the newest">
+<text class="h" x="30" y="24">4 sectors x 64 slots of 64 bytes, used as one ring</text>
+<rect class="b" x="30" y="40" width="150" height="110"/><text x="105" y="62" text-anchor="middle" class="h">sector 0</text><text x="105" y="84" text-anchor="middle" class="s">seq 129..192</text><text x="105" y="102" text-anchor="middle" class="s">(older)</text>
+<rect class="b" x="190" y="40" width="150" height="110"/><text x="265" y="62" text-anchor="middle" class="h">sector 1</text><text x="265" y="84" text-anchor="middle" class="s">seq 193..256</text>
+<rect class="sg" x="350" y="40" width="150" height="110"/><text x="425" y="62" text-anchor="middle" class="h">sector 2</text><text x="425" y="84" text-anchor="middle" class="s">seq 257..300</text><text x="425" y="102" text-anchor="middle" class="s">newest: 300</text><text x="425" y="124" text-anchor="middle" class="s">then empty slots</text>
+<rect class="wn" x="510" y="40" width="150" height="110"/><text x="585" y="62" text-anchor="middle" class="h">sector 3</text><text x="585" y="84" text-anchor="middle" class="s">seq 65..128</text><text x="585" y="102" text-anchor="middle" class="s">(oldest: erased next</text><text x="585" y="120" text-anchor="middle" class="s">when 2 is full)</text>
+<path class="ls" d="M425 150v30h160v-30"/><text class="s" x="330" y="198">when sector 2 fills, the log erases sector 3 next</text>
+<text class="s" x="30" y="222">Load: scan every slot, keep the valid record with the highest sequence number.</text>
+</svg><figcaption>Nothing is overwritten in place, and the sector being erased never holds the newest record.</figcaption></figure>
+```c
+#define PER_SECTOR (SECTOR_SIZE / (int)sizeof(record_t))
+static int b_next_slot;                                    /* recomputed by b_load after a "reboot" */
+static int b_load(record_t *out)
+{
+    int best = -1; uint32_t best_seq = 0;
+    for (int s = 0; s < SECTORS; s++)
+        for (int k = 0; k < PER_SECTOR; k++) {
+            const record_t *r = (const record_t *)&flash[s][k * sizeof(record_t)];
+            if (valid(r) && (best < 0 || r->seq > best_seq)) { best = s * PER_SECTOR + k; best_seq = r->seq; }
+        }
+    b_next_slot = (best + 1) % (SECTORS * PER_SECTOR);
+    if (best < 0) return 0;
+    memcpy(out, &flash[best / PER_SECTOR][(best % PER_SECTOR) * sizeof(record_t)], sizeof *out);
+    return 1;
+}
+static void b_save(const record_t *r)
+{
+    int s = b_next_slot / PER_SECTOR, k = b_next_slot % PER_SECTOR;
+    if (k == 0) flash_erase(s);                             /* entering a sector: wipe its old records */
+    flash_program(s, k * sizeof(record_t), r, sizeof *r);
+    b_next_slot = (b_next_slot + 1) % (SECTORS * PER_SECTOR);
+}
+```
+
+<h2>Result 1: wear</h2>
+<p>10,000 saves with each strategy:</p>
+```text
+A erase+rewrite, 10000 saves: erases per sector 10000 0 0 0
+B append-only log, 10000 saves: erases per sector 40 39 39 39 (latest seq 10000)
+```
+<p>Strategy A put all 10,000 erases on sector 0. On a part rated for 10,000 cycles, that sector has reached its rated life. Saving once a minute gets there in about a week. Strategy B wrote 64 records per sector before erasing it and rotated through four sectors, so each sector saw about 40 erases: 250 times less wear from the same flash. Wear drops in proportion to the number of records per sector times the number of sectors, so smaller records or more sectors stretch it further.</p>
+
+<h2>Result 2: power loss</h2>
+<p>For each strategy we ran 2000 trials. Each one saved a random number of records first, then cut the power at a random step during one more save, "rebooted", and loaded:</p>
+```text
+A erase+rewrite, 2000 power cuts mid-save: new record 230, previous record 19, NOTHING valid 1751
+B append-only log, 2000 power cuts mid-save: new record 428, previous record 1572, NOTHING valid 0
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Timeline of an erase-and-rewrite save: from the first erase step until the last byte is written there is no valid record, which is most of the save">
+<text class="h" x="30" y="24">Strategy A: one save, step by step</text>
+<rect class="sg" x="30" y="40" width="40" height="40"/><text x="50" y="66" text-anchor="middle" class="s">old</text>
+<rect class="wn" x="70" y="40" width="160" height="40"/><text x="150" y="66" text-anchor="middle" class="s">erase (16 steps)</text>
+<rect class="wn" x="230" y="40" width="380" height="40"/><text x="420" y="66" text-anchor="middle" class="s">program 64 bytes</text>
+<rect class="sg" x="610" y="40" width="40" height="40"/><text x="630" y="66" text-anchor="middle" class="s">new</text>
+<path class="lc" d="M70 96h540"/><text class="s" x="190" y="116">a cut anywhere in here leaves no valid record</text>
+<text class="h" x="30" y="156">Strategy B: the previous record is untouched until the new one is complete</text>
+<text class="s" x="30" y="180">a cut leaves a half-written record that fails its CRC, so load() returns the previous one</text>
+</svg><figcaption>Strategy A has no valid copy for almost the whole duration of a save. Strategy B always has one.</figcaption></figure>
+<p>With strategy A, a reboot found <strong>no valid configuration at all in 1751 of 2000 cuts</strong>. The only safe moments are before the first erase step (19 cases kept the old record) and after the last byte (230 got the new one). With strategy B the answer was always one of the two good records: the new one if the cut came after its last byte, otherwise the previous one, because a half-written record fails its CRC and is skipped. Never once did it lose both.</p>
+<p>Real flash is messier than the model. An interrupted program operation can leave bits in a weak, in-between state that read differently later, and an interrupted erase can leave a sector that looks erased but programs badly. The CRC still catches a damaged record, and the design principle holds: the last good copy must never be in the sector you're erasing.</p>
+
+<h2>Practical details</h2>
+<ul>
+<li><strong>Write the CRC last</strong>, or write a "valid" marker word after the record. Either way, an interrupted write is detectable.</li>
+<li><strong>Erase ahead of time</strong> if save latency matters. Erasing the next sector while there's still free space hides the milliseconds-long erase from the save path.</li>
+<li><strong>Handle sequence wrap.</strong> A 32-bit counter at one save per second lasts 136 years, but compare with wrap-safe arithmetic anyway (<code>(int32_t)(a - b) &gt; 0</code>).</li>
+<li><strong>Code that programs internal flash usually has to run from RAM</strong>, because the flash can't be read while it's being written (see <a href="gcc-attributes-linker-sections.html">running a function from RAM</a>). Interrupt handlers that may fire meanwhile must not run from flash either.</li>
+<li><strong>Don't save on every change.</strong> Debounce saves: write when a value has been stable for a few seconds, and on a power-fail interrupt if the hardware gives you one.</li>
+<li><strong>Use a library when it fits</strong>: vendor "EEPROM emulation" application notes implement this exact scheme, and littlefs adds wear leveling and power-loss safety for a whole file system.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Erasing and rewriting one record put all 10,000 erases on one sector and left no valid data after 1751 of 2000 power cuts. An append-only log with magic, sequence number and CRC, rotating through four sectors, needed about 40 erases per sector and always recovered the new or the previous record. Never erase your last good copy.</p></div>

@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits | LowLevel Labs</title>
+<meta name="description" content="Why the same Arm instruction is sometimes 2 bytes and sometimes 4: low vs high registers, flag setting, immediate ranges, load offsets, register lists and branch ranges, assembled and disassembled for real, plus Arm vs Thumb code size for the same C functions.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/thumb2-instruction-encoding.html">
+<meta property="og:title" content="Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits"><meta property="og:description" content="Why the same Arm instruction is sometimes 2 bytes and sometimes 4: low vs high registers, flag setting, immediate ranges, load offsets, register lists and branch ranges, assembled and disassembled for real, plus Arm vs Thumb code size for the same C functions.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/thumb2-instruction-encoding.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/thumb2-instruction-encoding.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/thumb2-instruction-encoding.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits", "description": "Why the same Arm instruction is sometimes 2 bytes and sometimes 4: low vs high registers, flag setting, immediate ranges, load offsets, register lists and branch ranges, assembled and disassembled for real, plus Arm vs Thumb code size for the same C functions.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/asm.html">Assembly</a></div>
+<h1>Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits</h1>
+<p class="lede">On a Cortex-M every instruction is either 16 or 32 bits long, and the assembler picks whichever fits. The rules for what fits in 16 bits are simple, they explain a lot of compiler output, and they're why Thumb code is about a third smaller than classic Arm code for the same C.</p>
+<div class="byline"><span>10 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/thumb2-instruction-encoding.png" width="1600" height="840" alt="Cover diagram: Thumb-2 Instruction Encoding: When Instructions Are 16 or 32 Bits" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#one-instruction-set-two-sizes">One instruction set, two sizes</a></li><li><a href="#assembled-then-disassembled">Assembled, then disassembled</a></li><li><a href="#how-much-smaller-is-thumb">How much smaller is Thumb?</a></li><li><a href="#things-this-explains">Things this explains</a></li></ol></aside>
+<article class="prose">
+<h2 id="one-instruction-set-two-sizes">One instruction set, two sizes</h2>
+<p>Classic Arm code uses fixed 32-bit instructions. Thumb, introduced to make code smaller, used 16-bit instructions with restrictions. Thumb-2 (ARMv6T2 and ARMv7) merged the two: a mix of 16- and 32-bit instructions in one stream, with the 32-bit ones covering almost everything classic Arm could do. Cortex-M cores execute only Thumb. You can tell the sizes apart from the first halfword: if its top five bits are <code>0b11101</code>, <code>0b11110</code> or <code>0b11111</code>, it's the first half of a 32-bit instruction.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="A 16-bit Thumb instruction is one halfword; a 32-bit instruction is two halfwords, recognised by the first halfword starting with 11101, 11110 or 11111">
+<rect class="sg" x="20" y="40" width="160" height="50"/><text x="100" y="62" text-anchor="middle" class="m s">1888</text><text x="100" y="80" text-anchor="middle" class="s">adds r0, r1, r2</text>
+<rect class="cu" x="200" y="40" width="160" height="50"/><text x="280" y="62" text-anchor="middle" class="m s">eb01</text><text x="280" y="80" text-anchor="middle" class="s">first halfword</text>
+<rect class="cu" x="360" y="40" width="160" height="50"/><text x="440" y="62" text-anchor="middle" class="m s">0002</text><text x="440" y="80" text-anchor="middle" class="s">second halfword</text>
+<text class="s" x="200" y="112">add.w r0, r1, r2: 0xEB01 = 1110 1011 0000 0001, top bits 11101 = 32-bit</text>
+<text class="s" x="20" y="146">16-bit: low registers r0-r7, small immediates, flags usually set, short branches.</text>
+<text class="s" x="20" y="168">32-bit (.w): any register, larger and "modified" immediates, flags optional, long branches.</text>
+</svg><figcaption>Instructions are fetched as halfwords. The first halfword says whether a second one follows.</figcaption></figure>
+
+<h2 id="assembled-then-disassembled">Assembled, then disassembled</h2>
+<p>We assembled a set of instructions for Cortex-M3 with <code>arm-none-eabi-as</code> and disassembled them with <code>objdump -d</code>. The second column is the encoding in halfwords:</p>
+<pre><code class="language-text">   0:	1888      	adds	r0, r1, r2
+   2:	eb01 0002 	add.w	r0, r1, r2
+   6:	44c8      	add	r8, r9
+   8:	30c8      	adds	r0, #200	@ 0xc8
+   a:	1dc8      	adds	r0, r1, #7
+   c:	f111 0008 	adds.w	r0, r1, #8
+  10:	20ff      	movs	r0, #255	@ 0xff
+  12:	f45f 7080 	movs.w	r0, #256	@ 0x100
+  16:	f04f 10ff 	mov.w	r0, #16711935	@ 0xff00ff
+  1a:	f241 2034 	movw	r0, #4660	@ 0x1234
+  1e:	6fc8      	ldr	r0, [r1, #124]	@ 0x7c
+  20:	f8d1 0080 	ldr.w	r0, [r1, #128]	@ 0x80
+  24:	f851 0c04 	ldr.w	r0, [r1, #-4]
+  28:	98ff      	ldr	r0, [sp, #1020]	@ 0x3fc
+  2a:	b5f0      	push	{r4, r5, r6, r7, lr}
+  2c:	e92d 4ff0 	stmdb	sp!, {r4, r5, r6, r7, r8, r9, sl, fp, lr}
+  30:	e000      	b.n	34 &lt;near&gt;
+  32:	bf00      	nop
+  34:	d0fe      	beq.n	34 &lt;near&gt;
+  36:	f000 fc05 	bl	844 &lt;far&gt;
+  3a:	b100      	cbz	r0, 3e &lt;near2&gt;
+  3c:	bf00      	nop
+  3e:	bf08      	it	eq
+  40:	1888      	addeq	r0, r1, r2
+  42:	de00      	udf	#0</code></pre>
+<p>Reading it pair by pair gives the rules:</p>
+<ul>
+<li><strong>Flags.</strong> <code>adds r0, r1, r2</code> is 16-bit (<code>1888</code>), but <code>add</code> without the S needs 32 bits (<code>add.w</code>). Most 16-bit data-processing instructions <em>always</em> set the flags, so compilers prefer flag-setting forms whenever the flags aren't needed afterwards. That's why you see so many <code>adds</code> and <code>movs</code> in compiled code (see <a href="reading-compiler-output-arm-x86.html">reading compiler output</a>).</li>
+<li><strong>Inside an IT block the rule flips.</strong> <code>addeq r0, r1, r2</code> at 0x40 uses the exact same 16-bit encoding <code>1888</code> as <code>adds</code>. In an IT block, 16-bit instructions don't set flags, so the same bits mean "add, no flags, only if EQ".</li>
+<li><strong>Registers.</strong> Most 16-bit forms only have 3-bit register fields, for r0–r7. <code>add r8, r9</code> fits in 16 bits only because it's one of the few forms that accept any register (<code>add</code> and <code>mov</code> without setting flags, <code>cmp</code>, and <code>bx</code>/<code>blx</code>).</li>
+<li><strong>Immediates.</strong> <code>adds r0, #200</code> has an 8-bit immediate when the destination equals the source, but only 3 bits (0–7) with a separate source register, so <code>#8</code> needs 32 bits. <code>movs #255</code> is 16 bits and <code>#256</code> is 32. Larger constants need either a "modified immediate", a byte pattern like 0x00FF00FF or 0xFF shifted, or <code>movw</code> for any 16-bit value. Any 32-bit value takes <code>movw</code> + <code>movt</code> or a literal-pool load.</li>
+<li><strong>Load offsets.</strong> <code>ldr r0, [r1, #124]</code> is 16 bits (a 5-bit offset × 4: 0–124). 128 doesn't fit, and negative offsets are always 32-bit. SP-relative loads reach further (0–1020) because stack access is so common.</li>
+<li><strong>Register lists.</strong> <code>push {r4-r7, lr}</code> is 16 bits. Add r8–r11 and it becomes a 32-bit <code>stmdb sp!</code>. That's one reason compilers allocate callee-saved values to r4–r7 first.</li>
+<li><strong>Branches.</strong> The 16-bit <code>b</code> reaches ±2 KB, and a conditional <code>beq</code> only −256 to +254 bytes. <code>bl</code> is always 32 bits and reaches ±16 MB, which is why our <code>far</code> label 2 KB away used it. <code>cbz</code> (compare and branch if zero) is 16 bits but can only branch <em>forwards</em>, 0–126 bytes.</li>
+</ul>
+
+<h2 id="how-much-smaller-is-thumb">How much smaller is Thumb?</h2>
+<p>We compiled the same four C functions (a bitwise CRC-32, an insertion sort, a 32-tap FIR filter and integer-to-text formatting, from <a href="compiler-optimization-levels-embedded.html">the optimisation-levels article</a>) at <code>-Os</code> four ways and read each symbol's size with <code>nm -S</code>:</p>
+<pre><code class="language-text">cortex-a7 -marm     crc32=72 fir=92 fmt=140 isort=80 taps=64 total=448
+cortex-a7 -mthumb   crc32=48 fir=54 fmt=88 isort=46 taps=64 total=300
+cortex-m3 -mthumb   crc32=48 fir=54 fmt=90 isort=46 taps=64 total=302
+cortex-m0 -mthumb   crc32=52 fir=70 fmt=96 isort=42 taps=64 total=324</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 190" role="img" aria-label="Code size of four functions excluding the 64-byte table: Arm 384 bytes, Thumb-2 on Cortex-A7 236, Thumb-2 on Cortex-M3 238, Thumb-1 on Cortex-M0 260">
+<text class="s" x="190" y="44" text-anchor="end">Arm (Cortex-A7)</text><rect class="wn" x="200" y="30" width="384" height="22"/><text class="m s" x="590" y="46">384 B</text>
+<text class="s" x="190" y="80" text-anchor="end">Thumb-2 (Cortex-A7)</text><rect class="sg" x="200" y="66" width="236" height="22"/><text class="m s" x="442" y="82">236 B</text>
+<text class="s" x="190" y="116" text-anchor="end">Thumb-2 (Cortex-M3)</text><rect class="sg" x="200" y="102" width="238" height="22"/><text class="m s" x="444" y="118">238 B</text>
+<text class="s" x="190" y="152" text-anchor="end">Thumb-1 (Cortex-M0)</text><rect class="cu" x="200" y="138" width="260" height="22"/><text class="m s" x="466" y="154">260 B</text>
+<text class="s" x="200" y="182">code only (the 64-byte coefficient table excluded), gcc 13.2 -Os</text>
+</svg><figcaption>Thumb-2 code is 38% smaller than Arm code here. The Cortex-M0, with mostly 16-bit instructions only, is in between.</figcaption></figure>
+<p>Excluding the 64-byte coefficient table, which is data, Arm code was 384 bytes and Thumb-2 236–238 bytes, 38 % smaller. The Cortex-M0 supports only a small set of 32-bit instructions (ARMv6-M is essentially Thumb-1 plus a few), so the FIR filter grew from 54 to 70 bytes. Without 32-bit encodings it needs extra instructions for things like large immediates and multiply-accumulate. Its sort came out smaller, though: compilers make different choices for different cores.</p>
+
+<h2 id="things-this-explains">Things this explains</h2>
+<ul>
+<li><strong>Why addresses of Thumb functions are odd.</strong> Bit 0 marks a Thumb target for <code>bx</code>/<code>blx</code>. Instructions themselves are always halfword-aligned, so the bit is free for this. A pointer without it faults (see <a href="cortex-m-hardfault-decoding.html">INVSTATE in the fault article</a>).</li>
+<li><strong>Why the SVC number is the low byte of the halfword before the PC.</strong> <code>svc #n</code> is the 16-bit encoding <code>0xDFnn</code> (see <a href="cortex-m-svc-system-calls.html">SVC system calls</a>).</li>
+<li><strong>Why GCC sometimes uses <code>.n</code> and <code>.w</code> suffixes.</strong> They force the narrow or wide encoding. In handwritten asm, <code>.w</code> is how you keep an instruction at a fixed size, for example in a jump table.</li>
+<li><strong>Why code-size optimisation often means register allocation.</strong> Keeping hot values in r0–r7 lets more instructions be 16 bits.</li>
+<li><strong>Why 32-bit instructions can straddle a word.</strong> With halfword alignment, a 32-bit instruction can start at address 2 mod 4. Fetch units handle this, but it's one reason <code>.align</code> or <code>.balign 4</code> appears before loop heads in hand-tuned code.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A Thumb-2 instruction is 16 bits when it uses low registers r0–r7, small immediates (3 or 8 bits), small positive load offsets and short branches, and usually when it sets flags. Otherwise it's 32 bits, marked by first-halfword bits 11101, 11110 or 11111. Inside an IT block the same 16-bit encodings don't set flags. For the same C functions, Thumb-2 code was 38 % smaller than Arm.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="atomics-ldrex-strex-lock.html"><small>Previous in Assembly</small><span>Atomics at the Instruction Level: LDREX/STREX and lock</span></a><a class="pn next" href="cortex-m-svc-system-calls.html"><small>Next in Assembly</small><span>System Calls on Cortex-M: SVC, the Stacked Frame and a Tiny Kernel</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

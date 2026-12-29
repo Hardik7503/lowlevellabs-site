@@ -1,0 +1,90 @@
+<!--meta
+title: Cortex-M Privilege Levels and the Two Stack Pointers (MSP and PSP)
+description: Thread and handler mode, privileged and unprivileged execution, CONTROL.nPRIV and SPSEL, measured on a Cortex-M3: what an unprivileged task's CPSID and CONTROL writes really do (nothing), which accesses fault, and how an RTOS uses PSP per task.
+topic: cpu
+date: 2026-12-29
+read: 11 min read
+order: 90
+lede: A Cortex-M has two privilege levels and two stack pointers, which is enough to keep a misbehaving task away from the hardware and from the kernel's stack. The rules are short but full of silent behaviour: some forbidden operations fault, others are just ignored. We dropped a task to unprivileged mode and tried them one by one.
+-->
+<h2>Two modes, two levels, two stacks</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 270" role="img" aria-label="Handler mode is always privileged and always uses MSP; thread mode can be privileged or unprivileged (CONTROL.nPRIV) and can use MSP or PSP (CONTROL.SPSEL); exceptions switch to handler mode and return to the previous thread state">
+<rect class="wn" x="20" y="30" width="300" height="90"/><text x="170" y="56" text-anchor="middle" class="h">Handler mode</text><text x="170" y="78" text-anchor="middle" class="s">exceptions and interrupts</text><text x="170" y="98" text-anchor="middle" class="s">always privileged, always MSP</text>
+<rect class="cu" x="360" y="30" width="300" height="90"/><text x="510" y="56" text-anchor="middle" class="h">Thread mode</text><text x="510" y="78" text-anchor="middle" class="s">main code and RTOS tasks</text><text x="510" y="98" text-anchor="middle" class="s">privilege and stack set by CONTROL</text>
+<rect class="b" x="360" y="150" width="145" height="56"/><text x="432" y="174" text-anchor="middle" class="h">nPRIV (bit 0)</text><text x="432" y="194" text-anchor="middle" class="s">1 = unprivileged</text>
+<rect class="b" x="515" y="150" width="145" height="56"/><text x="587" y="174" text-anchor="middle" class="h">SPSEL (bit 1)</text><text x="587" y="194" text-anchor="middle" class="s">1 = use PSP</text>
+<path class="ln" d="M510 120v30"/>
+<path class="ls" d="M320 60h40"/><path class="lc" d="M360 90h-40"/><text class="s" x="20" y="140">exception entry: to handler mode, MSP</text><text class="s" x="20" y="240">exception return (EXC_RETURN): back to the thread's privilege and stack</text>
+<text class="s" x="20" y="172">after reset: thread mode, privileged, MSP</text><text class="s" x="20" y="192">(CONTROL = 0), which is how most</text><text class="s" x="20" y="212">bare-metal programs run forever</text>
+</svg><figcaption>Interrupts always run privileged on MSP. Only thread mode can be unprivileged, and only thread mode can use PSP.</figcaption></figure>
+<ul>
+<li><strong>Handler mode</strong> runs exception and interrupt handlers. It's always privileged and always uses the main stack pointer, <strong>MSP</strong>.</li>
+<li><strong>Thread mode</strong> runs everything else. <code>CONTROL.nPRIV</code> decides whether it's privileged, and <code>CONTROL.SPSEL</code> whether it uses MSP or the process stack pointer, <strong>PSP</strong>.</li>
+<li>After reset, CONTROL is 0: thread mode, privileged, on MSP. Many bare-metal programs never change that.</li>
+</ul>
+<p>An RTOS uses the two stacks as intended. Each task has its own stack and runs on PSP, while the kernel and all interrupt handlers share MSP. An interrupt therefore never pushes its frame onto a task's stack beyond the 8 (or 26) stacked words, so a task's stack doesn't have to be sized for the deepest nesting of interrupt handlers. A context switch just means saving the rest of the task's registers on its PSP stack and loading another task's PSP (see <a href="rtos-context-switch-cortex-m.html">the RTOS context switch</a>).</p>
+
+<h2>Dropping to unprivileged</h2>
+<p>The test program (Cortex-M3, QEMU <code>mps2-an385</code>) sets up an MPU that lets everyone read code and use RAM, and leaves peripherals and system space privileged-only through the default map (see <a href="cortex-m-mpu-memory-protection.html">the MPU</a>). It gives the task its own stack and switches CONTROL to 3:</p>
+```c
+static uint32_t task_stack[512] __attribute__((aligned(8)));
+/* in main(), still privileged on MSP */
+printf("[kernel] privileged thread mode: CONTROL = %lu, MSP in use\n", control());
+MPU_RNR = 0; MPU_RBAR = 0x00000000; MPU_RASR = RASR(6u, 0, 22);   /* code: RO for both */
+MPU_RNR = 1; MPU_RBAR = 0x20000000; MPU_RASR = RASR(3u, 1, 22);   /* RAM: RW for both, XN */
+MPU_CTRL = 1u | 4u; __asm__ volatile("dsb\n isb");
+__asm__ volatile("msr psp, %0" : : "r"(&task_stack[512]));
+__asm__ volatile("msr control, %0\n isb" : : "r"(3u));   /* SPSEL=1 (PSP), nPRIV=1: no way back */
+user_task();
+```
+<p>The <code>isb</code> after writing CONTROL is required. Without it, instructions already fetched may still run with the old stack pointer or privilege. PSP has to be valid <em>before</em> SPSEL selects it, and must be 8-byte aligned for the AAPCS.</p>
+
+<h2>What unprivileged code can and can't do</h2>
+```text
+[kernel] privileged thread mode: CONTROL = 0, MSP in use
+[user] CONTROL = 3 (nPRIV=1, SPSEL=1), SP = 0x20000868
+[user] tried to write CONTROL = 0: it still reads 3 (ignored, no fault)
+[user] executed CPSID I: PRIMASK = 0 (ignored, interrupts still on)
+  -> BusFault at PC 0x00000342, CFSR 0x00008200, BFAR 0xe000e010 [PRECISERR], from thread mode on PSP
+[user] wrote SysTick CSR: faulted
+  -> MemManage at PC 0x00000362, CFSR 0x00000082, MMFAR 0x40004000 [DACCVIOL], from thread mode on PSP
+[user] read the UART directly: faulted
+[user] ...but printing through SYS_WRITE works
+```
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Table: MSR CONTROL ignored; CPSID ignored; access to system control space BusFault; peripheral access without an MPU region MemManage; SVC works and enters the kernel">
+<text class="h" x="20" y="24">From unprivileged thread mode (measured)</text>
+<rect class="b" x="20" y="36" width="320" height="34"/><text x="32" y="58" class="m s">msr control, #0</text><rect class="wn" x="340" y="36" width="320" height="34"/><text x="352" y="58" class="s">ignored silently: still 3</text>
+<rect class="b" x="20" y="70" width="320" height="34"/><text x="32" y="92" class="m s">cpsid i  (mask interrupts)</text><rect class="wn" x="340" y="70" width="320" height="34"/><text x="352" y="92" class="s">ignored silently: PRIMASK = 0</text>
+<rect class="b" x="20" y="104" width="320" height="34"/><text x="32" y="126" class="m s">SYST_CSR = 0  (0xE000E010)</text><rect class="cu" x="340" y="104" width="320" height="34"/><text x="352" y="126" class="s">BusFault, PRECISERR, BFAR = address</text>
+<rect class="b" x="20" y="138" width="320" height="34"/><text x="32" y="160" class="m s">read UART at 0x40004000</text><rect class="cu" x="340" y="138" width="320" height="34"/><text x="352" y="160" class="s">MemManage, DACCVIOL, MMFAR = address</text>
+<rect class="b" x="20" y="172" width="320" height="34"/><text x="32" y="194" class="m s">svc #0  (SYS_WRITE)</text><rect class="sg" x="340" y="172" width="320" height="34"/><text x="352" y="194" class="s">works: enters the privileged handler</text>
+<text class="s" x="20" y="224">Ignored instructions are the dangerous ones: code that "disables interrupts" keeps running unprotected.</text>
+</svg><figcaption>Some violations fault, others do nothing at all. Both are by design.</figcaption></figure>
+<ul>
+<li><strong>Writing CONTROL is ignored.</strong> Unprivileged code can't give itself privilege back. That's the point: only an exception handler, which is always privileged, can clear nPRIV for it.</li>
+<li><strong><code>CPSID I</code> is ignored, silently.</strong> This is the trap. Unprivileged code that "disables interrupts" around a critical section keeps running with interrupts enabled, and no fault tells you. Code that moves into an unprivileged task must use the RTOS's critical-section API, which goes through the kernel, not raw <code>cpsid</code>. (MRS/MSR to other special registers behave similarly: reads mostly work, privileged writes are ignored.)</li>
+<li><strong>The System Control Space (0xE000E000–0xE000EFFF)</strong> holds SysTick, the NVIC, the SCB and the MPU itself, and is privileged-only in hardware, even without an MPU. Our write to SysTick was a precise BusFault with BFAR = 0xE000E010. So an unprivileged task can't reprogram the MPU to escape it.</li>
+<li><strong>Peripherals</strong> were reachable only through PRIVDEFENA's default map, which applies to privileged code only. The UART read was a MemManage fault with MMFAR = 0x40004000. A real system gives each task an MPU region for exactly the peripherals it owns.</li>
+<li><strong>SVC works.</strong> It's the controlled way in: the <code>[user]</code> lines above were printed through a system call (see <a href="cortex-m-svc-system-calls.html">SVC system calls</a>).</li>
+</ul>
+<p>Every fault line shows "from thread mode on PSP": the handler read EXC_RETURN bit 2, found the frame on the task's stack, and could skip the faulting instruction and return to the task. A production kernel would instead kill or restart the offending task and keep the others running, which is the main benefit of running tasks unprivileged.</p>
+
+<h2>Getting back to privileged</h2>
+<p>The only way is through an exception. A handler, always privileged, can write CONTROL with nPRIV = 0 for the thread it returns to:</p>
+```c
+/* in a privileged SVC handler: let the calling thread continue privileged (use with great care) */
+uint32_t c; __asm__ volatile("mrs %0, control" : "=r"(c));
+__asm__ volatile("msr control, %0\n isb" : : "r"(c & ~1u));
+```
+<p>FreeRTOS-MPU used this pattern (a "raise privilege" SVC) to let kernel API wrappers run privileged temporarily, then drop again on exit. It's convenient, and it's also an escalation path if any unprivileged code can reach that SVC with arbitrary arguments. Newer designs keep the work in the handler instead.</p>
+
+<h2>Which stack is in use?</h2>
+<ul>
+<li>In thread mode, <code>sp</code> is MSP or PSP depending on SPSEL. Our task printed SP = 0x20000868, inside <code>task_stack</code>, so it was PSP.</li>
+<li>In handler mode, <code>sp</code> is always MSP. The interrupted thread's stack pointer is still readable with <code>mrs r0, psp</code>, which is how fault and SVC handlers find the stacked frame.</li>
+<li>EXC_RETURN tells a handler where it came from: 0xFFFFFFF9 means thread mode on MSP, 0xFFFFFFFD thread mode on PSP, 0xFFFFFFF1 another handler. On FPU cores, bit 4 says whether the frame includes FP state (see <a href="cortex-m-fpu-lazy-stacking.html">FPU lazy stacking</a>).</li>
+<li>ARMv8-M (Cortex-M23/M33/M55) adds stack-limit registers, MSPLIM and PSPLIM, that fault on overflow without the MPU, and a separate Secure/Non-secure dimension with TrustZone.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>Handler mode is always privileged on MSP. Thread mode's privilege and stack come from CONTROL.nPRIV and SPSEL, and an RTOS runs each task on its own PSP. Once a thread is unprivileged, writing CONTROL and executing CPSID are silently ignored. Touching the system control space is a BusFault, and touching unmapped peripherals is a MemManage fault. The only way back in is an exception, normally SVC.</p></div>

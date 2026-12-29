@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blocking I/O in a Linux Driver: Wait Queues, O_NONBLOCK and poll() | LowLevel Labs</title>
+<meta name="description" content="A misc driver that produces an event every 100 ms, tested on Ubuntu&#x27;s 6.8 kernel: blocking reads with wait_event_interruptible, -EAGAIN for O_NONBLOCK, poll() support, signals with and without SA_RESTART, and the classic missing wake_up() bug.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/linux-driver-wait-queues-poll.html">
+<meta property="og:title" content="Blocking I/O in a Linux Driver: Wait Queues, O_NONBLOCK and poll()"><meta property="og:description" content="A misc driver that produces an event every 100 ms, tested on Ubuntu&#x27;s 6.8 kernel: blocking reads with wait_event_interruptible, -EAGAIN for O_NONBLOCK, poll() support, signals with and without SA_RESTART, and the classic missing wake_up() bug.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/linux-driver-wait-queues-poll.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/linux-driver-wait-queues-poll.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/linux-driver-wait-queues-poll.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Blocking I/O in a Linux Driver: Wait Queues, O_NONBLOCK and poll()", "description": "A misc driver that produces an event every 100 ms, tested on Ubuntu's 6.8 kernel: blocking reads with wait_event_interruptible, -EAGAIN for O_NONBLOCK, poll() support, signals with and without SA_RESTART, and the classic missing wake_up() bug.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/drivers.html">Linux device drivers</a></div>
+<h1>Blocking I/O in a Linux Driver: Wait Queues, O_NONBLOCK and poll()</h1>
+<p class="lede">When a process reads from your device and there's no data yet, the driver must make it wait without wasting the CPU, and then wake it the moment data arrives. Wait queues do that. We build a small driver around one, test every way user space can wait on it, and reproduce the bug that leaves a process asleep forever.</p>
+<div class="byline"><span>12 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/linux-driver-wait-queues-poll.png" width="1600" height="840" alt="Cover diagram: Blocking I/O in a Linux Driver: Wait Queues, O_NONBLOCK and poll()" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-driver">The driver</a></li><li><a href="#what-wait-event-interruptible-does">What wait_event_interruptible does</a></li><li><a href="#blocking-reads">Blocking reads</a></li><li><a href="#o-nonblock-never-sleep">O_NONBLOCK: never sleep</a></li><li><a href="#poll-select-and-epoll">poll(), select() and epoll</a></li><li><a href="#signals-eintr-or-a-transparent-restart">Signals: EINTR or a transparent restart</a></li><li><a href="#the-missing-wake-up">The missing wake-up</a></li></ol></aside>
+<article class="prose">
+<h2 id="the-driver">The driver</h2>
+<p>The device produces one event every <code>period_ms</code> (100 ms by default). A kernel timer stands in for an interrupt handler or bottom half. Each event is a timestamp, kept in a small <code>kfifo</code> protected by a spinlock, since the producer runs in softirq context (see <a href="interrupt-context-vs-process-context.html">interrupt vs process context</a> and <a href="linux-kernel-locking-spinlock-mutex.html">kernel locking</a>). One <strong>wait queue</strong> is where readers sleep.</p>
+<pre><code class="language-c">static bool forget_wakeup;
+module_param(forget_wakeup, bool, 0444);
+static unsigned int period_ms = 100;
+module_param(period_ms, uint, 0444);
+
+static DECLARE_WAIT_QUEUE_HEAD(wq);
+static DEFINE_SPINLOCK(lock);
+static DECLARE_KFIFO(fifo, u64, 16);          /* event timestamps, ns */
+static struct timer_list tmr;
+static unsigned long dropped;
+
+static void produce(struct timer_list *t)     /* softirq context, like a bottom half */
+{
+    u64 ts = ktime_get_ns();
+    unsigned long flags;
+    spin_lock_irqsave(&amp;lock, flags);
+    if (!kfifo_put(&amp;fifo, ts)) dropped++;     /* full: nobody is reading */
+    spin_unlock_irqrestore(&amp;lock, flags);
+    if (!forget_wakeup)
+        wake_up_interruptible(&amp;wq);           /* wake every task sleeping in read()/poll() */
+    mod_timer(&amp;tmr, jiffies + msecs_to_jiffies(period_ms));
+}</code></pre>
+<p>The read side:</p>
+<pre><code class="language-c">static bool have_data(void)
+{
+    unsigned long flags; bool r;
+    spin_lock_irqsave(&amp;lock, flags); r = !kfifo_is_empty(&amp;fifo); spin_unlock_irqrestore(&amp;lock, flags);
+    return r;
+}
+
+static ssize_t llwait_read(struct file *f, char __user *u, size_t n, loff_t *off)
+{
+    u64 ts; unsigned long flags; int got;
+    if (n &lt; sizeof ts) return -EINVAL;
+    for (;;) {
+        spin_lock_irqsave(&amp;lock, flags);
+        got = kfifo_get(&amp;fifo, &amp;ts);
+        spin_unlock_irqrestore(&amp;lock, flags);
+        if (got) break;
+        if (f-&gt;f_flags &amp; O_NONBLOCK) return -EAGAIN;
+        if (wait_event_interruptible(wq, have_data()))   /* sleep until the condition is true */
+            return -ERESTARTSYS;                         /* a signal arrived first */
+    }
+    if (copy_to_user(u, &amp;ts, sizeof ts)) return -EFAULT;
+    return sizeof ts;
+}</code></pre>
+<p>Note the loop. After waking, read tries <code>kfifo_get</code> again rather than assuming the data is still there. Two readers may have been woken by one event, and only one of them gets it.</p>
+
+<h2 id="what-wait-event-interruptible-does">What wait_event_interruptible does</h2>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 250" role="img" aria-label="wait_event_interruptible: add the task to the wait queue and mark it sleeping, check the condition; if false schedule away; on wake-up check again; the producer adds data then calls wake_up which makes the task runnable">
+<rect class="b" x="20" y="30" width="190" height="56"/><text x="115" y="54" text-anchor="middle" class="h">join queue</text><text x="115" y="74" text-anchor="middle" class="s">state = TASK_INTERRUPTIBLE</text>
+<rect class="cu" x="250" y="30" width="170" height="56"/><text x="335" y="54" text-anchor="middle" class="h">condition true?</text><text x="335" y="74" text-anchor="middle" class="s">have_data()</text>
+<rect class="sg" x="470" y="30" width="190" height="56"/><text x="565" y="54" text-anchor="middle" class="h">leave queue</text><text x="565" y="74" text-anchor="middle" class="s">return 0: go get the data</text>
+<rect class="wn" x="250" y="140" width="170" height="56"/><text x="335" y="164" text-anchor="middle" class="h">schedule()</text><text x="335" y="184" text-anchor="middle" class="s">sleep, 0 CPU</text>
+<rect class="b" x="470" y="140" width="190" height="56"/><text x="565" y="164" text-anchor="middle" class="h">producer: data in,</text><text x="565" y="184" text-anchor="middle" class="s">then wake_up(&amp;wq)</text>
+<path class="ln" d="M210 58h40"/><path class="ls" d="M420 58h50"/><text class="s" x="428" y="50">yes</text>
+<path class="lc" d="M335 86v54"/><text class="s" x="342" y="118">no</text>
+<path class="ln dash" d="M470 168h-50"/><path class="ln" d="M250 168H115V86"/><text class="s" x="120" y="160">woken: check again</text>
+<text class="s" x="20" y="232">A signal also wakes the task: then it returns -ERESTARTSYS instead of looping.</text>
+</svg><figcaption>Joining the queue before testing the condition is what makes a lost wake-up impossible. The macro does it in the right order for you.</figcaption></figure>
+<p>The order inside the macro is the whole trick. The task puts itself on the queue and marks itself sleeping <em>before</em> it tests the condition. If the producer adds data and calls <code>wake_up()</code> between the test and the sleep, the task is already on the queue and is simply made runnable again. Writing this by hand, with test first and sleep after, is the classic lost-wake-up race. Use the macros.</p>
+
+<h2 id="blocking-reads">Blocking reads</h2>
+<p>We loaded the module into Ubuntu's 6.8.0-31 kernel under QEMU and ran a static test program from a busybox initramfs:</p>
+<pre><code class="language-text">## blocking reads
+read 8 bytes: slept  84.3 ms, event stamped 585 us before read() returned
+read 8 bytes: slept  96.3 ms, event stamped 404 us before read() returned
+read 8 bytes: slept 102.0 ms, event stamped 234 us before read() returned
+read 8 bytes: slept 103.0 ms, event stamped 289 us before read() returned
+read 8 bytes: slept 103.1 ms, event stamped 300 us before read() returned
+5 blocking reads used 26 ms of CPU in 501 ms of wall time
+## while blocked
+llwait_read
+State:	S (sleeping)</code></pre>
+<p>Each read slept until the next event and returned a few hundred microseconds after it was produced (in an emulator, so real hardware is faster). While blocked, <code>/proc/PID/wchan</code> named our <code>llwait_read</code> and the process was in state S, interruptible sleep. The 26 ms of CPU for half a second of waiting includes starting the program.</p>
+
+<h2 id="o-nonblock-never-sleep">O_NONBLOCK: never sleep</h2>
+<pre><code class="language-text">## non-blocking
+non-blocking read on an empty queue: -1, errno 11 (Resource temporarily unavailable)
+busy-polling until data arrived: 77371 failed reads, 99 ms of CPU</code></pre>
+<p>A process that opened the device with <code>O_NONBLOCK</code> (or set it with <code>fcntl</code>) must never be put to sleep by the driver. Returning <code>-EAGAIN</code> is the contract. The second line shows why that alone isn't a way to wait: retrying in a loop took 77,371 system calls and a whole CPU's worth of time (99 ms in ~100 ms) to catch one event.</p>
+
+<h2 id="poll-select-and-epoll">poll(), select() and epoll</h2>
+<pre><code class="language-c">static __poll_t llwait_poll(struct file *f, poll_table *pt)
+{
+    poll_wait(f, &amp;wq, pt);                    /* register on the queue; does not sleep */
+    return have_data() ? EPOLLIN | EPOLLRDNORM : 0;
+}</code></pre>
+<pre><code class="language-text">## poll
+poll() -&gt; 1, revents 0x1, after 96.4 ms
+poll() -&gt; 1, revents 0x1, after 101.0 ms
+poll() -&gt; 1, revents 0x1, after 103.3 ms
+poll(timeout 0) right after reading: 0 (nothing ready)</code></pre>
+<p>The poll method never sleeps itself. <code>poll_wait()</code> adds the caller to our wait queue through the poll table, and the method reports the current state. The kernel's poll machinery (shared by <code>poll</code>, <code>select</code> and <code>epoll</code>, see <a href="epoll-select-poll-io-multiplexing.html">select, poll and epoll</a>) does the sleeping, and the producer's <code>wake_up()</code> wakes it. revents 0x1 is POLLIN. A single wait queue therefore serves blocking readers and pollers at the same time.</p>
+
+<h2 id="signals-eintr-or-a-transparent-restart">Signals: EINTR or a transparent restart</h2>
+<p>With <code>period_ms=3000</code>, so the next event was three seconds away, we set a one-second <code>alarm()</code>:</p>
+<pre><code class="language-text">## signal after 1 s, no SA_RESTART, next event due at 3 s
+read() -&gt; -1, errno 4 (Interrupted system call) after 1002 ms
+## signal after 1 s, with SA_RESTART
+read() -&gt; 8, errno 0 (Success) after 3033 ms</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 170" role="img" aria-label="A signal wakes the sleeper; the driver returns -ERESTARTSYS; without SA_RESTART user space sees EINTR, with SA_RESTART the kernel runs the handler then restarts the read">
+<rect class="wn" x="20" y="50" width="150" height="60"/><text x="95" y="76" text-anchor="middle" class="h">signal</text><text x="95" y="96" text-anchor="middle" class="s">wakes the sleeper</text>
+<rect class="cu" x="210" y="50" width="170" height="60"/><text x="295" y="76" text-anchor="middle" class="h">driver returns</text><text x="295" y="96" text-anchor="middle" class="s">-ERESTARTSYS</text>
+<rect class="b" x="430" y="20" width="230" height="54"/><text x="545" y="44" text-anchor="middle" class="h">no SA_RESTART</text><text x="545" y="62" text-anchor="middle" class="s">handler runs, read() = -1 EINTR</text>
+<rect class="sg" x="430" y="96" width="230" height="54"/><text x="545" y="120" text-anchor="middle" class="h">SA_RESTART</text><text x="545" y="138" text-anchor="middle" class="s">handler runs, read() restarted</text>
+<path class="ln" d="M170 80h40"/><path class="ln" d="M380 70l50-23M380 90l50 33"/>
+</svg><figcaption>The driver doesn't decide. It reports "interrupted, restartable" and the kernel follows the signal's flags.</figcaption></figure>
+<p><code>-ERESTARTSYS</code> never reaches user space. The kernel's signal-delivery path (see <a href="linux-signals-delivery.html">signal delivery</a>) runs the handler, then either fails the call with <code>EINTR</code> or re-executes it, depending on <code>SA_RESTART</code>. With the restart, the read simply continued and returned the event at 3 s. Drivers should use the <code>_interruptible</code> or <code>_killable</code> waits for anything that might wait long. An uninterruptible sleep (state D) on a device that never answers makes the process unkillable.</p>
+
+<h2 id="the-missing-wake-up">The missing wake-up</h2>
+<p>Loaded with <code>forget_wakeup=1</code>, the producer still queues events but never calls <code>wake_up()</code>:</p>
+<pre><code class="language-text">## the same read with forget_wakeup=1, without a signal (killed after 3 s)
+State:	S (sleeping)
+reader killed, it never returned
+...
+[    8.012248] llwait: dropped 36 events</code></pre>
+<p>Data was there. The FIFO filled up and the driver started dropping events, but the reader slept until it was killed. And here is the strange part. With the same bug, a reader that received a signal after one second <em>succeeded</em>:</p>
+<pre><code class="language-text">## signal (alarm after 1 s)
+read() -&gt; 8, errno 0 (Success) after 1001 ms</code></pre>
+<p>The signal woke the task, <code>wait_event_interruptible</code> re-tested the condition before returning, found data, and the read went ahead. So a "hang that goes away when you press Ctrl-Z, attach strace or send any signal" is a strong hint of a missing or misdirected <code>wake_up()</code>. The rules that follow:</p>
+<ul>
+<li><strong>Every path that can make the condition true must wake the queue</strong>, including error paths, device removal and flush.</li>
+<li><strong>Wake the queue the sleepers are actually on.</strong> Two queues with similar names are a common way to get this wrong.</li>
+<li><strong>Extra wake-ups are harmless</strong>, because the condition is re-checked. Missing ones are not.</li>
+<li><strong>On removal, wake everyone</strong> and make the condition report "device gone", so sleepers return <code>-ENODEV</code> instead of sleeping forever.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A driver sleeps readers with <code>wait_event_interruptible(wq, condition)</code>, and every producer calls <code>wake_up(&amp;wq)</code> after making the condition true. For O_NONBLOCK, return -EAGAIN. Support poll() with <code>poll_wait()</code> on the same queue. Return -ERESTARTSYS on signals and let the kernel choose EINTR or a restart. Without the wake-up, our reader slept until killed, unless a signal happened to wake it.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="linux-driver-mmap.html"><small>Previous in Linux device drivers</small><span>Implementing mmap in a Linux Driver</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firmware Update over UART: A Bootloader Protocol That Survives Errors | LowLevel Labs</title>
+<meta name="description" content="A Cortex-M bootloader that receives a new application over a serial line with framed packets, sequence numbers, CRC-16, ACK/NAK and a whole-image CRC-32, tested with a Python sender: a clean update, a flipped bit, a lost ACK, and a corrupted image.">
+<link rel="canonical" href="https://lowlevellabs.in/articles/uart-firmware-update-protocol.html">
+<meta property="og:title" content="Firmware Update over UART: A Bootloader Protocol That Survives Errors"><meta property="og:description" content="A Cortex-M bootloader that receives a new application over a serial line with framed packets, sequence numbers, CRC-16, ACK/NAK and a whole-image CRC-32, tested with a Python sender: a clean update, a flipped bit, a lost ACK, and a corrupted image.">
+<meta property="og:type" content="website"><meta property="og:url" content="https://lowlevellabs.in/articles/uart-firmware-update-protocol.html">
+<meta property="og:image" content="https://lowlevellabs.in/assets/covers/uart-firmware-update-protocol.png"><meta property="og:image:width" content="1600"><meta property="og:image:height" content="840"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://lowlevellabs.in/assets/covers/uart-firmware-update-protocol.png">
+<meta name="theme-color" content="#f5f7f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0d1520" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<script>(function(){var t;try{t=localStorage.getItem('ll-theme')}catch(e){}if(!t&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.dataset.theme=t})()</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../styles.css?v=20261130">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Firmware Update over UART: A Bootloader Protocol That Survives Errors", "description": "A Cortex-M bootloader that receives a new application over a serial line with framed packets, sequence numbers, CRC-16, ACK/NAK and a whole-image CRC-32, tested with a Python sender: a clean update, a flipped bit, a lost ACK, and a corrupted image.", "datePublished": "2026-12-29", "author": {"@type": "Person", "name": "Hardik"}, "publisher": {"@type": "Organization", "name": "LowLevel Labs"}}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html" aria-label="LowLevel Labs home"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<nav class="nav" id="nav" aria-label="Main"><a href="../articles.html" aria-current="page">Articles</a><a href="../videos.html">Videos</a><a href="../topics/index.html">Topics</a><a href="../projects.html">Guides</a><a href="../about.html">About</a><a href="../contact.html">Contact</a></nav>
+<button class="icon-btn" id="themeBtn" type="button" aria-label="Switch theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+<button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div></header>
+<main id="main">
+<header class="article-head"><div class="wrap">
+<div class="crumbs"><a href="../articles.html">Articles</a> / <a href="../topics/boot.html">Boot & platform</a></div>
+<h1>Firmware Update over UART: A Bootloader Protocol That Survives Errors</h1>
+<p class="lede">A bootloader that can't receive a new image is only half a bootloader. Getting bytes over a UART is easy. Getting the right bytes, every time, over a noisy cable, with a PC that might retry at the wrong moment, takes a small protocol. Here is one, about 100 lines, and four tests that prove what it handles.</p>
+<div class="byline"><span>12 min read</span><span>29 Dec 2026</span></div>
+<figure class="article-cover"><img src="../assets/covers/uart-firmware-update-protocol.png" width="1600" height="840" alt="Cover diagram: Firmware Update over UART: A Bootloader Protocol That Survives Errors" fetchpriority="high"></figure></div></header>
+<div class="wrap layout"><aside class="otp" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#what-can-go-wrong-on-a-serial-line">What can go wrong on a serial line</a></li><li><a href="#the-bootloader-side">The bootloader side</a></li><li><a href="#the-pc-side">The PC side</a></li><li><a href="#four-tests">Four tests</a></li><li><a href="#making-it-production-grade">Making it production-grade</a></li></ol></aside>
+<article class="prose">
+<h2 id="what-can-go-wrong-on-a-serial-line">What can go wrong on a serial line</h2>
+<p>A UART delivers bytes. It doesn't promise they're correct (noise flips bits), that none are lost (overruns), or that the sender and receiver agree on where a message begins. A firmware update has to survive all three, plus one more: the PC tool may resend a packet because an acknowledgement was lost, and the bootloader must not write it twice. The classic answers, from XMODEM onwards, are framing, sequence numbers, a checksum per frame and a check over the whole image.</p>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 200" role="img" aria-label="Frame layout: SOH byte 0x01, sequence number, length, up to 128 data bytes, CRC-16 high and low; end frame: EOT 0x04, 4-byte size, 4-byte CRC-32">
+<text class="h" x="20" y="24">Data frame</text>
+<rect class="wn" x="20" y="34" width="70" height="44"/><text x="55" y="54" text-anchor="middle" class="m s">SOH</text><text x="55" y="70" text-anchor="middle" class="m s">0x01</text>
+<rect class="b" x="90" y="34" width="70" height="44"/><text x="125" y="60" text-anchor="middle" class="m s">seq</text>
+<rect class="b" x="160" y="34" width="70" height="44"/><text x="195" y="60" text-anchor="middle" class="m s">len</text>
+<rect class="cu" x="230" y="34" width="290" height="44"/><text x="375" y="60" text-anchor="middle" class="m s">data[len], len 1..128</text>
+<rect class="sg" x="520" y="34" width="140" height="44"/><text x="590" y="54" text-anchor="middle" class="m s">CRC-16 (hi, lo)</text><text x="590" y="70" text-anchor="middle" class="s">over seq..data</text>
+<text class="h" x="20" y="112">End of transfer</text>
+<rect class="wn" x="20" y="122" width="70" height="44"/><text x="55" y="142" text-anchor="middle" class="m s">EOT</text><text x="55" y="158" text-anchor="middle" class="m s">0x04</text>
+<rect class="b" x="90" y="122" width="160" height="44"/><text x="170" y="148" text-anchor="middle" class="m s">image size (4, LE)</text>
+<rect class="sg" x="250" y="122" width="200" height="44"/><text x="350" y="148" text-anchor="middle" class="m s">CRC-32 of image (4, LE)</text>
+<text class="s" x="20" y="192">Replies: ACK 0x06 / NAK 0x15 per frame; 'K' (accepted) or 'E' (rejected) after EOT.</text>
+</svg><figcaption>A start byte for resynchronisation, a sequence number against duplicates, and a CRC per frame against noise.</figcaption></figure>
+
+<h2 id="the-bootloader-side">The bootloader side</h2>
+<p>The bootloader runs on a Cortex-M3 (QEMU <code>mps2-an385</code>). At reset it waits one second for a <code>'u'</code>. If it gets one, it replies <code>'R'</code> and receives. The new application is linked at 0x10000, and the bootloader itself occupies the first 1980 bytes of flash.</p>
+<pre><code class="language-c">static int receive(void)
+{
+    uint8_t buf[2 + 128 + 2], expect = 1;
+    uint32_t written = 0, frames = 0, naks = 0, dups = 0;
+    for (;;) {
+        int c = getc_timeout(50000000);
+        if (c &lt; 0) { log_s("[boot] timeout waiting for a frame\n"); return -1; }
+        if (c == EOT) {
+            uint8_t t[8];
+            for (int i = 0; i &lt; 8; i++) { int b = getc_timeout(5000000); if (b &lt; 0) return -1; t[i] = (uint8_t)b; }
+            uint32_t size, want; memcpy(&amp;size, t, 4); memcpy(&amp;want, t + 4, 4);
+            uint32_t got = (size == written) ? crc32((const uint8_t *)APP_BASE, size) : 0;
+            uart_putc(got == want ? 'K' : 'E');
+            /* ... log the verdict and the counters ... */
+            return got == want ? 0 : -1;
+        }
+        if (c != SOH) continue;                                  /* resynchronise on the next SOH */
+        int ok = 1;
+        for (int i = 0; i &lt; 2; i++) { int b = getc_timeout(5000000); if (b &lt; 0) { ok = 0; break; } buf[i] = (uint8_t)b; }
+        uint32_t len = buf[1];
+        if (ok &amp;&amp; (len == 0 || len &gt; 128)) ok = 0;
+        for (uint32_t i = 0; ok &amp;&amp; i &lt; len + 2; i++) { int b = getc_timeout(5000000); if (b &lt; 0) ok = 0; else buf[2 + i] = (uint8_t)b; }
+        if (ok &amp;&amp; crc16(0xFFFF, buf, 2 + len) != (uint16_t)(buf[2 + len] &lt;&lt; 8 | buf[3 + len])) ok = 0;
+        if (!ok) { naks++; uart_putc(NAK); continue; }
+        if (buf[0] == (uint8_t)(expect - 1)) { dups++; uart_putc(ACK); continue; }   /* our ACK was lost: ACK again, don't write */
+        if (buf[0] != expect || written + len &gt; APP_MAX) { naks++; uart_putc(NAK); continue; }
+        memcpy((uint8_t *)APP_BASE + written, buf + 2, len);    /* real flash: program here (erase first) */
+        written += len; expect++; frames++;
+        uart_putc(ACK);
+    }
+}</code></pre>
+<p>The important decisions, line by line:</p>
+<ul>
+<li><strong>Every read has a timeout.</strong> A half-received frame must never wedge the bootloader. Timeouts turn into a NAK and the sender retries.</li>
+<li><strong>Length is checked before it's used</strong>, as in the <a href="cortex-m-bootloader-verify-jump.html">verify-then-jump bootloader</a>. A corrupted length byte must not overrun <code>buf</code>.</li>
+<li><strong>A frame with the previous sequence number is a duplicate.</strong> It means the sender never saw our ACK. We ACK it again but don't write it, or the image would get 128 bytes twice.</li>
+<li><strong>Any other unexpected sequence number is a NAK.</strong> The 8-bit counter wraps after 255 frames. Both sides use 8-bit arithmetic, so they wrap the same way, though our 53-frame tests never reached the wrap.</li>
+<li><strong>The whole-image CRC-32 is checked at the end</strong>, and the size must match what was written. Per-frame CRCs catch line noise; the final CRC catches everything else, including a sender that sent the wrong file.</li>
+</ul>
+<p>In this emulator the application area is SRAM, so a <code>memcpy</code> writes it. On real flash, that line becomes an erase-then-program call, with the sector erased before the first frame and the programming routine <a href="gcc-attributes-linker-sections.html">running from RAM</a>. The protocol doesn't change.</p>
+
+<h2 id="the-pc-side">The PC side</h2>
+<p>The sender is a Python script that starts QEMU with the serial port on a pipe, waits for <code>'R'</code>, splits the image into 128-byte frames, and waits for ACK or NAK after each one:</p>
+<pre><code class="language-python">frames = [image[i:i + 128] for i in range(0, len(image), 128)]
+for n, chunk in enumerate(frames, start=1):
+    attempt = 0
+    while True:
+        body = bytes([n &amp; 0xFF, len(chunk)]) + chunk
+        frame = bytearray([SOH]) + body + struct.pack("&gt;H", crc16(body))
+        if scenario == "corrupt" and n == 5 and attempt == 0:
+            frame[10] ^= 0x40                 # one flipped bit "on the wire"
+        send(frame); sent += 1
+        r = wait_for(lambda b: b in (ACK, NAK))
+        if scenario == "lost_ack" and n == 7 and attempt == 0:
+            send(frame); sent += 1; r = wait_for(lambda b: b in (ACK, NAK))   # resend: "the ACK got lost"
+        if r == ACK: break
+        attempt += 1; retries += 1
+crc = zlib.crc32(image) ^ (0xDEADBEEF if scenario == "bad_crc" else 0)
+send(bytes([EOT]) + struct.pack("&lt;II", len(image), crc))</code></pre>
+<figure class="fig"><svg class="dg" viewBox="0 0 680 230" role="img" aria-label="Sequence diagram: frame 5 arrives corrupted, bootloader NAKs, PC resends and gets ACK; frame 7 is sent twice, the bootloader ACKs the duplicate without writing it">
+<text class="h" x="80" y="24" text-anchor="middle">PC</text><text class="h" x="600" y="24" text-anchor="middle">bootloader</text>
+<path class="ln dash" d="M80 32v190M600 32v190"/>
+<path class="lc" d="M80 50L600 64"/><text class="s" x="210" y="48">frame 5 (one bit flipped)</text>
+<path class="ln" d="M600 74L80 88"/><text class="s" x="420" y="96">NAK: CRC-16 mismatch</text>
+<path class="ls" d="M80 106L600 120"/><text class="s" x="210" y="106">frame 5 again</text>
+<path class="ln" d="M600 128L80 142"/><text class="s" x="440" y="148">ACK, written</text>
+<path class="ls" d="M80 164L600 176"/><text class="s" x="210" y="164">frame 7</text>
+<path class="ls" d="M80 184L600 196"/><text class="s" x="210" y="183">frame 7 again</text>
+<path class="ln" d="M600 204L80 216"/><text class="s" x="330" y="224">ACK (duplicate: not written twice)</text>
+</svg><figcaption>Two of the four test scenarios: a corrupted frame, and a frame resent because its ACK was "lost".</figcaption></figure>
+
+<h2 id="four-tests">Four tests</h2>
+<p>Each scenario boots the bootloader fresh and sends the same 6752-byte application:</p>
+<pre><code class="language-text">===== clean
+[host] sent 6752 bytes in 53 frames (53 transmissions, 0 retries); bootloader says K
+[boot] image complete, CRC-32 matches
+[boot] frames 53, NAKs 0, duplicates 0, bytes 6752
+[boot] starting the application
+[app] hello from the NEW application v2.0, running at 0x101bd
+===== corrupt
+[host] frame 5: flipping one bit in transit
+[host] frame 5: NAK, retrying
+[host] sent 6752 bytes in 53 frames (54 transmissions, 1 retries); bootloader says K
+[boot] frames 53, NAKs 1, duplicates 0, bytes 6752
+[app] hello from the NEW application v2.0, running at 0x101bd
+===== lost_ack
+[host] frame 7: pretending its ACK was lost, sending it again
+[host] sent 6752 bytes in 53 frames (54 transmissions, 0 retries); bootloader says K
+[boot] frames 53, NAKs 0, duplicates 1, bytes 6752
+[app] hello from the NEW application v2.0, running at 0x101bd
+===== bad_crc
+[host] sent 6752 bytes in 53 frames (53 transmissions, 0 retries); bootloader says E
+[boot] image REJECTED: CRC-32 or size mismatch
+[boot] frames 53, NAKs 0, duplicates 0, bytes 6752
+[boot] staying in the bootloader</code></pre>
+<p>(Some bootloader log lines are trimmed for space.) Every case behaved as designed:</p>
+<ul>
+<li><strong>Clean:</strong> 53 frames, each ACKed once, then the CRC-32 matched and the new application started from 0x10000.</li>
+<li><strong>Corrupt:</strong> the flipped bit failed frame 5's CRC-16, the bootloader NAKed, and the resend went through. 54 transmissions, still exactly 6752 bytes written.</li>
+<li><strong>Lost ACK:</strong> the duplicate frame 7 was recognised by its sequence number, ACKed and not written. Without that check the image would be 6880 bytes and the final CRC would reject it.</li>
+<li><strong>Bad CRC:</strong> every frame was fine, but the whole-image CRC-32 didn't match, so the bootloader refused to start it and stayed in update mode.</li>
+</ul>
+
+<h2 id="making-it-production-grade">Making it production-grade</h2>
+<ul>
+<li><strong>Authenticate, don't just check.</strong> CRCs catch errors, not attackers: anyone can send a valid frame. Verify a signature over the image before the first boot (see <a href="firmware-image-signing-verification.html">signing firmware images</a>).</li>
+<li><strong>Don't overwrite the only working image.</strong> Receive into a second slot and switch only after verification, so a dead PC or a pulled cable leaves the old firmware bootable (see <a href="ab-firmware-updates-rollback.html">A/B updates</a>).</li>
+<li><strong>Bound everything.</strong> Use a maximum image size, a timeout for the whole transfer, and a retry limit per frame on the PC side.</li>
+<li><strong>Speed:</strong> at 115200 baud, a byte takes 87 µs, so stop-and-wait with 128-byte frames spends most of its time on the wire (about 11 ms per frame). For big images, use larger frames, a sliding window, or a faster link. The protocol stays the same.</li>
+<li><strong>Use an existing protocol if you can.</strong> YMODEM, the serial recovery mode of MCUboot (SMP over UART) and vendor ROM bootloaders all implement the same ideas.</li>
+</ul>
+
+<div class="key"><strong>Key takeaway</strong>
+<p>A serial update needs framing (a start byte), sequence numbers (to discard duplicates when an ACK is lost), a CRC per frame (to NAK and retry noisy frames) and a check over the whole image before booting. In four real tests, a flipped bit cost one retransmission, a duplicate frame wasn't written twice, and a wrong final CRC kept the bootloader from starting the image.</p></div>
+<nav class="endmatter" aria-label="More in this topic"><a class="pn" href="firmware-image-signing-verification.html"><small>Previous in Boot & platform</small><span>Signing Firmware Images: Why a CRC Isn&#x27;t Enough</span></a><a class="pn next" href="linux-boot-initramfs-pid1.html"><small>Next in Boot & platform</small><span>From Kernel to PID 1: initramfs, /init and the Command Line</span></a></nav>
+</article></div>
+</main>
+<footer class="foot"><div class="wrap">
+<div><a class="brand" href="../index.html"><span class="mark" aria-hidden="true"><svg viewBox="20 10 60 80" fill="currentColor"><g transform="rotate(12 50 50)"><rect x="32" y="14" width="14" height="36" rx="7"/><rect x="54" y="14" width="14" height="24" rx="7"/><rect x="32" y="62" width="14" height="24" rx="7"/><rect x="54" y="50" width="14" height="36" rx="7"/></g></svg></span><span>LowLevel <b>Labs</b></span></a>
+<p>Explanations, diagrams and working code for engineers who work below the API.</p>
+<p class="muted">© 2026 LowLevel Labs</p></div>
+<div><h2>Topics</h2><ul><li><a href="../topics/boot.html">Boot & platform</a></li><li><a href="../topics/firmware.html">Embedded firmware</a></li><li><a href="../topics/c.html">C for embedded</a></li><li><a href="../topics/asm.html">Assembly</a></li><li><a href="../topics/cpu.html">CPU internals</a></li><li><a href="../topics/rtos.html">RTOS & VxWorks</a></li></ul></div>
+<div><h2>Site</h2><ul><li><a href="../articles.html">All articles</a></li><li><a href="../videos.html">Videos</a></li><li><a href="../projects.html">Guides &amp; exercises</a></li><li><a href="../about.html">About</a></li><li><a href="../contact.html">Contact</a></li></ul></div>
+</div></footer>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/armasm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/x86asm.min.js" defer></script><script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/dts.min.js" defer></script>
+<script src="../script.js?v=20261130" defer></script>
+<script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "65389390692d4a49a738f41ed4240d62"}'></script>
+</body>
+</html>
